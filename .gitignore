@@ -24,3 +24,4 @@ auto_update.log
 .idea/
 .DS_Store
 Thumbs.db
+gpu_repair.log
