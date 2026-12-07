@@ -1,0 +1,146 @@
+# 🔍 Findex — Lokální offline AI vyhledávač fotek a videí
+
+**Findex** je 100 % lokální a offline Python aplikace pro indexaci a okamžité vyhledávání velkých archivů fotek (~30 000+) a videí (~1 000+) uložených na externím USB plotnovém HDD.
+
+Veškerá indexovaná data (SQLite + FTS5 databáze, normalizované `float16` embeddingy, offline WebP náhledy a výřezy obličejů) jsou uložena na **interním SSD**, takže plné vyhledávání, filtrování podle osob a předmětů i prohlížení duplicit funguje **okamžitě i při odpojeném externím disku**.
+
+> **🔒 Přísně READ-ONLY vůči externímu HDD:** Findex nikdy nic na externím disku nemaže, nepřesouvá ani neupravuje. Neobsahuje žádnou mazací funkci.
+
+---
+
+## ⚡ Cílový hardware & výkonnostní optimalizace
+
+- **GPU: NVIDIA RTX 5060 Ti (12 GB VRAM, Blackwell)**
+  - PyTorch s podporou **CUDA 12.8+** (`torch.amp.autocast` BF16/FP16) + `onnxruntime-gpu` s řízeným `gpu_mem_limit`.
+  - Hlídání rozpočtu VRAM (`vram_budget_gb: 9.5`), automatické zmenšení dávky při CUDA OOM a volitelný fázový režim (`--phased`) s průběžným uvolňováním cache.
+- **CPU: AMD Ryzen 7 9700X (8 jader / 16 vláken)**
+  - Paralelní dekódování obrázků (`Pillow` + `pillow-heif` pro HEIC/HEIF), tvorba 360px WebP náhledů, extrakce EXIF/metadat, offline geocoding (`reverse_geocoder` v režimu `mode=1`) a `RapidOCR` běží na CPU, zatímco GPU počítá AI inferenci.
+- **Externí USB plotnový HDD**
+  - Producer-consumer pipeline: **1 sekvenční čtecí vlákno** do omezené fronty v RAM → žádné agresivní náhodné seeky po plotně.
+  - Odolnost vůči změně písmene disku ve Windows: ukládají se výhradně relativní cesty (`2024/Dovolena/IMG_001.jpg`) a připojený disk lze identifikovat přes název svazku (`archive_volume_label`) nebo read-only značkovací soubor (`archive_marker_file`).
+
+---
+
+## 🧠 AI Pipeline
+
+1. **Sémantické vyhledávání (CZ i EN):** `google/siglip2-base-patch16-256` (konfigurovatelné v `config.json`) v BF16/FP16 na GPU.
+2. **Indexace videí přesně na 1 FPS:** Streamování přes `ffmpeg` pipe (HW CUVID s automatickým SW fallbackem a `PyAV` zálohou) bez dočasných souborů. Každý 1FPS snímek projde SigLIP 2, YOLO i InsightFace. Po sobě jdoucí téměř totožné snímky (`cos_sim > 0.96`) sdílejí jeden WebP náhled scény pro úsporu SSD. Při hledání se souvislé sekundy seskupují do časových úseků (např. `00:14 – 00:22`).
+3. **Detekce předmětů a objektů:** `YOLO11m` (`ultralytics`) na GPU s kompletním 80-třídním slovníkem COCO **EN → CZ** (`pes`, `kočka`, `kolo`, `auto`, `loď`, `mobil`, `notebook`…).
+4. **Rozpoznávání a shlukování osob:** `insightface` (`buffalo_l` na `onnxruntime-gpu`, 512D embeddingy + 160px WebP výřezy) a paměťově úsporný dvoufázový kosinový DBSCAN (zachovává pojmenované osoby, umožňuje v UI přejmenování, sloučení dvou shluků i skrytí šumu).
+5. **OCR & EXIF / offline lokace:** `rapidocr-onnxruntime` → SQLite FTS5 (`remove_diacritics 2`), `Pillow` + `pillow-heif`, `ffprobe`, offline `reverse_geocoder`.
+6. **Read-only detekce duplicitních fotek:** Identická velikost + klíčová EXIF metadata (`DateTimeOriginal`, rozlišení, fotoaparát) + volitelný částečný BLAKE2b hash (první + poslední 64 KB) s jasným rozlišením *„100% binární kopie (velikost + metadata + hash)“* vs. *„Shoda velikosti a metadat“* a exportem do `.csv` / `.txt`.
+
+---
+
+## ⚡ Instalace a Auto-Update zástupce na Ploše jedním CMD příkazem
+
+Otevřete **Příkazový řádek (CMD)** a vložte tento jediný příkaz — stáhne nebo zaktualizuje Findex z GitHubu, nainstaluje prostředí (`.venv` + **PyTorch CUDA 12.8+** pro RTX 5060 Ti + `onnxruntime-gpu`), **vytvoří na Ploše zástupce `Findex` (který se při každém spuštění automaticky aktualizuje z GitHubu a otevře aplikaci)** a rovnou Findex spustí:
+
+```cmd
+cd /d "%USERPROFILE%" && (if exist "Findex\.git" (cd /d "Findex" && git pull origin main) else (git clone https://github.com/Tomasraketak/Findex.git && cd /d "Findex")) && call setup.bat
+```
+
+### Jen vytvoření / obnovení auto-update zástupce na Ploše (CMD)
+
+Pokud už repozitář `Findex` máte stažený a nainstalovaný v `%USERPROFILE%\Findex` a chcete pouze vytvořit nebo obnovit aktualizující a spouštěcí zástupce `Findex` na Ploše:
+
+```cmd
+cd /d "%USERPROFILE%\Findex" && git pull origin main && (if exist ".venv\Scripts\python.exe" (".\.venv\Scripts\python.exe" generate_icon.py && ".\.venv\Scripts\python.exe" create_shortcut.py) else (python generate_icon.py && python create_shortcut.py))
+```
+
+> **Pokud máte Findex v jiné složce** (např. `C:\Projekty\Findex`), stačí nahradit `%USERPROFILE%\Findex` vaší cestou:
+> ```cmd
+> cd /d "C:\Projekty\Findex" && git pull origin main && call setup.bat
+> ```
+
+### Co auto-update zástupce `Findex` na Ploše dělá při každém kliknutí?
+1. Tiše zkontroluje novou verzi na větvi `main` na GitHubu (pokud jste **offline**, krok okamžitě přeskočí a pokračuje bez zdržení).
+2. Pokud je k dispozici aktualizace, stáhne ji (`git pull --ff-only`) a při změně `requirements.txt` automaticky doinstaluje nové balíčky do `.venv`.
+3. Spustí lokální FastAPI server Findex a automaticky otevře webové rozhraní v prohlížeči (`http://127.0.0.1:8765`).
+
+### Ruční instalace (Linux / macOS / vlastní venv)
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+# Pro NVIDIA RTX 5060 Ti (Blackwell) s CUDA 12.8+:
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+pip install -r requirements.txt
+pip install --no-deps -e .
+findex check-env
+```
+
+---
+
+## 💻 Použití (CLI i Webové rozhraní)
+
+### 1. Ověření prostředí
+```bash
+findex check-env
+```
+
+### 2. Indexace archivu (inkrementální a přerušitelná přes `Ctrl+C`)
+```bash
+# První indexace + navazující shlukování osob a detekce duplicit
+findex index --archive "E:\Archiv" --with-post
+
+# Pokud máte na GPU málo volné VRAM, použijte fázový režim:
+findex index --archive "E:\Archiv" --phased
+```
+Při přerušení (`Ctrl+C`) se bezpečně uloží rozpracovaná dávka a příští spuštění automaticky přeskočí všechny nezměněné soubory (relativní cesta + velikost + `mtime`).
+
+### 3. Další CLI příkazy
+```bash
+findex cluster-faces                     # Shlukování obličejů do osob (zachovává pojmenované)
+findex find-duplicates                   # Read-only detekce duplicitních fotek
+findex serve                             # Spuštění webového UI na http://127.0.0.1:8765
+findex export-txt -o archiv.txt          # Export čitelného textového rejstříku archivu
+findex export-txt -f csv -o archiv.csv   # Export CSV rejstříku celého archivu
+findex status                            # Stav připojeného HDD a statistiky indexu
+```
+Nebo jedním příkazem spustíte rovnou webové rozhraní a otevřete prohlížeč:
+```bash
+python app.py
+```
+
+---
+
+## 🗂️ Struktura projektu
+
+```text
+Findex/
+├── app.py                   # Jednopříkazový spouštěč (Web UI nebo CLI)
+├── pyproject.toml           # Definice balíčku a CLI entry point `findex`
+├── requirements.txt         # Závislosti Pythonu
+├── setup.bat / run.bat      # Windows instalátor (CUDA 12.8) a spouštěč
+├── update_and_launch.py     # Offline-safe auto-update z GitHubu
+├── generate_icon.py         # Generátor app_icon.ico
+├── create_shortcut.py       # Zástupce na Plochu Windows
+├── findex/
+│   ├── config.py            # Konfigurace (config.json) + read-only detekce HDD podle svazku/značky
+│   ├── env_check.py         # Ověření Pythonu, PyTorch/CUDA, onnxruntime-gpu, FFmpeg, FTS5
+│   ├── db.py                # SQLite + FTS5 schéma, fasety, správa osob, Lightbox detail, export
+│   ├── vectors.py           # Append-only float16 memmap vektorové úložiště (bez C++ kompilace)
+│   ├── coco_cz.py           # 80-třídní COCO slovník EN -> CZ + aliasy
+│   ├── metadata.py          # EXIF (Pillow + pillow-heif), ffprobe/PyAV, GPS -> město/stát, RapidOCR, hash
+│   ├── vision.py            # SigLIP 2 (BF16/FP16), YOLO11m, VRAM rozpočet, 1FPS FFmpeg/PyAV dekodér
+│   ├── faces.py             # InsightFace (buffalo_l, onnxruntime-gpu) + chunked kosinový DBSCAN
+│   ├── duplicates.py        # Read-only detekce duplicitních fotek + export CSV/TXT
+│   ├── indexer.py           # HDD-friendly producer-consumer indexer s tqdm progress barem
+│   ├── search.py            # Hybridní vyhledávač + seskupování 1FPS video úseků (00:14 – 00:22)
+│   ├── server.py            # FastAPI server (100% lokální, read-only originály & OS akce)
+│   ├── cli.py               # CLI příkazy `findex`
+│   └── static/              # Tmavé responzivní UI (index.html, styles.css, app.js — bez Node.js/CDN)
+└── tests/
+    └── smoke_test.py        # Automatický end-to-end smoke test celé pipeline + FastAPI
+```
+
+---
+
+## 🧪 Spuštění automatického smoke-testu
+
+```bash
+pytest tests/smoke_test.py -v
+# nebo přímo:
+python tests/smoke_test.py
+```

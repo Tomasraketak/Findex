@@ -1,0 +1,782 @@
+"""
+USB HDD-optimalizovaný inkrementální indexer pro Findex.
+
+Architektura producer-consumer:
+1. Sekvenční čtenář (1 vlákno) prochází externí USB HDD lineárně v setříděném pořadí
+   (žádné paralelní náhodné seeky!) a čte bajty nových/změněných fotek do omezené fronty v RAM.
+2. CPU pracovní vlákna (AMD Ryzen 7 9700X) paralelně dekódují fotky (Pillow + pillow-heif),
+   extrahují EXIF, GPS -> město/stát, WebP náhledy (360 px) a RapidOCR.
+3. GPU vlákno (NVIDIA RTX 5060 Ti 12 GB) dávkově spouští SigLIP 2 (BF16/FP16), YOLO11m a
+   InsightFace (buffalo_l) s hlídáním rozpočtu VRAM a ukládá průběh každých N fotek / po každém videu.
+4. Videa se čtou sekvenčně po jednom přes 1 FPS FFmpeg/PyAV pipe, každý 1FPS snímek projde
+   SigLIP 2 + YOLO + InsightFace a po sobě jdoucí téměř totožné snímky (cos_sim > 0.96) sdílejí
+   jeden WebP náhled scény pro úsporu SSD.
+5. Přerušitelný (Ctrl+C), inkrementální a odolný proti poškozeným souborům.
+"""
+
+from __future__ import annotations
+
+import datetime
+import logging
+import os
+import queue
+import signal
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+from PIL import Image
+from tqdm import tqdm
+
+from findex.config import (
+    FindexConfig,
+    PHOTO_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    normalize_rel_path,
+    resolve_archive_root,
+)
+from findex.db import FindexDB, utc_now_iso
+from findex.env_check import get_gpu_vram_info
+from findex.faces import FaceEngine
+from findex.metadata import (
+    OcrEngine,
+    OfflineGeocoder,
+    compute_partial_hash_from_bytes,
+    extract_photo_metadata,
+    extract_video_metadata,
+    open_image_from_bytes,
+    save_webp_thumbnail,
+)
+from findex.vectors import VectorStore, cosine_similarity
+from findex.vision import (
+    VisionPipeline,
+    compute_frame_sharpness_score,
+    iter_video_frames_1fps,
+)
+
+logger = logging.getLogger(__name__)
+
+_SENTINEL = object()
+
+
+@dataclass
+class ScanCandidate:
+    abs_path: Path
+    rel_path: str
+    folder: str
+    filename: str
+    media_type: str  # "photo" | "video"
+    file_size: int
+    mtime: float
+
+
+@dataclass
+class PreparedPhoto:
+    candidate: ScanCandidate
+    rgb_image: Optional[Image.Image] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    thumb_rel_path: Optional[str] = None
+    ocr_text: str = ""
+    content_hash: str = ""
+    error: Optional[str] = None
+
+
+class ArchiveIndexer:
+    """Inkrementální, přerušitelný indexer fotek a videí optimalizovaný pro externí USB HDD."""
+
+    def __init__(
+        self,
+        config: FindexConfig,
+        db: Optional[FindexDB] = None,
+        visual_store: Optional[VectorStore] = None,
+        face_store: Optional[VectorStore] = None,
+        mock_ai: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        self.config = config
+        self.config.ensure_ssd_dirs()
+        self.db = db or FindexDB(config.db_path)
+        self.visual_store = visual_store or VectorStore(config.visual_vectors_path)
+        self.face_store = face_store or VectorStore(config.face_vectors_path, expected_dim=512, model_name=config.face_model)
+        self.mock_ai = mock_ai
+        self.progress_callback = progress_callback
+
+        self.geocoder = OfflineGeocoder()
+        self.ocr = OcrEngine() if config.enable_ocr else None
+        self.vision = VisionPipeline(config, mock_ai=mock_ai)
+        self.faces = FaceEngine(config, mock_ai=mock_ai)
+        self.stop_event = threading.Event()
+        self._error_log_lock = threading.Lock()
+
+    def _log_file_error(self, rel_path: str, exc: Exception | str) -> None:
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        msg = f"[{ts}] {rel_path}: {exc}\n"
+        with self._error_log_lock:
+            try:
+                with open(self.config.error_log_path, "a", encoding="utf-8") as f:
+                    f.write(msg)
+            except Exception:
+                pass
+
+    def _vram_postfix(self) -> str:
+        info = get_gpu_vram_info()
+        if info["total_gb"]:
+            return f"VRAM {info['used_gb']:.1f}/{info['total_gb']:.1f}GB"
+        return "CPU"
+
+    def discover_pending_files(
+        self,
+        archive_root: Path,
+        limit: Optional[int] = None,
+        reindex_errors: bool = False,
+    ) -> Tuple[List[ScanCandidate], List[ScanCandidate], int]:
+        """
+        Prochází kořen externího archivu striktně read-only v seřazeném pořadí
+        a porovnává ``(rel_path, file_size, mtime)`` proti SQLite pro přeskočení nezměněných souborů.
+        """
+        existing = self.db.get_indexed_signature_map()
+        photos: List[ScanCandidate] = []
+        videos: List[ScanCandidate] = []
+        skipped = 0
+
+        root_resolved = archive_root.resolve()
+        for dirpath, dirnames, filenames in os.walk(root_resolved):
+            # Ignorovat skryté/systémové složky a zachovat deterministické pořadí pro sekvenční čtení HDD
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not d.startswith(".") and d not in ("$RECYCLE.BIN", "System Volume Information", "@eaDir", "__pycache__")
+            )
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                ext = Path(fname).suffix.lower()
+                if ext in PHOTO_EXTENSIONS:
+                    mtype = "photo"
+                elif ext in VIDEO_EXTENSIONS:
+                    mtype = "video"
+                else:
+                    continue
+
+                abs_p = Path(dirpath) / fname
+                try:
+                    st = abs_p.stat()
+                except OSError as exc:
+                    self._log_file_error(str(abs_p), exc)
+                    continue
+
+                rel_p = normalize_rel_path(abs_p, root_resolved)
+                file_size = int(st.st_size)
+                mtime = round(float(st.st_mtime), 3)
+
+                prev = existing.get(rel_p)
+                if prev is not None:
+                    _, prev_size, prev_mtime, prev_status = prev
+                    same_sig = (prev_size == file_size and abs(prev_mtime - mtime) < 0.01)
+                    if same_sig and (prev_status == "ok" or not reindex_errors):
+                        skipped += 1
+                        continue
+
+                folder_str = Path(rel_p).parent.as_posix()
+                if folder_str == ".":
+                    folder_str = ""
+
+                cand = ScanCandidate(
+                    abs_path=abs_p,
+                    rel_path=rel_p,
+                    folder=folder_str,
+                    filename=fname,
+                    media_type=mtype,
+                    file_size=file_size,
+                    mtime=mtime,
+                )
+                if mtype == "photo":
+                    photos.append(cand)
+                else:
+                    videos.append(cand)
+
+                if limit is not None and (len(photos) + len(videos)) >= limit:
+                    return photos, videos, skipped
+
+        return photos, videos, skipped
+
+    def _prepare_photo_cpu(self, cand: ScanCandidate, raw_bytes: bytes) -> PreparedPhoto:
+        """CPU fáze (Ryzen 7 9700X): hash, Pillow/HEIF dekódování, EXIF, geocoding, WebP náhled, RapidOCR."""
+        try:
+            content_hash = compute_partial_hash_from_bytes(
+                raw_bytes, chunk_kb=self.config.duplicate_partial_hash_kb
+            )
+            orig_img, rgb_img = open_image_from_bytes(raw_bytes)
+            meta = extract_photo_metadata(
+                orig_img, filename=cand.filename, mtime=cand.mtime, geocoder=self.geocoder
+            )
+            # Skutečné zobrazovací rozměry po EXIF rotaci
+            meta["width"], meta["height"] = rgb_img.size
+
+            thumb_rel = save_webp_thumbnail(
+                rgb_img,
+                thumbs_dir=self.config.thumbs_dir,
+                key_seed=f"photo:{cand.rel_path}:{cand.file_size}:{cand.mtime}",
+                max_size=self.config.thumb_max_size,
+                quality=self.config.thumb_quality,
+            )
+
+            ocr_text = ""
+            if self.ocr is not None and self.config.enable_ocr:
+                ocr_text = self.ocr.extract_text(rgb_img)
+
+            # Pro GPU inferenci stačí max 1280px (šetří RAM ve frontě u 48MP fotek)
+            gpu_img = rgb_img
+            if max(rgb_img.size) > 1280:
+                gpu_img = rgb_img.copy()
+                gpu_img.thumbnail((1280, 1280), Image.Resampling.BILINEAR)
+
+            try:
+                orig_img.close()
+            except Exception:
+                pass
+
+            return PreparedPhoto(
+                candidate=cand,
+                rgb_image=gpu_img,
+                metadata=meta,
+                thumb_rel_path=thumb_rel,
+                ocr_text=ocr_text,
+                content_hash=content_hash,
+            )
+        except Exception as exc:
+            self._log_file_error(cand.rel_path, exc)
+            return PreparedPhoto(candidate=cand, error=str(exc))
+
+    def _commit_photo_batch(self, batch: List[PreparedPhoto]) -> Tuple[int, int]:
+        """GPU fáze (RTX 5060 Ti) + atomický zápis dávky fotek do SQLite a float16 vektorů."""
+        if not batch:
+            return 0, 0
+
+        ok_items = [p for p in batch if p.error is None and p.rgb_image is not None]
+        err_items = [p for p in batch if p.error is not None or p.rgb_image is None]
+
+        # 1. SigLIP 2 embeddingy (dávkově na GPU)
+        visual_vecs: Optional[np.ndarray] = None
+        if ok_items and self.config.enable_siglip:
+            visual_vecs = self.vision.encode_images([p.rgb_image for p in ok_items])  # type: ignore[arg-type]
+
+        # 2. YOLO11m detekce objektů (dávkově na GPU)
+        batch_dets: List[List[Dict[str, Any]]] = [[] for _ in ok_items]
+        if ok_items and self.config.enable_objects:
+            batch_dets = self.vision.detect_objects([p.rgb_image for p in ok_items])  # type: ignore[arg-type]
+
+        # 3. InsightFace detekce obličejů + 512D embeddingy + WebP výřezy
+        batch_faces: List[List[Dict[str, Any]]] = [[] for _ in ok_items]
+        if ok_items and self.config.enable_faces:
+            for idx, p in enumerate(ok_items):
+                assert p.rgb_image is not None
+                try:
+                    batch_faces[idx] = self.faces.detect_faces(
+                        p.rgb_image,
+                        crop_key_prefix=f"photo:{p.candidate.rel_path}",
+                        save_crops=True,
+                    )
+                except Exception as exc:
+                    logger.warning("InsightFace selhal pro %s: %s", p.candidate.rel_path, exc)
+
+        # 4. Připojit float16 vektory na SSD (před commitem do SQLite -> crash-safe!)
+        emb_indices: List[Optional[int]] = [None] * len(ok_items)
+        if visual_vecs is not None and visual_vecs.shape[0] == len(ok_items):
+            assigned = self.visual_store.append(visual_vecs, model_name=self.vision.embedding_model_name)
+            emb_indices = [int(x) for x in assigned]
+
+        all_face_vecs: List[np.ndarray] = []
+        face_flat_refs: List[Dict[str, Any]] = []
+        for f_list in batch_faces:
+            for f_item in f_list:
+                all_face_vecs.append(f_item["embedding"])
+                face_flat_refs.append(f_item)
+        if all_face_vecs:
+            face_indices = self.face_store.append(
+                np.vstack(all_face_vecs),
+                model_name="mock-face-512d" if self.mock_ai else self.config.face_model,
+            )
+            for f_ref, f_idx in zip(face_flat_refs, face_indices):
+                f_ref["embedding_idx"] = int(f_idx)
+
+        # 5. Atomický commit do SQLite + FTS5
+        synced_ids: List[int] = []
+        with self.db.transaction() as conn:
+            for p, e_idx, dets, faces in zip(ok_items, emb_indices, batch_dets, batch_faces):
+                rec = {
+                    "rel_path": p.candidate.rel_path,
+                    "folder": p.candidate.folder,
+                    "filename": p.candidate.filename,
+                    "media_type": "photo",
+                    "file_size": p.candidate.file_size,
+                    "mtime": p.candidate.mtime,
+                    "ocr_text": p.ocr_text,
+                    "thumb_rel_path": p.thumb_rel_path,
+                    "content_hash": p.content_hash,
+                    "embedding_idx": e_idx,
+                    "status": "ok",
+                    **p.metadata,
+                }
+                mid = self.db.upsert_media(rec, conn=conn)
+                self.db.insert_detections(mid, dets, conn=conn)
+                self.db.insert_faces(mid, faces, conn=conn)
+                synced_ids.append(mid)
+
+            for p in err_items:
+                rec = {
+                    "rel_path": p.candidate.rel_path,
+                    "folder": p.candidate.folder,
+                    "filename": p.candidate.filename,
+                    "media_type": "photo",
+                    "file_size": p.candidate.file_size,
+                    "mtime": p.candidate.mtime,
+                    "status": "error",
+                    "error_msg": (p.error or "Neznámá chyba")[:500],
+                }
+                self.db.upsert_media(rec, conn=conn)
+
+            self.db.sync_fts_for_media_ids(synced_ids, conn=conn)
+
+        # Uvolnit obrázky v RAM ihned po commitu
+        for p in batch:
+            p.rgb_image = None
+
+        return len(ok_items), len(err_items)
+
+    def _index_photos(
+        self,
+        photos: List[ScanCandidate],
+        show_progress: bool = True,
+    ) -> Dict[str, int]:
+        """Producer-consumer průchod všemi fotkami: 1 HDD reader -> N CPU workers -> 1 GPU batch consumer."""
+        if not photos:
+            return {"indexed": 0, "errors": 0}
+
+        raw_q: queue.Queue[Any] = queue.Queue(maxsize=max(16, int(self.config.hdd_read_queue_size)))
+        prepared_q: queue.Queue[Any] = queue.Queue(maxsize=max(16, int(self.config.commit_batch_size) * 2))
+
+        def hdd_reader_worker() -> None:
+            try:
+                for cand in photos:
+                    if self.stop_event.is_set():
+                        break
+                    try:
+                        raw_bytes = cand.abs_path.read_bytes()
+                        raw_q.put((cand, raw_bytes, None))
+                    except Exception as exc:
+                        self._log_file_error(cand.rel_path, exc)
+                        raw_q.put((cand, None, str(exc)))
+            finally:
+                raw_q.put(_SENTINEL)
+
+        def cpu_prep_coordinator() -> None:
+            workers = max(1, min(int(self.config.cpu_workers or 6), os.cpu_count() or 4))
+            try:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    pending_futs = []
+                    max_in_flight = workers * 3
+                    while True:
+                        item = raw_q.get()
+                        if item is _SENTINEL:
+                            break
+                        cand, raw_bytes, read_err = item
+                        if read_err is not None or raw_bytes is None:
+                            prepared_q.put(PreparedPhoto(candidate=cand, error=read_err or "Chyba čtení"))
+                            continue
+                        fut = pool.submit(self._prepare_photo_cpu, cand, raw_bytes)
+                        pending_futs.append(fut)
+                        if len(pending_futs) >= max_in_flight:
+                            done_fut = pending_futs.pop(0)
+                            prepared_q.put(done_fut.result())
+                    for fut in pending_futs:
+                        prepared_q.put(fut.result())
+            finally:
+                prepared_q.put(_SENTINEL)
+
+        t_reader = threading.Thread(target=hdd_reader_worker, name="findex-hdd-reader", daemon=True)
+        t_cpu = threading.Thread(target=cpu_prep_coordinator, name="findex-cpu-prep", daemon=True)
+        t_reader.start()
+        t_cpu.start()
+
+        commit_n = max(1, int(self.config.commit_batch_size or 50))
+        batch: List[PreparedPhoto] = []
+        indexed_ok = 0
+        indexed_err = 0
+
+        pbar = tqdm(
+            total=len(photos),
+            desc="Fotky",
+            unit="foto",
+            disable=not show_progress,
+            dynamic_ncols=True,
+        )
+        try:
+            while True:
+                item = prepared_q.get()
+                if item is _SENTINEL:
+                    break
+                batch.append(item)
+                if len(batch) >= commit_n or self.stop_event.is_set():
+                    ok_c, err_c = self._commit_photo_batch(batch)
+                    indexed_ok += ok_c
+                    indexed_err += err_c
+                    pbar.update(len(batch))
+                    pbar.set_postfix_str(self._vram_postfix())
+                    batch.clear()
+                    if self.progress_callback:
+                        self.progress_callback({
+                            "stage": "photos",
+                            "done": indexed_ok + indexed_err,
+                            "total": len(photos),
+                            "errors": indexed_err,
+                        })
+                    if self.stop_event.is_set():
+                        break
+
+            if batch:
+                ok_c, err_c = self._commit_photo_batch(batch)
+                indexed_ok += ok_c
+                indexed_err += err_c
+                pbar.update(len(batch))
+                pbar.set_postfix_str(self._vram_postfix())
+                batch.clear()
+        finally:
+            pbar.close()
+            self.stop_event.set() if self.stop_event.is_set() else None
+            t_reader.join(timeout=5)
+            t_cpu.join(timeout=5)
+
+        return {"indexed": indexed_ok, "errors": indexed_err}
+
+    def _index_single_video(
+        self,
+        cand: ScanCandidate,
+        frame_pbar: Optional[tqdm] = None,
+    ) -> Tuple[bool, int, Optional[str]]:
+        """
+        Zaindexuje jedno video sekvenčně přesně na 1 FPS:
+        - SigLIP 2 + YOLO11m + InsightFace na každý 1FPS snímek.
+        - Chytré sdílení WebP náhledů pro téměř totožné po sobě jdoucí snímky (cos_sim > 0.96).
+        - Volitelné RapidOCR na klíčových snímcích při změně scény.
+        - Atomický zápis celého videa do SQLite a float16 vektorů.
+        """
+        try:
+            meta = extract_video_metadata(
+                cand.abs_path, filename=cand.filename, mtime=cand.mtime, geocoder=self.geocoder
+            )
+
+            frame_records: List[Dict[str, Any]] = []
+            buf_ts: List[float] = []
+            buf_imgs: List[Image.Image] = []
+            gpu_batch_n = max(4, int(self.config.siglip_batch_size or 32))
+            scene_thresh = float(self.config.video_scene_sim_threshold or 0.96)
+
+            last_rep_vec: Optional[np.ndarray] = None
+            last_rep_thumb: Optional[str] = None
+            last_rep_local_idx: Optional[int] = None
+
+            best_cover_thumb: Optional[str] = None
+            best_cover_score: float = -1.0
+            video_ocr_lines: List[str] = []
+
+            def flush_frame_chunk() -> None:
+                nonlocal last_rep_vec, last_rep_thumb, last_rep_local_idx
+                nonlocal best_cover_thumb, best_cover_score
+                if not buf_imgs:
+                    return
+
+                vecs = self.vision.encode_images(buf_imgs) if self.config.enable_siglip else None
+                dets_list = self.vision.detect_objects(buf_imgs) if self.config.enable_objects else [[] for _ in buf_imgs]
+
+                emb_indices: List[Optional[int]] = [None] * len(buf_imgs)
+                if vecs is not None and vecs.shape[0] == len(buf_imgs):
+                    emb_indices = [
+                        int(x) for x in self.visual_store.append(vecs, model_name=self.vision.embedding_model_name)
+                    ]
+
+                for i, (ts, im) in enumerate(zip(buf_ts, buf_imgs)):
+                    cur_vec = vecs[i] if (vecs is not None and i < vecs.shape[0]) else None
+                    # Zjistit, zda jde o vizuálně téměř totožnou scénu jako předchozí reprezentant
+                    is_same_scene = False
+                    if (
+                        cur_vec is not None
+                        and last_rep_vec is not None
+                        and last_rep_thumb is not None
+                        and last_rep_local_idx is not None
+                    ):
+                        sim = cosine_similarity(cur_vec, last_rep_vec)
+                        if sim > scene_thresh:
+                            is_same_scene = True
+
+                    frame_ocr = ""
+                    if is_same_scene:
+                        thumb_rel = last_rep_thumb
+                        rep_local_idx = last_rep_local_idx
+                        frame_records[last_rep_local_idx]["end_timestamp_sec"] = ts
+                    else:
+                        thumb_rel = save_webp_thumbnail(
+                            im,
+                            thumbs_dir=self.config.thumbs_dir,
+                            key_seed=f"vframe:{cand.rel_path}:{ts:.3f}:{cand.mtime}",
+                            max_size=self.config.thumb_max_size,
+                            quality=self.config.thumb_quality,
+                        )
+                        rep_local_idx = len(frame_records)
+                        last_rep_vec = cur_vec
+                        last_rep_thumb = thumb_rel
+                        last_rep_local_idx = rep_local_idx
+
+                        # Titulní náhled videa: vybrat ostrý ne-černý snímek
+                        sharp = compute_frame_sharpness_score(im)
+                        if sharp > best_cover_score:
+                            best_cover_score = sharp
+                            best_cover_thumb = thumb_rel
+
+                        # OCR na klíčových snímcích při změně scény
+                        if (
+                            self.ocr is not None
+                            and self.config.enable_ocr
+                            and self.config.enable_video_keyframe_ocr
+                        ):
+                            frame_ocr = self.ocr.extract_text(im)
+                            if frame_ocr:
+                                video_ocr_lines.append(frame_ocr)
+
+                    # Detekce obličejů na každém 1FPS snímku
+                    frame_faces: List[Dict[str, Any]] = []
+                    if self.config.enable_faces:
+                        try:
+                            detected_f = self.faces.detect_faces(
+                                im,
+                                crop_key_prefix=f"vface:{cand.rel_path}:{ts:.3f}",
+                                save_crops=True,
+                            )
+                            if detected_f:
+                                f_vecs = np.vstack([f["embedding"] for f in detected_f])
+                                f_idxs = self.face_store.append(
+                                    f_vecs,
+                                    model_name="mock-face-512d" if self.mock_ai else self.config.face_model,
+                                )
+                                for f_obj, fi in zip(detected_f, f_idxs):
+                                    f_obj["embedding_idx"] = int(fi)
+                                frame_faces = detected_f
+                        except Exception as exc:
+                            logger.warning("InsightFace selhal na videu %s @ %.1fs: %s", cand.rel_path, ts, exc)
+
+                    frame_records.append(
+                        {
+                            "timestamp_sec": ts,
+                            "end_timestamp_sec": ts,
+                            "thumb_rel_path": thumb_rel,
+                            "rep_local_idx": rep_local_idx,
+                            "embedding_idx": emb_indices[i],
+                            "ocr_text": frame_ocr,
+                            "detections": dets_list[i],
+                            "faces": frame_faces,
+                        }
+                    )
+
+                if frame_pbar is not None:
+                    frame_pbar.update(len(buf_imgs))
+                    frame_pbar.set_postfix_str(self._vram_postfix())
+
+                buf_ts.clear()
+                buf_imgs.clear()
+
+            for ts, frame_img in iter_video_frames_1fps(
+                cand.abs_path,
+                src_width=meta.get("width"),
+                src_height=meta.get("height"),
+                config=self.config,
+            ):
+                if self.stop_event.is_set():
+                    break
+                buf_ts.append(ts)
+                buf_imgs.append(frame_img)
+                if len(buf_imgs) >= gpu_batch_n:
+                    flush_frame_chunk()
+
+            if buf_imgs and not self.stop_event.is_set():
+                flush_frame_chunk()
+
+            if self.stop_event.is_set() and not frame_records:
+                return False, 0, None
+
+            # Pokud bylo video přerušeno uprostřed, neukládejme neúplné video — při příštím spuštění se dodělá celé
+            if self.stop_event.is_set():
+                return False, 0, None
+
+            combined_ocr = "\n".join(dict.fromkeys(line.strip() for line in video_ocr_lines if line.strip()))
+            cover_thumb = best_cover_thumb or (frame_records[0]["thumb_rel_path"] if frame_records else None)
+
+            with self.db.transaction() as conn:
+                rec = {
+                    "rel_path": cand.rel_path,
+                    "folder": cand.folder,
+                    "filename": cand.filename,
+                    "media_type": "video",
+                    "file_size": cand.file_size,
+                    "mtime": cand.mtime,
+                    "ocr_text": combined_ocr,
+                    "thumb_rel_path": cover_thumb,
+                    "content_hash": None,
+                    "embedding_idx": None,
+                    "status": "ok",
+                    **meta,
+                }
+                media_id = self.db.upsert_media(rec, conn=conn)
+
+                local_to_db_frame_id: Dict[int, int] = {}
+                for l_idx, fr in enumerate(frame_records):
+                    rep_local = fr["rep_local_idx"]
+                    rep_db_id = local_to_db_frame_id.get(rep_local) if rep_local != l_idx else None
+                    fid = self.db.insert_video_frame(
+                        media_id=media_id,
+                        timestamp_sec=fr["timestamp_sec"],
+                        end_timestamp_sec=fr["end_timestamp_sec"],
+                        thumb_rel_path=fr["thumb_rel_path"],
+                        embedding_idx=fr["embedding_idx"],
+                        scene_rep_frame_id=rep_db_id,
+                        ocr_text=fr["ocr_text"],
+                        conn=conn,
+                    )
+                    local_to_db_frame_id[l_idx] = fid
+                    self.db.insert_detections(
+                        media_id,
+                        fr["detections"],
+                        frame_id=fid,
+                        timestamp_sec=fr["timestamp_sec"],
+                        conn=conn,
+                    )
+                    self.db.insert_faces(
+                        media_id,
+                        fr["faces"],
+                        frame_id=fid,
+                        timestamp_sec=fr["timestamp_sec"],
+                        conn=conn,
+                    )
+
+                self.db.sync_fts_for_media_ids([media_id], conn=conn)
+
+            return True, len(frame_records), None
+        except Exception as exc:
+            self._log_file_error(cand.rel_path, exc)
+            with self.db.transaction() as conn:
+                self.db.upsert_media(
+                    {
+                        "rel_path": cand.rel_path,
+                        "folder": cand.folder,
+                        "filename": cand.filename,
+                        "media_type": "video",
+                        "file_size": cand.file_size,
+                        "mtime": cand.mtime,
+                        "status": "error",
+                        "error_msg": str(exc)[:500],
+                    },
+                    conn=conn,
+                )
+            return False, 0, str(exc)
+
+    def run(
+        self,
+        archive_override: Optional[Path | str] = None,
+        limit: Optional[int] = None,
+        reindex_errors: bool = False,
+        show_progress: bool = True,
+        install_signal_handlers: bool = True,
+    ) -> Dict[str, Any]:
+        """Spustí kompletní inkrementální indexaci archivu (fotky + videa na 1 FPS)."""
+        t0 = time.perf_counter()
+
+        if archive_override:
+            root = Path(archive_override).resolve()
+            if not root.is_dir():
+                raise FileNotFoundError(f"Složka archivu neexistuje: {root}")
+        else:
+            status = resolve_archive_root(self.config)
+            if not status.connected or not status.resolved_path:
+                raise RuntimeError(status.message)
+            root = Path(status.resolved_path)
+
+        prev_sigint = None
+        if install_signal_handlers and threading.current_thread() is threading.main_thread():
+            def _handle_sigint(signum: int, frame: Any) -> None:
+                if not self.stop_event.is_set():
+                    print("\n[Findex] Přijato přerušení (Ctrl+C) — bezpečně dokončuji aktuální dávku a ukládám DB...")
+                    self.stop_event.set()
+            prev_sigint = signal.signal(signal.SIGINT, _handle_sigint)
+
+        try:
+            photos, videos, skipped = self.discover_pending_files(
+                root, limit=limit, reindex_errors=reindex_errors
+            )
+
+            self.db.set_meta("embedding_model", self.vision.embedding_model_name)
+
+            photo_res = self._index_photos(photos, show_progress=show_progress)
+
+            videos_ok = 0
+            videos_err = 0
+            total_video_frames = 0
+
+            if videos and not self.stop_event.is_set():
+                vid_pbar = tqdm(
+                    total=len(videos),
+                    desc="Videa",
+                    unit="video",
+                    disable=not show_progress,
+                    dynamic_ncols=True,
+                )
+                frame_pbar = tqdm(
+                    desc="Video snímky (1 FPS)",
+                    unit="snímek",
+                    disable=not show_progress,
+                    dynamic_ncols=True,
+                )
+                try:
+                    for v_cand in videos:
+                        if self.stop_event.is_set():
+                            break
+                        vid_pbar.set_description(f"Video: {v_cand.filename[:28]}")
+                        ok, n_frames, err = self._index_single_video(v_cand, frame_pbar=frame_pbar)
+                        if ok:
+                            videos_ok += 1
+                            total_video_frames += n_frames
+                        elif err is not None:
+                            videos_err += 1
+                        vid_pbar.update(1)
+                        vid_pbar.set_postfix_str(self._vram_postfix())
+                        if self.progress_callback:
+                            self.progress_callback({
+                                "stage": "videos",
+                                "done": videos_ok + videos_err,
+                                "total": len(videos),
+                                "frames": total_video_frames,
+                                "errors": videos_err,
+                            })
+                finally:
+                    frame_pbar.close()
+                    vid_pbar.close()
+
+            self.db.set_meta("last_indexed_at", utc_now_iso())
+            elapsed = round(time.perf_counter() - t0, 2)
+            return {
+                "archive_root": str(root),
+                "skipped_unchanged": skipped,
+                "photos_indexed": photo_res["indexed"],
+                "photos_errors": photo_res["errors"],
+                "videos_indexed": videos_ok,
+                "videos_errors": videos_err,
+                "video_frames_indexed": total_video_frames,
+                "interrupted": self.stop_event.is_set(),
+                "elapsed_sec": elapsed,
+            }
+        finally:
+            self.vision.release_vram()
+            self.faces.unload()
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)

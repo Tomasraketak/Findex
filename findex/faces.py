@@ -1,0 +1,464 @@
+"""
+Rozpoznávání a shlukování osob (obličejů) pro Findex:
+- Detekce obličejů a extrakce 512D embeddingů přes ``insightface`` (``buffalo_l``)
+  na ``onnxruntime-gpu`` (s omezením ``gpu_mem_limit`` kvůli sdílení 12 GB VRAM s PyTorch).
+- Ukládání úsporných 160x160 WebP výřezů obličejů na interní SSD pro UI.
+- Paměťově úsporné dvoufázové shlukování:
+  1) Přiřazení nových obličejů k již pojmenovaným osobám podle centroidu.
+  2) Dávkový kosinový DBSCAN (bez O(N^2) matice v RAM -> zvládne i 50 000+ obličejů).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import threading
+from collections import deque
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from PIL import Image
+
+from findex.config import FindexConfig
+from findex.db import FindexDB, utc_now_iso
+from findex.vectors import VectorStore, l2_normalize
+from findex.vision import cleanup_cuda_cache
+
+logger = logging.getLogger(__name__)
+
+
+def save_face_crop_webp(
+    img: Image.Image,
+    bbox_px: Sequence[float],
+    faces_dir: Path,
+    key_seed: str,
+    crop_size: int = 160,
+    quality: int = 80,
+) -> str:
+    """Vyřízne obličej s lehkým 25% okrajem do čtvercového WebP náhledu na SSD."""
+    w, h = img.size
+    x1, y1, x2, y2 = [float(v) for v in bbox_px]
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+    side = max(bw, bh) * 1.45
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+
+    left = int(max(0, round(cx - side / 2.0)))
+    top = int(max(0, round(cy - side / 2.0)))
+    right = int(min(w, round(cx + side / 2.0)))
+    bottom = int(min(h, round(cy + side / 2.0)))
+
+    if right <= left or bottom <= top:
+        crop = img.convert("RGB")
+    else:
+        crop = img.crop((left, top, right, bottom)).convert("RGB")
+
+    crop = crop.resize((crop_size, crop_size), Image.Resampling.LANCZOS)
+    digest = hashlib.blake2b(key_seed.encode("utf-8"), digest_size=12).hexdigest()
+    sub = digest[:2]
+    rel = f"{sub}/{digest}.webp"
+    dest = faces_dir / sub / f"{digest}.webp"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    crop.save(dest, format="WEBP", quality=quality, method=4)
+    return rel
+
+
+class FaceEngine:
+    """Wrapper nad ``insightface`` (``buffalo_l``) běžící na ``onnxruntime-gpu`` nebo CPU."""
+
+    def __init__(self, config: FindexConfig, mock_ai: bool = False) -> None:
+        self.config = config
+        self.mock_ai = mock_ai
+        self._app = None
+        self._lock = threading.RLock()
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._app is not None
+
+    def _build_providers(self) -> List[Any]:
+        try:
+            import onnxruntime as ort
+
+            avail = ort.get_available_providers()
+        except Exception:
+            return ["CPUExecutionProvider"]
+
+        want_gpu = (self.config.device or "auto").lower().strip() in ("auto", "cuda")
+        if want_gpu and "CUDAExecutionProvider" in avail:
+            mem_limit = int(max(0.5, float(self.config.ort_gpu_mem_limit_gb)) * (1024 ** 3))
+            cuda_opts = {
+                "device_id": 0,
+                "arena_extend_strategy": "kSameAsRequested",
+                "gpu_mem_limit": mem_limit,
+                "cudnn_conv_algo_search": "HEURISTIC",
+                "do_copy_in_default_stream": True,
+            }
+            return [("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"]
+        return ["CPUExecutionProvider"]
+
+    def load(self) -> None:
+        if self.mock_ai:
+            return
+        with self._lock:
+            if self._app is not None:
+                return
+            from insightface.app import FaceAnalysis  # type: ignore
+
+            root_dir = self.config.models_cache_path / "insightface"
+            root_dir.mkdir(parents=True, exist_ok=True)
+            providers = self._build_providers()
+            app = FaceAnalysis(
+                name=self.config.face_model,
+                root=str(root_dir),
+                providers=providers,
+            )
+            ctx_id = 0 if any(
+                (isinstance(p, tuple) and p[0] == "CUDAExecutionProvider") or p == "CUDAExecutionProvider"
+                for p in providers
+            ) else -1
+            app.prepare(ctx_id=ctx_id, det_size=(640, 640), det_thresh=float(self.config.face_det_threshold))
+            self._app = app
+
+    def unload(self) -> None:
+        with self._lock:
+            self._app = None
+            cleanup_cuda_cache()
+
+    def _detect_mock_faces(self, img: Image.Image) -> List[Dict[str, Any]]:
+        """
+        Deterministická detekce „syntetického portrétu“ pro smoke-testy bez insightface:
+        hledá teplou pleťovou oválnou oblast v centru snímku (např. vygenerovanou v smoke_test.py).
+        """
+        arr = np.asarray(img.convert("RGB"), dtype=np.float32)
+        h, w = arr.shape[:2]
+        if h < 64 or w < 64:
+            return []
+        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        # Typický odstín pleti v RGB
+        skin_mask = (r > 150) & (g > 100) & (g < 220) & (b > 70) & (b < 190) & (r > g + 15) & (g > b + 10)
+        ys, xs = np.nonzero(skin_mask)
+        if xs.size < (w * h * 0.015):
+            return []
+        x1, x2 = float(xs.min()), float(xs.max())
+        y1, y2 = float(ys.min()), float(ys.max())
+        if (x2 - x1) < self.config.face_min_size_px or (y2 - y1) < self.config.face_min_size_px:
+            return []
+
+        # Stabilní 512D embedding podle barevného podpisu samotného obličeje (bez pozadí v rozích bboxu)
+        mean_rgb = arr[skin_mask].mean(axis=0) / 255.0
+        # Kvantizovat na tón, aby stejná syntetická osoba měla > 0.98 kosinovou podobnost
+        bucket = tuple(int(round(c * 8)) for c in mean_rgb)
+        rng = np.random.default_rng(abs(hash(bucket)) % (2 ** 32))
+        emb = l2_normalize(rng.standard_normal(512).astype(np.float32))
+        return [
+            {
+                "det_score": 0.94,
+                "bbox_px": [x1, y1, x2, y2],
+                "bbox": [
+                    round(x1 / w, 4),
+                    round(y1 / h, 4),
+                    round(x2 / w, 4),
+                    round(y2 / h, 4),
+                ],
+                "embedding": emb,
+            }
+        ]
+
+    def detect_faces(
+        self,
+        img: Image.Image,
+        crop_key_prefix: str = "",
+        save_crops: bool = True,
+    ) -> List[Dict[str, Any]]:
+        if not self.config.enable_faces:
+            return []
+
+        if self.mock_ai:
+            raw_faces = self._detect_mock_faces(img)
+        else:
+            self.load()
+            assert self._app is not None
+            rgb = np.asarray(img.convert("RGB"))
+            # InsightFace vyžaduje BGR
+            bgr = rgb[:, :, ::-1].copy()
+            h, w = bgr.shape[:2]
+            w_safe = max(1, w)
+            h_safe = max(1, h)
+            detected = self._app.get(bgr)
+            raw_faces = []
+            for f in detected:
+                score = float(getattr(f, "det_score", 0.0))
+                if score < self.config.face_det_threshold:
+                    continue
+                bbox = getattr(f, "bbox", None)
+                emb = getattr(f, "normed_embedding", None)
+                if emb is None:
+                    emb = getattr(f, "embedding", None)
+                if bbox is None or emb is None:
+                    continue
+                x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+                if (x2 - x1) < self.config.face_min_size_px or (y2 - y1) < self.config.face_min_size_px:
+                    continue
+                raw_faces.append(
+                    {
+                        "det_score": round(score, 4),
+                        "bbox_px": [x1, y1, x2, y2],
+                        "bbox": [
+                            round(max(0.0, min(1.0, x1 / w_safe)), 4),
+                            round(max(0.0, min(1.0, y1 / h_safe)), 4),
+                            round(max(0.0, min(1.0, x2 / w_safe)), 4),
+                            round(max(0.0, min(1.0, y2 / h_safe)), 4),
+                        ],
+                        "embedding": l2_normalize(np.asarray(emb, dtype=np.float32)),
+                    }
+                )
+
+        out: List[Dict[str, Any]] = []
+        for idx, rf in enumerate(raw_faces):
+            crop_rel = None
+            if save_crops:
+                crop_rel = save_face_crop_webp(
+                    img=img,
+                    bbox_px=rf["bbox_px"],
+                    faces_dir=self.config.faces_dir,
+                    key_seed=f"{crop_key_prefix}#face{idx}",
+                    crop_size=self.config.face_crop_size,
+                )
+            out.append(
+                {
+                    "det_score": rf["det_score"],
+                    "bbox": rf["bbox"],
+                    "crop_rel_path": crop_rel,
+                    "embedding": rf["embedding"],
+                }
+            )
+        return out
+
+
+def _chunked_cosine_dbscan(
+    embeddings: np.ndarray,
+    eps: float = 0.42,
+    min_samples: int = 2,
+    chunk_size: int = 2048,
+) -> np.ndarray:
+    """
+    Paměťově úsporný DBSCAN s kosinovou vzdáleností ``1 - dot(u, v) <= eps``.
+    Místo alokace plné N×N matice (která by u 50 000 obličejů zabrala 10 GB RAM)
+    počítá sousedy po blocích v float32.
+    """
+    n = embeddings.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.int32)
+
+    vecs = l2_normalize(embeddings).astype(np.float32)
+    sim_threshold = 1.0 - float(eps)
+
+    neighbors: List[np.ndarray] = [np.empty(0, dtype=np.int32)] * n
+    for start in range(0, n, chunk_size):
+        end = min(start + chunk_size, n)
+        sim_block = vecs[start:end] @ vecs.T  # (chunk, n)
+        for offset in range(end - start):
+            row_idx = start + offset
+            nbrs = np.nonzero(sim_block[offset] >= sim_threshold)[0].astype(np.int32)
+            neighbors[row_idx] = nbrs
+
+    labels = np.full(n, -1, dtype=np.int32)
+    visited = np.zeros(n, dtype=bool)
+    cluster_id = 0
+
+    for i in range(n):
+        if visited[i]:
+            continue
+        visited[i] = True
+        nbrs = neighbors[i]
+        if nbrs.size < min_samples:
+            continue
+        labels[i] = cluster_id
+        queue: deque[int] = deque(int(x) for x in nbrs if int(x) != i)
+        while queue:
+            j = queue.popleft()
+            if not visited[j]:
+                visited[j] = True
+                j_nbrs = neighbors[j]
+                if j_nbrs.size >= min_samples:
+                    for nxt in j_nbrs:
+                        nxt_i = int(nxt)
+                        if not visited[nxt_i] or labels[nxt_i] == -1:
+                            queue.append(nxt_i)
+            if labels[j] == -1:
+                labels[j] = cluster_id
+        cluster_id += 1
+
+    return labels
+
+
+def cluster_faces(
+    db: FindexDB,
+    face_store: VectorStore,
+    config: FindexConfig,
+    eps: Optional[float] = None,
+    min_samples: Optional[int] = None,
+    reset_unnamed: bool = False,
+    reset_all: bool = False,
+) -> Dict[str, Any]:
+    """
+    Shlukuje 512D embeddingy obličejů do skupin osob (``Osoba #1``, ``Osoba #2``, ...).
+    - Standardně zachovává pojmenované osoby a přiřazuje k nim nové podobné obličeje.
+    - Nové neshluknuté obličeje rozdělí paměťově úsporným kosinovým DBSCANem.
+    - Po skončení automaticky aktualizuje SQLite FTS5 index pro dotčená média.
+    """
+    eps_val = float(eps if eps is not None else config.face_cluster_eps)
+    min_samp = max(1, int(min_samples if min_samples is not None else config.face_cluster_min_samples))
+    assign_thresh = float(config.face_assign_named_threshold)
+
+    affected_media_ids: set[int] = set()
+    assigned_to_existing = 0
+    new_persons_created = 0
+    clustered_new_faces = 0
+    noise_faces = 0
+
+    with db.transaction() as conn:
+        if reset_all:
+            conn.execute("UPDATE faces SET person_id = NULL")
+            conn.execute("DELETE FROM persons")
+        elif reset_unnamed:
+            unnamed_ids = [
+                int(r["id"])
+                for r in conn.execute("SELECT id FROM persons WHERE is_named = 0 AND is_hidden = 0").fetchall()
+            ]
+            if unnamed_ids:
+                ph = ",".join("?" for _ in unnamed_ids)
+                conn.execute(f"UPDATE faces SET person_id = NULL WHERE person_id IN ({ph})", tuple(unnamed_ids))
+                conn.execute(f"DELETE FROM persons WHERE id IN ({ph})", tuple(unnamed_ids))
+
+        # 1. Spočítat centroidy existujících osob (primárně pojmenovaných, případně všech ne-skrytých)
+        existing_persons = conn.execute(
+            "SELECT id, is_named FROM persons WHERE is_hidden = 0"
+        ).fetchall()
+        centroid_ids: List[int] = []
+        centroid_vecs: List[np.ndarray] = []
+        for pr in existing_persons:
+            pid = int(pr["id"])
+            f_rows = conn.execute(
+                "SELECT embedding_idx FROM faces WHERE person_id = ?", (pid,)
+            ).fetchall()
+            if not f_rows:
+                continue
+            emb_indices = [int(r["embedding_idx"]) for r in f_rows]
+            vecs = face_store.get_vectors(emb_indices)
+            if vecs.shape[0] == 0:
+                continue
+            centroid = l2_normalize(vecs.mean(axis=0))
+            centroid_ids.append(pid)
+            centroid_vecs.append(centroid)
+
+        # Načíst všechny nepřiřazené obličeje
+        unassigned_rows = conn.execute(
+            """
+            SELECT id, media_id, det_score, embedding_idx
+            FROM faces
+            WHERE person_id IS NULL
+            ORDER BY id ASC
+            """
+        ).fetchall()
+
+        if not unassigned_rows:
+            total_persons = int(conn.execute("SELECT COUNT(*) FROM persons WHERE is_hidden = 0").fetchone()[0])
+            return {
+                "assigned_to_existing": 0,
+                "new_persons": 0,
+                "clustered_faces": 0,
+                "noise_faces": 0,
+                "total_persons": total_persons,
+            }
+
+        unassigned_emb_idx = [int(r["embedding_idx"]) for r in unassigned_rows]
+        unassigned_vecs = face_store.get_vectors(unassigned_emb_idx)
+
+        remaining_rows: List[Any] = []
+        remaining_vecs_list: List[np.ndarray] = []
+
+        # Fáze A: Přiřazení k již existujícím osobám
+        if centroid_vecs and unassigned_vecs.shape[0] > 0:
+            centroid_mat = np.vstack(centroid_vecs).astype(np.float32)  # (P, D)
+            sims = unassigned_vecs @ centroid_mat.T  # (U, P)
+            best_p_idx = np.argmax(sims, axis=1)
+            best_sims = sims[np.arange(sims.shape[0]), best_p_idx]
+
+            updates: List[Tuple[int, int]] = []
+            for row, vec, p_idx, sim_val in zip(unassigned_rows, unassigned_vecs, best_p_idx, best_sims):
+                if float(sim_val) >= assign_thresh:
+                    pid = centroid_ids[int(p_idx)]
+                    updates.append((pid, int(row["id"])))
+                    affected_media_ids.add(int(row["media_id"]))
+                    assigned_to_existing += 1
+                else:
+                    remaining_rows.append(row)
+                    remaining_vecs_list.append(vec)
+            if updates:
+                conn.executemany("UPDATE faces SET person_id = ? WHERE id = ?", updates)
+        else:
+            remaining_rows = list(unassigned_rows)
+            remaining_vecs_list = [unassigned_vecs[i] for i in range(unassigned_vecs.shape[0])]
+
+        # Fáze B: Kosinový DBSCAN nad zbývajícími nepřiřazenými obličeji
+        if remaining_rows:
+            rem_mat = np.vstack(remaining_vecs_list).astype(np.float32)
+            labels = _chunked_cosine_dbscan(rem_mat, eps=eps_val, min_samples=min_samp)
+
+            clusters: Dict[int, List[Any]] = {}
+            for row, lbl in zip(remaining_rows, labels):
+                lbl_i = int(lbl)
+                if lbl_i < 0:
+                    noise_faces += 1
+                    continue
+                clusters.setdefault(lbl_i, []).append(row)
+
+            # Zjistit nejvyšší existující číslo "Osoba #N"
+            existing_names = [
+                str(r["name"]) for r in conn.execute("SELECT name FROM persons").fetchall()
+            ]
+            next_num = 1
+            for nm in existing_names:
+                if nm.startswith("Osoba #"):
+                    tail = nm[len("Osoba #") :].strip()
+                    if tail.isdigit():
+                        next_num = max(next_num, int(tail) + 1)
+
+            # Seřadit nové shluky od největších po nejmenší
+            now_iso = utc_now_iso()
+            for _, member_rows in sorted(clusters.items(), key=lambda kv: len(kv[1]), reverse=True):
+                best_face = max(member_rows, key=lambda r: float(r["det_score"]))
+                person_name = f"Osoba #{next_num}"
+                next_num += 1
+                cur = conn.execute(
+                    """
+                    INSERT INTO persons (name, is_named, is_hidden, cover_face_id, created_at, updated_at)
+                    VALUES (?, 0, 0, ?, ?, ?)
+                    """,
+                    (person_name, int(best_face["id"]), now_iso, now_iso),
+                )
+                new_pid = int(cur.lastrowid)
+                new_persons_created += 1
+
+                face_updates = [(new_pid, int(r["id"])) for r in member_rows]
+                conn.executemany("UPDATE faces SET person_id = ? WHERE id = ?", face_updates)
+                for r in member_rows:
+                    affected_media_ids.add(int(r["media_id"]))
+                clustered_new_faces += len(member_rows)
+
+        if affected_media_ids:
+            db.sync_fts_for_media_ids(affected_media_ids, conn=conn)
+
+        total_persons = int(conn.execute("SELECT COUNT(*) FROM persons WHERE is_hidden = 0").fetchone()[0])
+
+    return {
+        "assigned_to_existing": assigned_to_existing,
+        "new_persons": new_persons_created,
+        "clustered_faces": clustered_new_faces,
+        "noise_faces": noise_faces,
+        "total_persons": total_persons,
+    }

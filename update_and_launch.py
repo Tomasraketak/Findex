@@ -1,0 +1,135 @@
+"""
+Auto-update spouštěč aplikace Findex (inspirovaný projektem AudioExtracter).
+
+Při spuštění tiše zkontroluje aktualizace z GitHubu (pokud je počítač online;
+v offline režimu se krok okamžitě přeskočí) a spustí webové rozhraní Findex.
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+from typing import Tuple
+
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.path.join(APP_DIR, "auto_update.log")
+
+
+def _log(msg: str) -> None:
+    try:
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
+def _file_sha256(path: str) -> str:
+    if not os.path.isfile(path):
+        return ""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _run_hidden(cmd: list[str], cwd: str, timeout: int = 20) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+        timeout=timeout,
+    )
+
+
+def check_and_apply_git_update(app_dir: str = APP_DIR, branch: str = "main") -> Tuple[bool, str]:
+    if not os.path.isdir(os.path.join(app_dir, ".git")):
+        return False, "Lokální instalace bez .git."
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return False, "Git není na PATH — pokračuji offline."
+
+    req_path = os.path.join(app_dir, "requirements.txt")
+    req_before = _file_sha256(req_path)
+
+    try:
+        fetch_res = _run_hidden([git_exe, "fetch", "origin", branch], cwd=app_dir, timeout=8)
+        if fetch_res.returncode != 0:
+            return False, "Offline — spouštím lokální verzi."
+
+        local_head = _run_hidden([git_exe, "rev-parse", "HEAD"], cwd=app_dir, timeout=5).stdout.strip()
+        remote_head = _run_hidden([git_exe, "rev-parse", f"origin/{branch}"], cwd=app_dir, timeout=5).stdout.strip()
+        if not local_head or not remote_head or local_head == remote_head:
+            return False, "Findex je aktuální."
+
+        pull_res = _run_hidden([git_exe, "pull", "--ff-only", "origin", branch], cwd=app_dir, timeout=25)
+        if pull_res.returncode != 0:
+            pull_res = _run_hidden(
+                [git_exe, "pull", "--autostash", "--ff-only", "origin", branch],
+                cwd=app_dir,
+                timeout=25,
+            )
+        if pull_res.returncode != 0:
+            _log(f"Git pull selhal: {pull_res.stderr.strip()[:300]}")
+            return False, "Aktualizaci nelze automaticky sloučit — spouštím lokální verzi."
+
+        req_after = _file_sha256(req_path)
+        if req_after and req_after != req_before:
+            pip_exe = (
+                os.path.join(app_dir, ".venv", "Scripts", "pip.exe")
+                if os.name == "nt"
+                else os.path.join(app_dir, ".venv", "bin", "pip")
+            )
+            if os.path.isfile(pip_exe):
+                _run_hidden([pip_exe, "install", "-r", req_path], cwd=app_dir, timeout=300)
+                _run_hidden([pip_exe, "install", "--no-deps", "-e", "."], cwd=app_dir, timeout=60)
+
+        icon_path = os.path.join(app_dir, "app_icon.ico")
+        if not os.path.isfile(icon_path):
+            py_exe = (
+                os.path.join(app_dir, ".venv", "Scripts", "python.exe")
+                if os.name == "nt"
+                else sys.executable
+            )
+            gen_script = os.path.join(app_dir, "generate_icon.py")
+            if os.path.isfile(py_exe) and os.path.isfile(gen_script):
+                _run_hidden([py_exe, gen_script], cwd=app_dir, timeout=20)
+
+        _log(f"Aktualizováno na {remote_head[:7]}")
+        return True, f"Aktualizováno na {remote_head[:7]}"
+    except Exception as exc:
+        _log(f"Auto-update výjimka: {exc}")
+        return False, "Offline / chyba aktualizace — spouštím lokální verzi."
+
+
+def main() -> int:
+    updated, msg = check_and_apply_git_update(APP_DIR)
+    print(f"[Findex] {msg}")
+    app_py = os.path.join(APP_DIR, "app.py")
+    py_exec = sys.executable
+    if os.name == "nt":
+        venv_py = os.path.join(APP_DIR, ".venv", "Scripts", "python.exe")
+        if os.path.isfile(venv_py):
+            py_exec = venv_py
+    else:
+        venv_py = os.path.join(APP_DIR, ".venv", "bin", "python")
+        if os.path.isfile(venv_py):
+            py_exec = venv_py
+
+    cmd = [py_exec, app_py] + sys.argv[1:]
+    return subprocess.call(cmd, cwd=APP_DIR)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

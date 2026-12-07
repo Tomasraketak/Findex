@@ -1,0 +1,40 @@
+# ==============================================================================
+# Findex — Závislosti (RTX 5060 Ti Blackwell / CUDA 12.8+ & AMD Ryzen 7 9700X)
+# ==============================================================================
+# POZNÁMKA PRO NVIDIA RTX 5060 Ti (Blackwell):
+# PyTorch s podporou CUDA 12.8+ nainstalujte předem (nebo spusťte setup.bat):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# ==============================================================================
+
+# Webové rozhraní & API
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
+pydantic>=2.7.0
+
+# Zpracování médií, EXIF, HEIC, video & lokace
+numpy>=1.26.0
+pillow>=10.3.0
+pillow-heif>=0.18.0
+imageio-ffmpeg>=0.5.1
+av>=12.0.0
+opencv-python-headless>=4.10.0
+reverse_geocoder>=1.5.1
+tqdm>=4.66.0
+
+# AI Pipeline — SigLIP 2, YOLO11m, InsightFace (buffalo_l), RapidOCR, Clustering
+transformers>=4.51.0
+accelerate>=0.34.0
+safetensors>=0.4.3
+huggingface_hub>=0.25.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+ultralytics>=8.3.0
+insightface>=0.7.3
+onnxruntime-gpu>=1.20.0
+rapidocr-onnxruntime>=1.3.24
+scikit-learn>=1.5.0
+
+# Testy
+pytest>=8.0.0
+httpx>=0.27.0

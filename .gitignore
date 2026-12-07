@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+
+# Local Findex runtime data (SSD index, thumbnails, embeddings, logs, personal config)
+data/
+config.json
+auto_update.log
+*.db
+*.db-wal
+*.db-shm
+*.f16
+*.npy
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

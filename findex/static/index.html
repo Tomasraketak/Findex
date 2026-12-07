@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Findex — Lokální AI vyhledávač fotek a videí</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Horní lišta -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand" id="brand-home" title="Findex — 100% lokální offline archiv">
+        <span class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <rect x="2" y="2" width="24" height="24" rx="7" fill="url(#fx-grad)" />
+            <circle cx="12.5" cy="12.5" r="5" stroke="#fff" stroke-width="2.2" />
+            <path d="M16.5 16.5L21 21" stroke="#fff" stroke-width="2.4" stroke-linecap="round" />
+            <defs>
+              <linearGradient id="fx-grad" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#3b82f6" />
+                <stop offset="1" stop-color="#8b5cf6" />
+              </linearGradient>
+            </defs>
+          </svg>
+        </span>
+        <div>
+          <span class="brand-title">Findex</span>
+          <span class="brand-stats" id="header-stats">Načítám archiv…</span>
+        </div>
+      </div>
+
+      <nav class="main-nav" aria-label="Hlavní navigace">
+        <button class="nav-tab active" data-tab="gallery">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor"><path d="M4 3a2 2 0 00-2 2v10a2 2 0 002 2h12a2 2 0 002-2V5a2 2 0 00-2-2H4zm12 12H4l4-8 3 6 2-4 3 6z"/></svg>
+          <span>Galerie &amp; Hledání</span>
+        </button>
+        <button class="nav-tab" data-tab="people">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor"><path d="M9 6a3 3 0 11-6 0 3 3 0 016 0zM17 6a3 3 0 11-6 0 3 3 0 016 0zM12.93 17c.046-.327.07-.66.07-1a6.97 6.97 0 00-1.5-4.33A5 5 0 0119 16v1h-6.07zM6 11a5 5 0 015 5v1H1v-1a5 5 0 015-5z"/></svg>
+          <span>Lidé</span>
+          <span class="nav-badge" id="nav-people-count">0</span>
+        </button>
+        <button class="nav-tab" data-tab="duplicates">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor"><path d="M7 3a2 2 0 00-2 2v8a2 2 0 002 2h8a2 2 0 002-2V5a2 2 0 00-2-2H7z"/><path d="M3 7a2 2 0 012-2v10h10a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" opacity="0.6"/></svg>
+          <span>Duplicity <small>(jen ke čtení)</small></span>
+          <span class="nav-badge" id="nav-dups-count">0</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <button class="hdd-pill disconnected" id="hdd-status-btn" title="Klikněte pro nastavení cesty k externímu disku">
+        <span class="hdd-dot"></span>
+        <span id="hdd-status-text">Kontroluji HDD…</span>
+      </button>
+      <button class="icon-btn" id="btn-refresh-status" title="Znovu ověřit připojený HDD a statistiky">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor"><path fill-rule="evenodd" d="M4 2a1 1 0 011 1v2.101a7.002 7.002 0 0111.601 2.566 1 1 0 11-1.885.666A5.002 5.002 0 005.999 7H9a1 1 0 010 2H4a1 1 0 01-1-1V3a1 1 0 011-1zm.008 9.057a1 1 0 011.276.61A5.002 5.002 0 0014.001 13H11a1 1 0 110-2h5a1 1 0 011 1v5a1 1 0 11-2 0v-2.101a7.002 7.002 0 01-11.601-2.566 1 1 0 01.61-1.276z" clip-rule="evenodd"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-export-catalog" title="Exportovat textový rejstřík celého archivu (.txt)">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor"><path fill-rule="evenodd" d="M3 17a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zm3.293-7.707a1 1 0 011.414 0L9 10.586V3a1 1 0 112 0v7.586l1.293-1.293a1 1 0 111.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z" clip-rule="evenodd"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- ZÁLOŽKA 1: GALERIE & HLEDÁNÍ -->
+  <main class="view active" id="view-gallery">
+    <div class="gallery-layout">
+      <!-- Postranní panel filtrů -->
+      <aside class="sidebar" id="filter-sidebar">
+        <div class="sidebar-header">
+          <h2>Filtry</h2>
+          <button class="btn-link" id="btn-clear-filters">Vymazat vše</button>
+        </div>
+
+        <div class="filter-group">
+          <label class="filter-label">Typ média</label>
+          <div class="segmented" id="media-type-seg">
+            <button class="seg-btn active" data-type="all">Vše</button>
+            <button class="seg-btn" data-type="photo">Fotky</button>
+            <button class="seg-btn" data-type="video">Videa</button>
+          </div>
+        </div>
+
+        <div class="filter-group">
+          <label class="filter-label">Datum pořízení</label>
+          <div class="date-row">
+            <input type="date" id="filter-date-from" class="input-sm" title="Od data" />
+            <span class="date-sep">–</span>
+            <input type="date" id="filter-date-to" class="input-sm" title="Do data" />
+          </div>
+        </div>
+
+        <div class="filter-group">
+          <label class="filter-label" for="filter-location">Město / Stát</label>
+          <select id="filter-location" class="select-sm">
+            <option value="">Všechny lokace</option>
+          </select>
+        </div>
+
+        <div class="filter-group">
+          <label class="filter-label" for="filter-folder">Složka v archivu</label>
+          <select id="filter-folder" class="select-sm">
+            <option value="">Všechny složky</option>
+          </select>
+        </div>
+
+        <div class="filter-group">
+          <div class="filter-label-row">
+            <label class="filter-label">Osoby</label>
+            <span class="muted-xs" id="sidebar-persons-hint">lze kombinovat</span>
+          </div>
+          <div class="person-chips" id="sidebar-persons">
+            <div class="muted-xs">Zatím žádné shluknuté osoby</div>
+          </div>
+        </div>
+
+        <div class="filter-group">
+          <div class="filter-label-row">
+            <label class="filter-label">Předměty / Štítky</label>
+            <input type="text" id="object-filter-search" class="input-xs" placeholder="Filtrovat štítky…" />
+          </div>
+          <div class="object-chips" id="sidebar-objects">
+            <div class="muted-xs">Zatím žádné detekované předměty</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Hlavní plocha hledání a mřížky -->
+      <section class="gallery-main">
+        <div class="search-bar-wrap">
+          <form class="search-form" id="search-form">
+            <div class="search-input-box">
+              <svg class="search-icon" viewBox="0 0 20 20" width="18" height="18" fill="currentColor">
+                <path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"/>
+              </svg>
+              <input
+                type="text"
+                id="search-input"
+                placeholder="Hledejte česky i anglicky… např. „západ slunce u moře“, „pes na kole“, OCR text z dokumentu…"
+                autocomplete="off"
+              />
+              <button type="button" class="clear-search-btn hidden" id="btn-clear-search" title="Vyčistit hledání">✕</button>
+            </div>
+
+            <div class="mode-toggle" id="search-mode-toggle" role="group" aria-label="Režim vyhledávání">
+              <button type="button" class="mode-btn active" data-mode="all" title="Kombinuje AI popis scény, OCR text, předměty i jména osob">Vše</button>
+              <button type="button" class="mode-btn" data-mode="visual" title="Čisté sémantické AI vyhledávání (SigLIP 2)">Vizuální AI</button>
+              <button type="button" class="mode-btn" data-mode="ocr" title="Pouze text přečtený z obrázků a videí (RapidOCR + FTS5)">OCR text</button>
+            </div>
+
+            <button type="submit" class="btn-primary">Hledat</button>
+          </form>
+
+          <div class="results-toolbar">
+            <div class="results-meta">
+              <button class="btn-ghost mobile-filter-btn" id="btn-toggle-sidebar">☰ Filtry</button>
+              <span id="results-count">Načítám…</span>
+              <div class="active-chips" id="active-filter-chips"></div>
+            </div>
+            <div class="sort-wrap">
+              <label for="sort-select" class="muted-xs">Řazení:</label>
+              <select id="sort-select" class="select-xs">
+                <option value="relevance">Relevance</option>
+                <option value="newest">Nejnovější</option>
+                <option value="oldest">Nejstarší</option>
+                <option value="largest">Největší soubor</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="media-grid" id="media-grid"></div>
+
+        <div class="empty-state hidden" id="gallery-empty">
+          <div class="empty-icon">🔍</div>
+          <h3>Nic nebylo nalezeno</h3>
+          <p id="gallery-empty-desc">Zkuste upravit dotaz, přepnout režim hledání nebo zrušit některé filtry.</p>
+        </div>
+
+        <div class="load-more-wrap hidden" id="load-more-wrap">
+          <button class="btn-secondary" id="btn-load-more">Načíst další výsledky</button>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ZÁLOŽKA 2: LIDÉ -->
+  <main class="view" id="view-people">
+    <div class="page-container">
+      <div class="page-header">
+        <div>
+          <h1>Lidé v archivu</h1>
+          <p class="subtitle">Automaticky seskupené osoby z fotek i 1FPS snímků videí. Kliknutím na osobu zobrazíte všechny její záběry.</p>
+        </div>
+        <div class="page-actions">
+          <input type="text" id="people-search-input" class="input-sm" placeholder="Hledat osobu…" />
+          <label class="checkbox-label">
+            <input type="checkbox" id="toggle-hidden-people" />
+            <span>Zobrazit skrytý šum</span>
+          </label>
+          <button class="btn-secondary" id="btn-merge-mode">Sloučit shluky</button>
+          <button class="btn-primary" id="btn-run-cluster">Spustit shlukování</button>
+        </div>
+      </div>
+
+      <div class="merge-banner hidden" id="merge-banner">
+        <div>
+          <strong>Režim slučování osob:</strong>
+          <span id="merge-status-text">Vyberte 2 nebo více osob ke sloučení. První vybraná osoba bude cílová.</span>
+        </div>
+        <div class="merge-banner-actions">
+          <button class="btn-primary" id="btn-confirm-merge" disabled>Sloučit vybrané</button>
+          <button class="btn-ghost" id="btn-cancel-merge">Zrušit</button>
+        </div>
+      </div>
+
+      <div class="people-grid" id="people-grid"></div>
+
+      <div class="empty-state hidden" id="people-empty">
+        <div class="empty-icon">👤</div>
+        <h3>Zatím žádné seskupené osoby</h3>
+        <p>Po indexaci spusťte tlačítko <strong>Spustit shlukování</strong> nebo příkaz <code>findex cluster-faces</code>.</p>
+      </div>
+    </div>
+  </main>
+
+  <!-- ZÁLOŽKA 3: DUPLICITY (JEN KE ČTENÍ) -->
+  <main class="view" id="view-duplicates">
+    <div class="page-container">
+      <div class="page-header">
+        <div>
+          <div class="title-row">
+            <h1>Duplicitní fotky</h1>
+            <span class="readonly-pill">🔒 Přísně jen ke čtení — bez mazání</span>
+          </div>
+          <p class="subtitle">Detekce na základě stejné velikosti, klíčových EXIF metadat a částečného BLAKE2b hashe. Funguje plně i při odpojeném HDD.</p>
+        </div>
+        <div class="page-actions">
+          <select id="dup-level-filter" class="select-sm">
+            <option value="">Všechny shody</option>
+            <option value="exact_binary">100% binární kopie (hash)</option>
+            <option value="metadata_size">Shoda velikosti a metadat</option>
+          </select>
+          <button class="btn-secondary" id="btn-export-dup-csv">Export CSV</button>
+          <button class="btn-secondary" id="btn-export-dup-txt">Export TXT</button>
+          <button class="btn-primary" id="btn-scan-dups">Znovu zkontrolovat duplicity</button>
+        </div>
+      </div>
+
+      <div class="kpi-row" id="dup-kpis">
+        <div class="kpi-card">
+          <span class="kpi-label">Skupin duplicit</span>
+          <strong class="kpi-value" id="kpi-dup-groups">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Duplicitních souborů</span>
+          <strong class="kpi-value" id="kpi-dup-files">0</strong>
+        </div>
+        <div class="kpi-card accent">
+          <span class="kpi-label">Obsazené místo navíc</span>
+          <strong class="kpi-value" id="kpi-dup-wasted">0 B</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">100% binární / Metadata</span>
+          <strong class="kpi-value" id="kpi-dup-split">0 / 0</strong>
+        </div>
+      </div>
+
+      <div class="dup-list" id="dup-list"></div>
+
+      <div class="empty-state hidden" id="dup-empty">
+        <div class="empty-icon">✨</div>
+        <h3>Žádné duplicitní fotky nebyly nalezeny</h3>
+        <p>Klikněte na <strong>Znovu zkontrolovat duplicity</strong> nebo spusťte <code>findex find-duplicates</code>.</p>
+      </div>
+    </div>
+  </main>
+
+  <!-- LIGHTBOX MODAL -->
+  <div class="modal-backdrop hidden" id="lightbox-modal" role="dialog" aria-modal="true">
+    <div class="lightbox-shell">
+      <button class="lb-close" id="lb-close" title="Zavřít (Esc)">✕</button>
+      <button class="lb-nav lb-prev" id="lb-prev" title="Předchozí (←)">‹</button>
+      <button class="lb-nav lb-next" id="lb-next" title="Další (→)">›</button>
+
+      <div class="lb-stage" id="lb-stage"></div>
+
+      <aside class="lb-sidebar">
+        <div class="lb-header">
+          <h3 id="lb-filename">–</h3>
+          <div class="lb-relpath-row">
+            <code id="lb-relpath">–</code>
+          </div>
+          <div class="lb-actions" id="lb-actions"></div>
+        </div>
+
+        <div class="lb-scroll">
+          <section class="lb-section">
+            <h4>Informace &amp; EXIF</h4>
+            <dl class="meta-grid" id="lb-meta-grid"></dl>
+            <div class="exif-pills" id="lb-exif-pills"></div>
+          </section>
+
+          <section class="lb-section hidden" id="lb-persons-section">
+            <h4>Rozpoznané osoby</h4>
+            <div class="lb-person-list" id="lb-persons"></div>
+          </section>
+
+          <section class="lb-section hidden" id="lb-objects-section">
+            <h4>Rozpoznané předměty</h4>
+            <div class="lb-tag-list" id="lb-objects"></div>
+          </section>
+
+          <section class="lb-section hidden" id="lb-ocr-section">
+            <div class="section-head-row">
+              <h4>OCR text</h4>
+              <button class="btn-link" id="lb-copy-ocr">Kopírovat</button>
+            </div>
+            <pre class="ocr-box" id="lb-ocr-text"></pre>
+          </section>
+
+          <section class="lb-section hidden" id="lb-timeline-section">
+            <h4>Časová osa videa (1 FPS)</h4>
+            <div class="timeline-list" id="lb-timeline"></div>
+          </section>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- MODAL: NASTAVENÍ EXTERNÍHO HDD -->
+  <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <h3>Nastavení externího HDD (přísně READ-ONLY)</h3>
+        <button class="icon-btn" id="settings-close">✕</button>
+      </div>
+      <form id="settings-form" class="dialog-body">
+        <p class="muted-sm">
+          Databáze ukládá výhradně relativní cesty. Pro odolnost vůči změně písmene disku ve Windows
+          můžete zadat název svazku nebo volitelný značkovací soubor na disku.
+        </p>
+
+        <label class="field-label">
+          <span>Cesta ke kořeni archivu</span>
+          <input type="text" id="cfg-archive-root" class="input-md" placeholder="např. E:\Fotky nebo /mnt/archiv" />
+        </label>
+
+        <label class="field-label">
+          <span>Název svazku HDD (volitelné — Windows Volume Label)</span>
+          <input type="text" id="cfg-volume-label" class="input-md" placeholder="např. ARCHIV_HDD" />
+        </label>
+
+        <label class="field-label">
+          <span>Podsložka na svazku (volitelné)</span>
+          <input type="text" id="cfg-subpath" class="input-md" placeholder="např. Fotky" />
+        </label>
+
+        <label class="field-label">
+          <span>Značkovací soubor na disku (volitelné, jen ke čtení)</span>
+          <input type="text" id="cfg-marker-file" class="input-md" placeholder="např. .findex-archive" />
+        </label>
+
+        <div class="status-box" id="cfg-status-box"></div>
+
+        <div class="dialog-footer">
+          <button type="button" class="btn-ghost" id="settings-cancel">Zavřít</button>
+          <button type="submit" class="btn-primary">Uložit &amp; ověřit HDD</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: PŘEJMENOVÁNÍ OSOBY -->
+  <div class="modal-backdrop hidden" id="rename-modal" role="dialog" aria-modal="true">
+    <div class="dialog-card dialog-sm">
+      <div class="dialog-header">
+        <h3>Přejmenovat osobu</h3>
+        <button class="icon-btn" id="rename-close">✕</button>
+      </div>
+      <form id="rename-form" class="dialog-body">
+        <input type="hidden" id="rename-person-id" />
+        <label class="field-label">
+          <span>Jméno osoby</span>
+          <input type="text" id="rename-person-input" class="input-md" placeholder="např. Tomáš, Jana…" required />
+        </label>
+        <div class="dialog-footer">
+          <button type="button" class="btn-ghost" id="rename-cancel">Zrušit</button>
+          <button type="submit" class="btn-primary">Uložit jméno</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast notifikace -->
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

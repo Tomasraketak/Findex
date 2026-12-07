@@ -1,0 +1,696 @@
+"""
+Extrakce metadat (EXIF + HEIC/HEIF + video ffprobe/PyAV), offline převod GPS -> město/stát,
+RapidOCR na CPU, generování offline WebP náhledů a rychlý read-only částečný BLAKE2b hash.
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import struct
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+from PIL import ExifTags, Image, ImageOps
+
+from findex.coco_cz import country_name_cz
+from findex.env_check import CREATE_NO_WINDOW, find_ffmpeg_executable, find_ffprobe_executable
+
+# Registrace HEIC/HEIF/AVIF dekodéru v Pillow (iPhone fotky apod.)
+try:
+    import pillow_heif  # type: ignore
+
+    pillow_heif.register_heif_opener()
+    HEIF_ENABLED = True
+except Exception:
+    HEIF_ENABLED = False
+
+# Mapování tag ID -> název pro čistý EXIF JSON
+_TAG_NAMES = {k: v for k, v in ExifTags.TAGS.items()}
+_GPS_TAG_NAMES = {k: v for k, v in ExifTags.GPSTAGS.items()}
+
+# Běžné vzory data v názvech souborů z telefonů a fotoaparátů
+_FILENAME_DATE_PATTERNS = [
+    re.compile(r"(?<!\d)(20\d{2}|19\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])[-_ T.]?([01]\d|2[0-3])[-_.]?([0-5]\d)[-_.]?([0-5]\d)(?!\d)"),
+    re.compile(r"(?<!\d)(20\d{2}|19\d{2})[-_.](0[1-9]|1[0-2])[-_.](0[1-9]|[12]\d|3[01])(?!\d)"),
+]
+
+_ISO6709_RE = re.compile(r"([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)")
+
+
+def compute_partial_hash_from_bytes(data: bytes, chunk_kb: int = 64) -> str:
+    """
+    Rychlý BLAKE2b hash složený z přesné velikosti + prvních N KB + posledních N KB souboru.
+    Používá se přímo nad bajty načtenými sekvenčně z HDD bez druhého čtení z disku.
+    """
+    size = len(data)
+    chunk_bytes = max(4096, int(chunk_kb) * 1024)
+    h = hashlib.blake2b(digest_size=20)
+    h.update(struct.pack("<Q", size))
+    if size <= chunk_bytes * 2:
+        h.update(data)
+    else:
+        h.update(data[:chunk_bytes])
+        h.update(data[-chunk_bytes:])
+    return h.hexdigest()
+
+
+def compute_partial_hash_from_file(file_path: Path | str, chunk_kb: int = 64) -> str:
+    """
+    Přísně read-only částečný BLAKE2b hash souboru na disku (velikost + prvních 64 KB + posledních 64 KB).
+    """
+    p = Path(file_path)
+    size = p.stat().st_size
+    chunk_bytes = max(4096, int(chunk_kb) * 1024)
+    h = hashlib.blake2b(digest_size=20)
+    h.update(struct.pack("<Q", size))
+    with open(p, "rb") as f:
+        if size <= chunk_bytes * 2:
+            h.update(f.read())
+        else:
+            h.update(f.read(chunk_bytes))
+            f.seek(max(0, size - chunk_bytes))
+            h.update(f.read(chunk_bytes))
+    return h.hexdigest()
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        if hasattr(val, "numerator") and hasattr(val, "denominator"):
+            if val.denominator == 0:
+                return None
+            f = float(val.numerator) / float(val.denominator)
+        elif isinstance(val, tuple) and len(val) == 2:
+            if val[1] == 0:
+                return None
+            f = float(val[0]) / float(val[1])
+        else:
+            f = float(val)
+        return f if math.isfinite(f) else None
+    except Exception:
+        return None
+
+
+def _clean_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        text = val.decode("utf-8", errors="ignore")
+    else:
+        text = str(val)
+    return text.replace("\x00", "").strip()
+
+
+def _normalize_exif_datetime(raw: str) -> Optional[str]:
+    text = _clean_str(raw)
+    if not text or text.startswith("0000"):
+        return None
+    # EXIF formát: "2024:07:15 14:30:22" nebo ISO "2024-07-15T14:30:22Z"
+    m = re.match(
+        r"^(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})",
+        text,
+    )
+    if m:
+        y, mo, d, hh, mm, ss = [int(x) for x in m.groups()]
+        if 1970 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+    m2 = re.match(r"^(\d{4})[:\-](\d{2})[:\-](\d{2})", text)
+    if m2:
+        y, mo, d = [int(x) for x in m2.groups()]
+        if 1970 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d} 00:00:00"
+    return None
+
+
+def parse_date_from_filename(filename: str) -> Optional[str]:
+    stem = Path(filename).stem
+    for pat in _FILENAME_DATE_PATTERNS:
+        m = pat.search(stem)
+        if not m:
+            continue
+        groups = m.groups()
+        if len(groups) == 6:
+            y, mo, d, hh, mm, ss = [int(x) for x in groups]
+            return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+        if len(groups) == 3:
+            y, mo, d = [int(x) for x in groups]
+            return f"{y:04d}-{mo:02d}-{d:02d} 00:00:00"
+    return None
+
+
+def mtime_to_iso(mtime: float) -> str:
+    try:
+        dt = datetime.datetime.fromtimestamp(mtime)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _dms_to_decimal(dms: Any, ref: str) -> Optional[float]:
+    if not isinstance(dms, (tuple, list)) or len(dms) < 3:
+        return None
+    deg = _safe_float(dms[0])
+    minutes = _safe_float(dms[1])
+    sec = _safe_float(dms[2])
+    if deg is None or minutes is None or sec is None:
+        return None
+    dec = deg + minutes / 60.0 + sec / 3600.0
+    if ref.upper() in ("S", "W"):
+        dec = -abs(dec)
+    if not math.isfinite(dec):
+        return None
+    return round(dec, 6)
+
+
+def _format_camera_model(make: str, model: str) -> str:
+    make_c = make.strip()
+    model_c = model.strip()
+    if not model_c:
+        return make_c
+    if not make_c:
+        return model_c
+    if model_c.lower().startswith(make_c.lower()):
+        return model_c
+    return f"{make_c} {model_c}"
+
+
+class OfflineGeocoder:
+    """
+    Offline převod GPS souřadnic -> město / region / stát pomocí ``reverse_geocoder``
+    v bezpečném jednovláknovém režimu ``mode=1`` (bez spawnování podprocesů na Windows).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cache: Dict[Tuple[float, float], Dict[str, str]] = {}
+        self._rg = None
+        self._available: Optional[bool] = None
+
+    def _ensure_loaded(self) -> bool:
+        if self._available is not None:
+            return self._available
+        try:
+            import reverse_geocoder as rg  # type: ignore
+
+            self._rg = rg
+            self._available = True
+        except Exception:
+            self._available = False
+        return self._available
+
+    def lookup(self, lat: Optional[float], lon: Optional[float]) -> Dict[str, str]:
+        if lat is None or lon is None:
+            return {}
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return {}
+        # Zaokrouhlení na ~110 m pro okamžitou cache trefu u fotek ze stejného místa
+        key = (round(float(lat), 3), round(float(lon), 3))
+        cached = self._cache.get(key)
+        if cached is not None:
+            return dict(cached)
+
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return dict(cached)
+            if not self._ensure_loaded() or self._rg is None:
+                return {}
+            try:
+                res_list = self._rg.search([(float(lat), float(lon))], mode=1, verbose=False)
+                if not res_list:
+                    return {}
+                top = res_list[0]
+                cc = _clean_str(top.get("cc", "")).upper()
+                out = {
+                    "city": _clean_str(top.get("name", "")),
+                    "admin1": _clean_str(top.get("admin1", "")),
+                    "country_code": cc,
+                    "country": country_name_cz(cc),
+                }
+                self._cache[key] = out
+                return dict(out)
+            except Exception:
+                return {}
+
+
+_GLOBAL_GEOCODER = OfflineGeocoder()
+
+
+def reverse_geocode_offline(lat: Optional[float], lon: Optional[float]) -> Dict[str, str]:
+    return _GLOBAL_GEOCODER.lookup(lat, lon)
+
+
+def extract_photo_metadata(
+    img: Image.Image,
+    filename: str,
+    mtime: float,
+    geocoder: Optional[OfflineGeocoder] = None,
+) -> Dict[str, Any]:
+    """Extrahuje EXIF (datum, foťák, rozlišení, GPS -> město/stát) s bezpečným fallbackem."""
+    geo = geocoder or _GLOBAL_GEOCODER
+    width, height = img.size
+    exif_summary: Dict[str, Any] = {}
+
+    camera_make = ""
+    camera_model = ""
+    taken_at: Optional[str] = None
+    taken_at_source: str = "mtime"
+    gps_lat: Optional[float] = None
+    gps_lon: Optional[float] = None
+
+    try:
+        exif = img.getexif()
+        if exif:
+            # Základní IFD
+            camera_make = _clean_str(exif.get(271, ""))
+            camera_model = _clean_str(exif.get(272, ""))
+            base_dt = _normalize_exif_datetime(_clean_str(exif.get(306, "")))
+
+            # Exif Sub-IFD (0x8769)
+            exif_ifd = {}
+            try:
+                exif_ifd = exif.get_ifd(0x8769) or {}
+            except Exception:
+                exif_ifd = {}
+
+            dt_orig = _normalize_exif_datetime(_clean_str(exif_ifd.get(36867, "")))
+            dt_dig = _normalize_exif_datetime(_clean_str(exif_ifd.get(36868, "")))
+            chosen_dt = dt_orig or dt_dig or base_dt
+            if chosen_dt:
+                taken_at = chosen_dt
+                taken_at_source = "exif"
+
+            # Technické údaje pro Lightbox
+            fnum = _safe_float(exif_ifd.get(33437))
+            if fnum:
+                exif_summary["aperture"] = f"f/{fnum:.1f}"
+            exp = _safe_float(exif_ifd.get(33434))
+            if exp and exp > 0:
+                exif_summary["exposure"] = f"1/{int(round(1.0 / exp))} s" if exp < 0.5 else f"{exp:.2f} s"
+            iso = exif_ifd.get(34855)
+            if isinstance(iso, (tuple, list)) and iso:
+                iso = iso[0]
+            if iso:
+                exif_summary["iso"] = int(iso) if str(iso).isdigit() else _clean_str(iso)
+            focal = _safe_float(exif_ifd.get(37386))
+            if focal:
+                exif_summary["focal_length"] = f"{focal:.0f} mm"
+            lens = _clean_str(exif_ifd.get(42036, ""))
+            if lens:
+                exif_summary["lens"] = lens
+            software = _clean_str(exif.get(305, ""))
+            if software:
+                exif_summary["software"] = software
+
+            # GPS Sub-IFD (0x8825)
+            gps_ifd = {}
+            try:
+                gps_ifd = exif.get_ifd(0x8825) or {}
+            except Exception:
+                gps_ifd = {}
+
+            if gps_ifd:
+                lat_ref = _clean_str(gps_ifd.get(1, "N")) or "N"
+                lon_ref = _clean_str(gps_ifd.get(3, "E")) or "E"
+                gps_lat = _dms_to_decimal(gps_ifd.get(2), lat_ref)
+                gps_lon = _dms_to_decimal(gps_ifd.get(4), lon_ref)
+    except Exception:
+        pass
+
+    if not taken_at:
+        fn_dt = parse_date_from_filename(filename)
+        if fn_dt:
+            taken_at = fn_dt
+            taken_at_source = "filename"
+        else:
+            taken_at = mtime_to_iso(mtime)
+            taken_at_source = "mtime"
+
+    full_model = _format_camera_model(camera_make, camera_model)
+    if full_model:
+        exif_summary["camera"] = full_model
+
+    loc = geo.lookup(gps_lat, gps_lon) if (gps_lat is not None and gps_lon is not None) else {}
+
+    return {
+        "width": int(width),
+        "height": int(height),
+        "taken_at": taken_at,
+        "taken_at_source": taken_at_source,
+        "camera_make": camera_make or None,
+        "camera_model": full_model or None,
+        "gps_lat": gps_lat,
+        "gps_lon": gps_lon,
+        "city": loc.get("city") or None,
+        "admin1": loc.get("admin1") or None,
+        "country_code": loc.get("country_code") or None,
+        "country": loc.get("country") or None,
+        "exif_json": exif_summary,
+    }
+
+
+def _parse_iso6709_location(loc_str: str) -> Tuple[Optional[float], Optional[float]]:
+    if not loc_str:
+        return None, None
+    m = _ISO6709_RE.search(loc_str.strip())
+    if not m:
+        return None, None
+    try:
+        lat = round(float(m.group(1)), 6)
+        lon = round(float(m.group(2)), 6)
+        if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+            return lat, lon
+    except Exception:
+        pass
+    return None, None
+
+
+def extract_video_metadata(
+    abs_path: Path | str,
+    filename: str,
+    mtime: float,
+    geocoder: Optional[OfflineGeocoder] = None,
+) -> Dict[str, Any]:
+    """
+    Extrahuje metadata videa přes ``ffprobe``, případně ``PyAV`` nebo ``ffmpeg -i`` fallback.
+    Započítává rotaci telefonu, datum pořízení, GPS tagy z mobilů a kodek.
+    """
+    geo = geocoder or _GLOBAL_GEOCODER
+    p = Path(abs_path)
+
+    width: Optional[int] = None
+    height: Optional[int] = None
+    duration_sec: float = 0.0
+    fps: float = 0.0
+    rotation: int = 0
+    taken_at: Optional[str] = None
+    taken_at_source: str = "mtime"
+    camera_make: str = ""
+    camera_model: str = ""
+    gps_lat: Optional[float] = None
+    gps_lon: Optional[float] = None
+    exif_summary: Dict[str, Any] = {}
+
+    ffprobe_exe = find_ffprobe_executable()
+    probed = False
+
+    if ffprobe_exe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_exe,
+                    "-v", "quiet",
+                    "-print_format", "json",
+                    "-show_format",
+                    "-show_streams",
+                    str(p),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+                timeout=15,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                fmt = data.get("format") or {}
+                tags = {str(k).lower(): str(v) for k, v in (fmt.get("tags") or {}).items()}
+                if fmt.get("duration"):
+                    duration_sec = float(fmt["duration"])
+
+                for stream in data.get("streams") or []:
+                    if stream.get("codec_type") == "video" and width is None:
+                        width = int(stream.get("width") or 0) or None
+                        height = int(stream.get("height") or 0) or None
+                        exif_summary["video_codec"] = str(stream.get("codec_name") or "")
+                        r_fps = str(stream.get("avg_frame_rate") or stream.get("r_frame_rate") or "0/1")
+                        if "/" in r_fps:
+                            num, den = r_fps.split("/", 1)
+                            if float(den) > 0:
+                                fps = round(float(num) / float(den), 3)
+                        st_tags = {str(k).lower(): str(v) for k, v in (stream.get("tags") or {}).items()}
+                        if "rotate" in st_tags:
+                            try:
+                                rotation = int(st_tags["rotate"])
+                            except Exception:
+                                pass
+                        for side in stream.get("side_data_list") or []:
+                            if "rotation" in side:
+                                try:
+                                    rotation = int(round(float(side["rotation"])))
+                                except Exception:
+                                    pass
+                        tags.update({k: v for k, v in st_tags.items() if k not in tags})
+                    elif stream.get("codec_type") == "audio" and "audio_codec" not in exif_summary:
+                        exif_summary["audio_codec"] = str(stream.get("codec_name") or "")
+
+                creation = tags.get("creation_time") or tags.get("com.apple.quicktime.creationdate")
+                if creation:
+                    parsed = _normalize_exif_datetime(creation)
+                    if parsed:
+                        taken_at = parsed
+                        taken_at_source = "video_meta"
+
+                camera_make = tags.get("com.apple.quicktime.make", "") or tags.get("make", "")
+                camera_model = tags.get("com.apple.quicktime.model", "") or tags.get("model", "")
+                loc_tag = (
+                    tags.get("location")
+                    or tags.get("com.apple.quicktime.location.iso6709")
+                    or tags.get("location-eng")
+                    or ""
+                )
+                if loc_tag:
+                    gps_lat, gps_lon = _parse_iso6709_location(loc_tag)
+                probed = True
+        except Exception:
+            probed = False
+
+    # Fallback 1: PyAV
+    if not probed:
+        try:
+            import av  # type: ignore
+
+            with av.open(str(p)) as container:
+                if container.duration:
+                    duration_sec = round(float(container.duration) / float(av.time_base), 3)
+                meta = {str(k).lower(): str(v) for k, v in (container.metadata or {}).items()}
+                creation = meta.get("creation_time") or meta.get("com.apple.quicktime.creationdate")
+                if creation:
+                    parsed = _normalize_exif_datetime(creation)
+                    if parsed:
+                        taken_at = parsed
+                        taken_at_source = "video_meta"
+                camera_make = meta.get("com.apple.quicktime.make", "")
+                camera_model = meta.get("com.apple.quicktime.model", "")
+                loc_tag = meta.get("location") or meta.get("com.apple.quicktime.location.iso6709") or ""
+                if loc_tag:
+                    gps_lat, gps_lon = _parse_iso6709_location(loc_tag)
+
+                if container.streams.video:
+                    vs = container.streams.video[0]
+                    width = int(vs.codec_context.width or 0) or None
+                    height = int(vs.codec_context.height or 0) or None
+                    exif_summary["video_codec"] = str(vs.codec_context.name or "")
+                    if vs.average_rate:
+                        fps = round(float(vs.average_rate), 3)
+                    st_meta = {str(k).lower(): str(v) for k, v in (vs.metadata or {}).items()}
+                    if "rotate" in st_meta:
+                        try:
+                            rotation = int(st_meta["rotate"])
+                        except Exception:
+                            pass
+                if container.streams.audio:
+                    exif_summary["audio_codec"] = str(container.streams.audio[0].codec_context.name or "")
+                probed = True
+        except Exception:
+            pass
+
+    # Fallback 2: ffmpeg -i stderr
+    if not probed:
+        ffmpeg_exe = find_ffmpeg_executable()
+        if ffmpeg_exe:
+            try:
+                proc = subprocess.run(
+                    [ffmpeg_exe, "-hide_banner", "-i", str(p)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=CREATE_NO_WINDOW,
+                    timeout=10,
+                )
+                stderr = proc.stderr or ""
+                m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+                if m_dur:
+                    duration_sec = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
+                m_res = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})", stderr)
+                if m_res:
+                    width, height = int(m_res.group(1)), int(m_res.group(2))
+                m_fps = re.search(r"(\d+(?:\.\d+)?)\s*fps", stderr)
+                if m_fps:
+                    fps = round(float(m_fps.group(1)), 3)
+            except Exception:
+                pass
+
+    if abs(rotation) in (90, 270) and width and height:
+        width, height = height, width
+
+    if not taken_at:
+        fn_dt = parse_date_from_filename(filename)
+        if fn_dt:
+            taken_at = fn_dt
+            taken_at_source = "filename"
+        else:
+            taken_at = mtime_to_iso(mtime)
+            taken_at_source = "mtime"
+
+    full_model = _format_camera_model(camera_make, camera_model)
+    if full_model:
+        exif_summary["camera"] = full_model
+    if duration_sec:
+        exif_summary["duration_sec"] = round(duration_sec, 2)
+    if fps:
+        exif_summary["fps"] = fps
+
+    loc = geo.lookup(gps_lat, gps_lon) if (gps_lat is not None and gps_lon is not None) else {}
+
+    return {
+        "width": width,
+        "height": height,
+        "duration_sec": round(duration_sec, 3) if duration_sec else 0.0,
+        "fps": fps or None,
+        "taken_at": taken_at,
+        "taken_at_source": taken_at_source,
+        "camera_make": camera_make or None,
+        "camera_model": full_model or None,
+        "gps_lat": gps_lat,
+        "gps_lon": gps_lon,
+        "city": loc.get("city") or None,
+        "admin1": loc.get("admin1") or None,
+        "country_code": loc.get("country_code") or None,
+        "country": loc.get("country") or None,
+        "exif_json": exif_summary,
+    }
+
+
+def open_image_from_bytes(raw_bytes: bytes) -> Tuple[Image.Image, Image.Image]:
+    """
+    Otevře obrázek z bajtů v RAM a vrátí dvojici ``(original_for_exif, oriented_rgb)``.
+    EXIF se čte z originálu před `exif_transpose`, samotné zpracování běží na správně otočeném RGB.
+    """
+    bio = io.BytesIO(raw_bytes)
+    orig = Image.open(bio)
+    orig.load()
+    transposed = ImageOps.exif_transpose(orig)
+    rgb = _to_rgb(transposed)
+    return orig, rgb
+
+
+def _to_rgb(img: Image.Image) -> Image.Image:
+    if img.mode == "RGB":
+        return img
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (15, 23, 42))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        return bg
+    return img.convert("RGB")
+
+
+def save_webp_thumbnail(
+    img: Image.Image,
+    thumbs_dir: Path,
+    key_seed: str,
+    max_size: int = 360,
+    quality: int = 75,
+) -> str:
+    """
+    Uloží offline WebP náhled (max ``max_size`` px delší strana) do sharded podsložky na SSD
+    a vrátí relativní POSIX cestu uvnitř ``thumbs_dir``.
+    """
+    digest = hashlib.blake2b(key_seed.encode("utf-8"), digest_size=12).hexdigest()
+    sub = digest[:2]
+    rel = f"{sub}/{digest}.webp"
+    dest = thumbs_dir / sub / f"{digest}.webp"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    thumb = _to_rgb(img).copy()
+    thumb.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    thumb.save(dest, format="WEBP", quality=quality, method=4)
+    return rel
+
+
+class OcrEngine:
+    """
+    CPU RapidOCR (``rapidocr-onnxruntime``) pro extrakci textu z fotek a klíčových snímků videí.
+    Používá izolovanou instanci ``RapidOCR`` na každém pracovním vlákně (``threading.local``)
+    s omezeným počtem ORT vláken, takže běží bezpečně a paralelně na AMD Ryzen 7 9700X
+    bez jakékoli spotřeby GPU VRAM.
+    """
+
+    def __init__(self, min_confidence: float = 0.50, max_side: int = 1600) -> None:
+        self.min_confidence = min_confidence
+        self.max_side = max_side
+        self._local = threading.local()
+        self._init_lock = threading.Lock()
+        self._available: Optional[bool] = None
+
+    def _get_thread_engine(self) -> Any:
+        if self._available is False:
+            return None
+        eng = getattr(self._local, "engine", None)
+        if eng is not None:
+            return eng
+        try:
+            with self._init_lock:
+                from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+            try:
+                eng = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+            except TypeError:
+                eng = RapidOCR()
+            self._local.engine = eng
+            self._available = True
+            return eng
+        except Exception:
+            self._available = False
+            return None
+
+    def extract_text(self, img: Image.Image) -> str:
+        eng = self._get_thread_engine()
+        if eng is None:
+            return ""
+        try:
+            rgb = _to_rgb(img)
+            if max(rgb.size) > self.max_side:
+                rgb = rgb.copy()
+                rgb.thumbnail((self.max_side, self.max_side), Image.Resampling.BILINEAR)
+            arr = np.asarray(rgb)
+            result, _ = eng(arr)
+            if not result:
+                return ""
+            lines: List[str] = []
+            for item in result:
+                if not item or len(item) < 3:
+                    continue
+                text = str(item[1] or "").strip()
+                try:
+                    conf = float(item[2])
+                except Exception:
+                    conf = 1.0
+                if text and conf >= self.min_confidence:
+                    lines.append(text)
+            return "\n".join(lines).strip()
+        except Exception:
+            return ""

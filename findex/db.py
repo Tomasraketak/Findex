@@ -1,0 +1,1161 @@
+"""
+Lokální SQLite (+ FTS5) databáze pro Findex na interním SSD.
+
+Uchovává:
+- ``media_files``: soubory (výhradně relativní cesty, velikost, mtime, rozlišení, EXIF, GPS, město/stát, OCR, WebP náhled)
+- ``video_frames``: 1FPS snímky videí s přesným časem, sdíleným náhledem scény a indexem vektoru
+- ``detections``: rozpoznané objekty/štítky (EN + CZ + confidence + bbox) na fotkách i 1FPS snímcích
+- ``persons`` & ``faces``: detekované obličeje, WebP výřezy, 512D embedding index a shluky osob
+- ``duplicate_groups`` & ``duplicate_items``: read-only skupiny duplicitních fotek pro offline prohlížení
+- ``media_fts``: SQLite FTS5 fulltextový index (diakriticky tolerantní ``unicode61 remove_diacritics 2``)
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime
+import json
+import re
+import sqlite3
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+SCHEMA_VERSION = 1
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA temp_store = MEMORY;
+
+CREATE TABLE IF NOT EXISTS index_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rel_path TEXT UNIQUE NOT NULL,
+    folder TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL,
+    media_type TEXT NOT NULL CHECK(media_type IN ('photo', 'video')),
+    file_size INTEGER NOT NULL DEFAULT 0,
+    mtime REAL NOT NULL DEFAULT 0,
+    width INTEGER,
+    height INTEGER,
+    duration_sec REAL,
+    fps REAL,
+    taken_at TEXT,
+    taken_at_source TEXT,
+    camera_make TEXT,
+    camera_model TEXT,
+    gps_lat REAL,
+    gps_lon REAL,
+    city TEXT,
+    admin1 TEXT,
+    country_code TEXT,
+    country TEXT,
+    ocr_text TEXT NOT NULL DEFAULT '',
+    exif_json TEXT NOT NULL DEFAULT '{}',
+    thumb_rel_path TEXT,
+    content_hash TEXT,
+    embedding_idx INTEGER,
+    indexed_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ok',
+    error_msg TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_type ON media_files(media_type);
+CREATE INDEX IF NOT EXISTS idx_media_taken_at ON media_files(taken_at);
+CREATE INDEX IF NOT EXISTS idx_media_folder ON media_files(folder);
+CREATE INDEX IF NOT EXISTS idx_media_file_size ON media_files(file_size);
+CREATE INDEX IF NOT EXISTS idx_media_city ON media_files(city);
+CREATE INDEX IF NOT EXISTS idx_media_country ON media_files(country);
+CREATE INDEX IF NOT EXISTS idx_media_embedding ON media_files(embedding_idx);
+CREATE INDEX IF NOT EXISTS idx_media_dup_key ON media_files(media_type, file_size, width, height);
+CREATE INDEX IF NOT EXISTS idx_media_hash ON media_files(content_hash);
+CREATE INDEX IF NOT EXISTS idx_media_status ON media_files(status);
+
+CREATE TABLE IF NOT EXISTS video_frames (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    timestamp_sec REAL NOT NULL,
+    end_timestamp_sec REAL NOT NULL,
+    thumb_rel_path TEXT,
+    scene_rep_frame_id INTEGER,
+    embedding_idx INTEGER,
+    ocr_text TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_vframes_media ON video_frames(media_id, timestamp_sec);
+CREATE INDEX IF NOT EXISTS idx_vframes_embedding ON video_frames(embedding_idx);
+
+CREATE TABLE IF NOT EXISTS detections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    frame_id INTEGER REFERENCES video_frames(id) ON DELETE CASCADE,
+    timestamp_sec REAL,
+    label_en TEXT NOT NULL,
+    label_cs TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    bbox_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE INDEX IF NOT EXISTS idx_det_media ON detections(media_id);
+CREATE INDEX IF NOT EXISTS idx_det_frame ON detections(frame_id);
+CREATE INDEX IF NOT EXISTS idx_det_label_en ON detections(label_en);
+CREATE INDEX IF NOT EXISTS idx_det_label_cs ON detections(label_cs);
+
+CREATE TABLE IF NOT EXISTS persons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    is_named INTEGER NOT NULL DEFAULT 0,
+    is_hidden INTEGER NOT NULL DEFAULT 0,
+    cover_face_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_persons_hidden ON persons(is_hidden);
+
+CREATE TABLE IF NOT EXISTS faces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    frame_id INTEGER REFERENCES video_frames(id) ON DELETE CASCADE,
+    timestamp_sec REAL,
+    person_id INTEGER REFERENCES persons(id) ON DELETE SET NULL,
+    det_score REAL NOT NULL DEFAULT 0.0,
+    bbox_json TEXT NOT NULL DEFAULT '[]',
+    crop_rel_path TEXT,
+    embedding_idx INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_faces_media ON faces(media_id);
+CREATE INDEX IF NOT EXISTS idx_faces_frame ON faces(frame_id);
+CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
+CREATE INDEX IF NOT EXISTS idx_faces_embedding ON faces(embedding_idx);
+
+CREATE TABLE IF NOT EXISTS duplicate_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_key TEXT NOT NULL,
+    match_level TEXT NOT NULL CHECK(match_level IN ('exact_binary', 'metadata_size')),
+    file_size INTEGER NOT NULL,
+    item_count INTEGER NOT NULL,
+    wasted_bytes INTEGER NOT NULL,
+    taken_at TEXT,
+    width INTEGER,
+    height INTEGER,
+    camera_model TEXT,
+    content_hash TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_dupg_wasted ON duplicate_groups(wasted_bytes DESC);
+CREATE INDEX IF NOT EXISTS idx_dupg_level ON duplicate_groups(match_level);
+
+CREATE TABLE IF NOT EXISTS duplicate_items (
+    group_id INTEGER NOT NULL REFERENCES duplicate_groups(id) ON DELETE CASCADE,
+    media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    PRIMARY KEY (group_id, media_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dupi_media ON duplicate_items(media_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
+    media_id UNINDEXED,
+    filename,
+    rel_path,
+    folder,
+    city,
+    country,
+    camera_model,
+    ocr_text,
+    objects_text,
+    persons_text,
+    tokenize='unicode61 remove_diacritics 2'
+);
+"""
+
+
+def utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def build_safe_fts_query(raw_query: str, columns: Optional[Sequence[str]] = None) -> str:
+    """
+    Bezpečně převede uživatelský text na FTS5 dotaz s prefixovým vyhledáváním,
+    který nikdy nespadne na speciálních znacích (uvozovky, lomítka, pomlčky, dvojtečky).
+    """
+    tokens = re.findall(r"[\w]+", raw_query or "", flags=re.UNICODE)
+    tokens = [t.strip("_") for t in tokens if t.strip("_")]
+    if not tokens:
+        return ""
+    # Prefix match (`token*`) u slov >= 2 znaky umožňuje hledat i začátky slov/skloňování
+    expr_parts: List[str] = []
+    for tok in tokens[:16]:
+        safe_tok = tok.replace('"', "")
+        if not safe_tok:
+            continue
+        term = f'"{safe_tok}"*' if len(safe_tok) >= 2 else f'"{safe_tok}"'
+        if columns:
+            col_expr = " OR ".join(f"{col}:{term}" for col in columns)
+            expr_parts.append(f"({col_expr})")
+        else:
+            expr_parts.append(term)
+    return " AND ".join(expr_parts)
+
+
+def format_bytes_human(num_bytes: int) -> str:
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def format_time_mmss(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return "00:00"
+    total = max(0, int(round(float(seconds))))
+    s = total % 60
+    m = (total // 60) % 60
+    h = total // 3600
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+class FindexDB:
+    """Vláknově bezpečný wrapper nad SQLite + FTS5 databází Findexu."""
+
+    def __init__(self, db_path: Path | str):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()
+        self._write_lock = threading.RLock()
+        self._init_schema()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        conn: Optional[sqlite3.Connection] = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=30.0,
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 30000;")
+            self._local.conn = conn
+        return conn
+
+    def close(self) -> None:
+        conn: Optional[sqlite3.Connection] = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
+
+    def _init_schema(self) -> None:
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.executescript(SCHEMA_SQL)
+            conn.execute(
+                "INSERT OR IGNORE INTO index_meta(key, value) VALUES('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            conn.commit()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._write_lock:
+            conn = self._get_conn()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    # --- Metadata klíče ---
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO index_meta(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)),
+            )
+
+    def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        row = self._get_conn().execute(
+            "SELECT value FROM index_meta WHERE key = ?", (key,)
+        ).fetchone()
+        return str(row["value"]) if row else default
+
+    # --- Inkrementální indexace ---
+
+    def get_indexed_signature_map(self) -> Dict[str, Tuple[int, int, float, str]]:
+        """Vrátí mapu ``rel_path -> (id, file_size, mtime, status)`` pro rychlé přeskočení nezměněných souborů."""
+        rows = self._get_conn().execute(
+            "SELECT id, rel_path, file_size, mtime, status FROM media_files"
+        ).fetchall()
+        return {
+            str(r["rel_path"]): (int(r["id"]), int(r["file_size"]), float(r["mtime"]), str(r["status"]))
+            for r in rows
+        }
+
+    def upsert_media(self, record: Dict[str, Any], conn: Optional[sqlite3.Connection] = None) -> int:
+        """
+        Vloží nebo aktualizuje záznam v ``media_files``.
+        Pokud již soubor existoval (změněný soubor), vymaže jeho staré snímky/detekce/obličeje.
+        """
+        own_tx = conn is None
+        if own_tx:
+            with self.transaction() as tx_conn:
+                return self.upsert_media(record, conn=tx_conn)
+
+        assert conn is not None
+        rel_path = str(record["rel_path"])
+        existing = conn.execute(
+            "SELECT id FROM media_files WHERE rel_path = ?", (rel_path,)
+        ).fetchone()
+
+        now_iso = record.get("indexed_at") or utc_now_iso()
+        exif_raw = record.get("exif_json", "{}")
+        if not isinstance(exif_raw, str):
+            exif_raw = json.dumps(exif_raw, ensure_ascii=False)
+
+        params = (
+            rel_path,
+            str(record.get("folder", "")),
+            str(record["filename"]),
+            str(record["media_type"]),
+            int(record.get("file_size", 0)),
+            float(record.get("mtime", 0.0)),
+            record.get("width"),
+            record.get("height"),
+            record.get("duration_sec"),
+            record.get("fps"),
+            record.get("taken_at"),
+            record.get("taken_at_source"),
+            record.get("camera_make"),
+            record.get("camera_model"),
+            record.get("gps_lat"),
+            record.get("gps_lon"),
+            record.get("city"),
+            record.get("admin1"),
+            record.get("country_code"),
+            record.get("country"),
+            str(record.get("ocr_text") or ""),
+            exif_raw,
+            record.get("thumb_rel_path"),
+            record.get("content_hash"),
+            record.get("embedding_idx"),
+            now_iso,
+            str(record.get("status", "ok")),
+            record.get("error_msg"),
+        )
+
+        if existing:
+            media_id = int(existing["id"])
+            conn.execute("DELETE FROM video_frames WHERE media_id = ?", (media_id,))
+            conn.execute("DELETE FROM detections WHERE media_id = ?", (media_id,))
+            conn.execute("DELETE FROM faces WHERE media_id = ?", (media_id,))
+            conn.execute(
+                """
+                UPDATE media_files SET
+                    rel_path=?, folder=?, filename=?, media_type=?, file_size=?, mtime=?,
+                    width=?, height=?, duration_sec=?, fps=?, taken_at=?, taken_at_source=?,
+                    camera_make=?, camera_model=?, gps_lat=?, gps_lon=?, city=?, admin1=?,
+                    country_code=?, country=?, ocr_text=?, exif_json=?, thumb_rel_path=?,
+                    content_hash=?, embedding_idx=?, indexed_at=?, status=?, error_msg=?
+                WHERE id=?
+                """,
+                params + (media_id,),
+            )
+            return media_id
+
+        cur = conn.execute(
+            """
+            INSERT INTO media_files (
+                rel_path, folder, filename, media_type, file_size, mtime,
+                width, height, duration_sec, fps, taken_at, taken_at_source,
+                camera_make, camera_model, gps_lat, gps_lon, city, admin1,
+                country_code, country, ocr_text, exif_json, thumb_rel_path,
+                content_hash, embedding_idx, indexed_at, status, error_msg
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?
+            )
+            """,
+            params,
+        )
+        return int(cur.lastrowid)
+
+    def insert_video_frame(
+        self,
+        media_id: int,
+        timestamp_sec: float,
+        end_timestamp_sec: float,
+        thumb_rel_path: Optional[str],
+        embedding_idx: Optional[int],
+        scene_rep_frame_id: Optional[int] = None,
+        ocr_text: str = "",
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> int:
+        if conn is None:
+            with self.transaction() as tx_conn:
+                return self.insert_video_frame(
+                    media_id, timestamp_sec, end_timestamp_sec, thumb_rel_path,
+                    embedding_idx, scene_rep_frame_id, ocr_text, conn=tx_conn
+                )
+        cur = conn.execute(
+            """
+            INSERT INTO video_frames (
+                media_id, timestamp_sec, end_timestamp_sec, thumb_rel_path,
+                scene_rep_frame_id, embedding_idx, ocr_text
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                media_id,
+                float(timestamp_sec),
+                float(end_timestamp_sec),
+                thumb_rel_path,
+                scene_rep_frame_id,
+                embedding_idx,
+                ocr_text or "",
+            ),
+        )
+        frame_id = int(cur.lastrowid)
+        if scene_rep_frame_id is None:
+            conn.execute(
+                "UPDATE video_frames SET scene_rep_frame_id = ? WHERE id = ?",
+                (frame_id, frame_id),
+            )
+        return frame_id
+
+    def insert_detections(
+        self,
+        media_id: int,
+        detections: Sequence[Dict[str, Any]],
+        frame_id: Optional[int] = None,
+        timestamp_sec: Optional[float] = None,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> None:
+        if not detections:
+            return
+        if conn is None:
+            with self.transaction() as tx_conn:
+                self.insert_detections(media_id, detections, frame_id, timestamp_sec, conn=tx_conn)
+                return
+        rows = [
+            (
+                media_id,
+                frame_id,
+                timestamp_sec,
+                str(d["label_en"]),
+                str(d["label_cs"]),
+                float(d["confidence"]),
+                json.dumps(d.get("bbox", []), ensure_ascii=False),
+            )
+            for d in detections
+        ]
+        conn.executemany(
+            """
+            INSERT INTO detections (
+                media_id, frame_id, timestamp_sec, label_en, label_cs, confidence, bbox_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+
+    def insert_faces(
+        self,
+        media_id: int,
+        faces: Sequence[Dict[str, Any]],
+        frame_id: Optional[int] = None,
+        timestamp_sec: Optional[float] = None,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> None:
+        if not faces:
+            return
+        if conn is None:
+            with self.transaction() as tx_conn:
+                self.insert_faces(media_id, faces, frame_id, timestamp_sec, conn=tx_conn)
+                return
+        rows = [
+            (
+                media_id,
+                frame_id,
+                timestamp_sec,
+                f.get("person_id"),
+                float(f.get("det_score", 0.0)),
+                json.dumps(f.get("bbox", []), ensure_ascii=False),
+                f.get("crop_rel_path"),
+                int(f["embedding_idx"]),
+            )
+            for f in faces
+        ]
+        conn.executemany(
+            """
+            INSERT INTO faces (
+                media_id, frame_id, timestamp_sec, person_id, det_score, bbox_json, crop_rel_path, embedding_idx
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+
+    # --- Synchronizace FTS5 ---
+
+    def sync_fts_for_media_ids(
+        self,
+        media_ids: Iterable[int],
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> None:
+        ids = sorted({int(i) for i in media_ids})
+        if not ids:
+            return
+        if conn is None:
+            with self.transaction() as tx_conn:
+                self.sync_fts_for_media_ids(ids, conn=tx_conn)
+                return
+
+        for mid in ids:
+            conn.execute("DELETE FROM media_fts WHERE media_id = ?", (mid,))
+            row = conn.execute(
+                """
+                SELECT id, filename, rel_path, folder, city, country, camera_model, ocr_text, status
+                FROM media_files WHERE id = ?
+                """,
+                (mid,),
+            ).fetchone()
+            if not row or row["status"] != "ok":
+                continue
+
+            det_rows = conn.execute(
+                "SELECT DISTINCT label_en, label_cs FROM detections WHERE media_id = ?", (mid,)
+            ).fetchall()
+            objects_tokens: List[str] = []
+            for dr in det_rows:
+                objects_tokens.append(str(dr["label_cs"]))
+                objects_tokens.append(str(dr["label_en"]))
+
+            person_rows = conn.execute(
+                """
+                SELECT DISTINCT p.name
+                FROM faces f
+                JOIN persons p ON p.id = f.person_id
+                WHERE f.media_id = ? AND p.is_hidden = 0
+                """,
+                (mid,),
+            ).fetchall()
+            persons_text = " ".join(str(pr["name"]) for pr in person_rows)
+
+            frame_ocr_rows = conn.execute(
+                "SELECT DISTINCT ocr_text FROM video_frames WHERE media_id = ? AND ocr_text != ''",
+                (mid,),
+            ).fetchall()
+            ocr_parts = [str(row["ocr_text"] or "")] + [str(fr["ocr_text"]) for fr in frame_ocr_rows]
+            combined_ocr = " ".join(p.strip() for p in ocr_parts if p and p.strip())
+
+            conn.execute(
+                """
+                INSERT INTO media_fts (
+                    media_id, filename, rel_path, folder, city, country,
+                    camera_model, ocr_text, objects_text, persons_text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    str(row["filename"] or ""),
+                    str(row["rel_path"] or ""),
+                    str(row["folder"] or ""),
+                    str(row["city"] or ""),
+                    str(row["country"] or ""),
+                    str(row["camera_model"] or ""),
+                    combined_ocr,
+                    " ".join(objects_tokens),
+                    persons_text,
+                ),
+            )
+
+    def rebuild_all_fts(self) -> int:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM media_fts")
+            ids = [int(r["id"]) for r in conn.execute("SELECT id FROM media_files WHERE status='ok'").fetchall()]
+            self.sync_fts_for_media_ids(ids, conn=conn)
+            return len(ids)
+
+    # --- Správa osob ---
+
+    def list_persons(self, include_hidden: bool = False) -> List[Dict[str, Any]]:
+        where = "" if include_hidden else "WHERE p.is_hidden = 0"
+        rows = self._get_conn().execute(
+            f"""
+            SELECT
+                p.id,
+                p.name,
+                p.is_named,
+                p.is_hidden,
+                p.cover_face_id,
+                cf.crop_rel_path AS cover_crop,
+                COUNT(f.id) AS face_count,
+                COUNT(DISTINCT CASE WHEN m.media_type = 'photo' THEN m.id END) AS photo_count,
+                COUNT(DISTINCT CASE WHEN m.media_type = 'video' THEN m.id END) AS video_count,
+                COUNT(DISTINCT m.id) AS media_count
+            FROM persons p
+            LEFT JOIN faces f ON f.person_id = p.id
+            LEFT JOIN media_files m ON m.id = f.media_id AND m.status = 'ok'
+            LEFT JOIN faces cf ON cf.id = p.cover_face_id
+            {where}
+            GROUP BY p.id
+            HAVING face_count > 0 OR p.is_named = 1
+            ORDER BY p.is_named DESC, media_count DESC, face_count DESC, p.id ASC
+            """
+        ).fetchall()
+        results: List[Dict[str, Any]] = []
+        for r in rows:
+            cover_crop = r["cover_crop"]
+            if not cover_crop:
+                fallback = self._get_conn().execute(
+                    "SELECT crop_rel_path FROM faces WHERE person_id = ? AND crop_rel_path IS NOT NULL ORDER BY det_score DESC LIMIT 1",
+                    (r["id"],),
+                ).fetchone()
+                cover_crop = fallback["crop_rel_path"] if fallback else None
+            results.append(
+                {
+                    "id": int(r["id"]),
+                    "name": str(r["name"]),
+                    "is_named": bool(r["is_named"]),
+                    "is_hidden": bool(r["is_hidden"]),
+                    "cover_crop": cover_crop,
+                    "face_count": int(r["face_count"]),
+                    "photo_count": int(r["photo_count"]),
+                    "video_count": int(r["video_count"]),
+                    "media_count": int(r["media_count"]),
+                }
+            )
+        return results
+
+    def rename_person(self, person_id: int, new_name: str) -> bool:
+        clean = (new_name or "").strip()
+        if not clean:
+            return False
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE persons SET name = ?, is_named = 1, is_hidden = 0, updated_at = ? WHERE id = ?",
+                (clean, utc_now_iso(), person_id),
+            )
+            if cur.rowcount == 0:
+                return False
+            affected = [
+                int(r["media_id"])
+                for r in conn.execute("SELECT DISTINCT media_id FROM faces WHERE person_id = ?", (person_id,)).fetchall()
+            ]
+            self.sync_fts_for_media_ids(affected, conn=conn)
+            return True
+
+    def set_person_hidden(self, person_id: int, hidden: bool) -> bool:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE persons SET is_hidden = ?, updated_at = ? WHERE id = ?",
+                (1 if hidden else 0, utc_now_iso(), person_id),
+            )
+            if cur.rowcount == 0:
+                return False
+            affected = [
+                int(r["media_id"])
+                for r in conn.execute("SELECT DISTINCT media_id FROM faces WHERE person_id = ?", (person_id,)).fetchall()
+            ]
+            self.sync_fts_for_media_ids(affected, conn=conn)
+            return True
+
+    def merge_persons(self, target_person_id: int, source_person_ids: Sequence[int]) -> Dict[str, Any]:
+        """Sloučí jeden nebo více shluků osob do cílové osoby ``target_person_id``."""
+        sources = sorted({int(pid) for pid in source_person_ids if int(pid) != int(target_person_id)})
+        if not sources:
+            return {"merged": 0, "target_id": target_person_id}
+
+        with self.transaction() as conn:
+            target = conn.execute("SELECT id, name, cover_face_id FROM persons WHERE id = ?", (target_person_id,)).fetchone()
+            if not target:
+                raise ValueError(f"Cílová osoba #{target_person_id} neexistuje.")
+
+            placeholders = ",".join("?" for _ in sources)
+            affected = [
+                int(r["media_id"])
+                for r in conn.execute(
+                    f"SELECT DISTINCT media_id FROM faces WHERE person_id IN ({placeholders}) OR person_id = ?",
+                    tuple(sources) + (target_person_id,),
+                ).fetchall()
+            ]
+
+            conn.execute(
+                f"UPDATE faces SET person_id = ? WHERE person_id IN ({placeholders})",
+                (target_person_id,) + tuple(sources),
+            )
+            conn.execute(
+                f"DELETE FROM persons WHERE id IN ({placeholders})",
+                tuple(sources),
+            )
+
+            # Vybrat nejlepší cover obličej, pokud cílová osoba žádný nemá
+            if not target["cover_face_id"]:
+                best = conn.execute(
+                    "SELECT id FROM faces WHERE person_id = ? ORDER BY det_score DESC LIMIT 1",
+                    (target_person_id,),
+                ).fetchone()
+                if best:
+                    conn.execute(
+                        "UPDATE persons SET cover_face_id = ?, updated_at = ? WHERE id = ?",
+                        (int(best["id"]), utc_now_iso(), target_person_id),
+                    )
+            else:
+                conn.execute(
+                    "UPDATE persons SET updated_at = ? WHERE id = ?",
+                    (utc_now_iso(), target_person_id),
+                )
+
+            self.sync_fts_for_media_ids(affected, conn=conn)
+            return {
+                "merged": len(sources),
+                "target_id": int(target_person_id),
+                "target_name": str(target["name"]),
+                "affected_media": len(affected),
+            }
+
+    # --- Statistiky a fasety pro UI ---
+
+    def get_stats(self) -> Dict[str, Any]:
+        conn = self._get_conn()
+        media_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_files,
+                SUM(CASE WHEN media_type = 'photo' AND status = 'ok' THEN 1 ELSE 0 END) AS photos,
+                SUM(CASE WHEN media_type = 'video' AND status = 'ok' THEN 1 ELSE 0 END) AS videos,
+                SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors,
+                COALESCE(SUM(CASE WHEN status = 'ok' THEN file_size ELSE 0 END), 0) AS total_bytes,
+                COALESCE(SUM(CASE WHEN media_type = 'video' AND status = 'ok' THEN duration_sec ELSE 0 END), 0) AS total_video_sec
+            FROM media_files
+            """
+        ).fetchone()
+        frame_count = int(conn.execute("SELECT COUNT(*) FROM video_frames").fetchone()[0])
+        det_count = int(conn.execute("SELECT COUNT(*) FROM detections").fetchone()[0])
+        face_count = int(conn.execute("SELECT COUNT(*) FROM faces").fetchone()[0])
+        person_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_persons,
+                SUM(CASE WHEN is_named = 1 THEN 1 ELSE 0 END) AS named_persons
+            FROM persons WHERE is_hidden = 0
+            """
+        ).fetchone()
+        dup_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS dup_groups,
+                COALESCE(SUM(item_count), 0) AS dup_files,
+                COALESCE(SUM(wasted_bytes), 0) AS wasted_bytes
+            FROM duplicate_groups
+            """
+        ).fetchone()
+
+        return {
+            "total_files": int(media_row["total_files"] or 0),
+            "photos": int(media_row["photos"] or 0),
+            "videos": int(media_row["videos"] or 0),
+            "errors": int(media_row["errors"] or 0),
+            "total_bytes": int(media_row["total_bytes"] or 0),
+            "total_size_human": format_bytes_human(int(media_row["total_bytes"] or 0)),
+            "total_video_sec": round(float(media_row["total_video_sec"] or 0.0), 1),
+            "video_frames": frame_count,
+            "detections": det_count,
+            "faces": face_count,
+            "persons": int(person_row["total_persons"] or 0),
+            "named_persons": int(person_row["named_persons"] or 0),
+            "duplicate_groups": int(dup_row["dup_groups"] or 0),
+            "duplicate_files": int(dup_row["dup_files"] or 0),
+            "duplicate_wasted_bytes": int(dup_row["wasted_bytes"] or 0),
+            "duplicate_wasted_human": format_bytes_human(int(dup_row["wasted_bytes"] or 0)),
+            "last_indexed_at": self.get_meta("last_indexed_at"),
+            "embedding_model": self.get_meta("embedding_model"),
+        }
+
+    def get_facets(self) -> Dict[str, Any]:
+        """Vrátí agregované filtry pro postranní panel UI (předměty, osoby, lokace, složky, rozsah dat)."""
+        conn = self._get_conn()
+
+        objects = [
+            {
+                "label_en": str(r["label_en"]),
+                "label_cs": str(r["label_cs"]),
+                "count": int(r["cnt"]),
+            }
+            for r in conn.execute(
+                """
+                SELECT d.label_en, d.label_cs, COUNT(DISTINCT d.media_id) AS cnt
+                FROM detections d
+                JOIN media_files m ON m.id = d.media_id AND m.status = 'ok'
+                GROUP BY d.label_en, d.label_cs
+                ORDER BY cnt DESC, d.label_cs ASC
+                LIMIT 100
+                """
+            ).fetchall()
+        ]
+
+        locations = [
+            {
+                "city": str(r["city"] or ""),
+                "country": str(r["country"] or ""),
+                "label": ", ".join(p for p in (r["city"], r["country"]) if p),
+                "count": int(r["cnt"]),
+            }
+            for r in conn.execute(
+                """
+                SELECT city, country, COUNT(*) AS cnt
+                FROM media_files
+                WHERE status = 'ok' AND (COALESCE(city, '') != '' OR COALESCE(country, '') != '')
+                GROUP BY city, country
+                ORDER BY cnt DESC, city ASC
+                LIMIT 120
+                """
+            ).fetchall()
+        ]
+
+        folders = [
+            {
+                "folder": str(r["folder"]),
+                "count": int(r["cnt"]),
+            }
+            for r in conn.execute(
+                """
+                SELECT folder, COUNT(*) AS cnt
+                FROM media_files
+                WHERE status = 'ok' AND folder != ''
+                GROUP BY folder
+                ORDER BY folder ASC
+                LIMIT 300
+                """
+            ).fetchall()
+        ]
+
+        date_row = conn.execute(
+            """
+            SELECT MIN(substr(taken_at, 1, 10)) AS min_date, MAX(substr(taken_at, 1, 10)) AS max_date
+            FROM media_files
+            WHERE status = 'ok' AND taken_at IS NOT NULL AND taken_at != ''
+            """
+        ).fetchone()
+
+        persons = self.list_persons(include_hidden=False)
+
+        return {
+            "objects": objects,
+            "persons": persons,
+            "locations": locations,
+            "folders": folders,
+            "date_min": date_row["min_date"] if date_row else None,
+            "date_max": date_row["max_date"] if date_row else None,
+        }
+
+    # --- Detail média pro Lightbox ---
+
+    def get_media_detail(self, media_id: int) -> Optional[Dict[str, Any]]:
+        conn = self._get_conn()
+        row = conn.execute("SELECT * FROM media_files WHERE id = ?", (media_id,)).fetchone()
+        if not row:
+            return None
+
+        try:
+            exif_dict = json.loads(row["exif_json"] or "{}")
+        except Exception:
+            exif_dict = {}
+
+        # Souhrn objektů pro toto médium
+        det_summary = [
+            {
+                "label_en": str(r["label_en"]),
+                "label_cs": str(r["label_cs"]),
+                "max_confidence": round(float(r["max_conf"]), 3),
+                "occurrences": int(r["cnt"]),
+            }
+            for r in conn.execute(
+                """
+                SELECT label_en, label_cs, MAX(confidence) AS max_conf, COUNT(*) AS cnt
+                FROM detections
+                WHERE media_id = ?
+                GROUP BY label_en, label_cs
+                ORDER BY max_conf DESC, cnt DESC
+                """,
+                (media_id,),
+            ).fetchall()
+        ]
+
+        # Souhrn osob
+        person_rows = conn.execute(
+            """
+            SELECT
+                p.id AS person_id,
+                p.name,
+                p.is_named,
+                MIN(f.timestamp_sec) AS first_sec,
+                MAX(f.timestamp_sec) AS last_sec,
+                COUNT(f.id) AS face_count,
+                MAX(f.crop_rel_path) AS crop_rel_path
+            FROM faces f
+            LEFT JOIN persons p ON p.id = f.person_id
+            WHERE f.media_id = ? AND (p.id IS NULL OR p.is_hidden = 0)
+            GROUP BY p.id
+            ORDER BY face_count DESC
+            """,
+            (media_id,),
+        ).fetchall()
+        persons_list = [
+            {
+                "person_id": int(r["person_id"]) if r["person_id"] is not None else None,
+                "name": str(r["name"]) if r["name"] else "Nepřiřazený obličej",
+                "is_named": bool(r["is_named"]) if r["person_id"] is not None else False,
+                "face_count": int(r["face_count"]),
+                "crop_rel_path": r["crop_rel_path"],
+                "first_sec": r["first_sec"],
+                "last_sec": r["last_sec"],
+            }
+            for r in person_rows
+        ]
+
+        # Video časová osa (reprezentativní scény + detekce a osoby v nich)
+        timeline: List[Dict[str, Any]] = []
+        if row["media_type"] == "video":
+            frames = conn.execute(
+                """
+                SELECT id, timestamp_sec, end_timestamp_sec, thumb_rel_path, scene_rep_frame_id, ocr_text
+                FROM video_frames
+                WHERE media_id = ?
+                ORDER BY timestamp_sec ASC
+                """,
+                (media_id,),
+            ).fetchall()
+
+            frame_dets: Dict[int, List[str]] = {}
+            for dr in conn.execute(
+                "SELECT frame_id, label_cs FROM detections WHERE media_id = ? AND frame_id IS NOT NULL",
+                (media_id,),
+            ).fetchall():
+                frame_dets.setdefault(int(dr["frame_id"]), []).append(str(dr["label_cs"]))
+
+            frame_persons: Dict[int, List[str]] = {}
+            for pr in conn.execute(
+                """
+                SELECT f.frame_id, COALESCE(p.name, 'Obličej') AS pname
+                FROM faces f
+                LEFT JOIN persons p ON p.id = f.person_id
+                WHERE f.media_id = ? AND f.frame_id IS NOT NULL AND (p.id IS NULL OR p.is_hidden = 0)
+                """,
+                (media_id,),
+            ).fetchall():
+                frame_persons.setdefault(int(pr["frame_id"]), []).append(str(pr["pname"]))
+
+            # Seskupit po reprezentativní scéně (scene_rep_frame_id) pro přehlednou časovou osu
+            scene_map: Dict[int, Dict[str, Any]] = {}
+            for fr in frames:
+                fid = int(fr["id"])
+                rep_id = int(fr["scene_rep_frame_id"] or fid)
+                ts = float(fr["timestamp_sec"])
+                if rep_id not in scene_map:
+                    scene_map[rep_id] = {
+                        "frame_id": fid,
+                        "start_sec": ts,
+                        "end_sec": ts,
+                        "thumb_rel_path": fr["thumb_rel_path"],
+                        "objects": set(),
+                        "persons": set(),
+                        "ocr_texts": [],
+                    }
+                sc = scene_map[rep_id]
+                sc["end_sec"] = max(sc["end_sec"], ts)
+                sc["objects"].update(frame_dets.get(fid, []))
+                sc["persons"].update(frame_persons.get(fid, []))
+                if fr["ocr_text"]:
+                    sc["ocr_texts"].append(str(fr["ocr_text"]).strip())
+
+            for sc in sorted(scene_map.values(), key=lambda x: x["start_sec"]):
+                start_s = sc["start_sec"]
+                end_s = sc["end_sec"]
+                label = (
+                    format_time_mmss(start_s)
+                    if abs(end_s - start_s) < 0.5
+                    else f"{format_time_mmss(start_s)} – {format_time_mmss(end_s)}"
+                )
+                timeline.append(
+                    {
+                        "frame_id": sc["frame_id"],
+                        "start_sec": start_s,
+                        "end_sec": end_s,
+                        "time_range": label,
+                        "thumb_rel_path": sc["thumb_rel_path"],
+                        "objects": sorted(sc["objects"]),
+                        "persons": sorted(sc["persons"]),
+                        "ocr_text": " | ".join(dict.fromkeys(sc["ocr_texts"])),
+                    }
+                )
+
+        # Skupiny duplicit, do kterých soubor patří
+        dup_groups = [
+            {
+                "group_id": int(r["id"]),
+                "match_level": str(r["match_level"]),
+                "item_count": int(r["item_count"]),
+                "wasted_bytes": int(r["wasted_bytes"]),
+            }
+            for r in conn.execute(
+                """
+                SELECT g.id, g.match_level, g.item_count, g.wasted_bytes
+                FROM duplicate_items di
+                JOIN duplicate_groups g ON g.id = di.group_id
+                WHERE di.media_id = ?
+                """,
+                (media_id,),
+            ).fetchall()
+        ]
+
+        return {
+            "id": int(row["id"]),
+            "rel_path": str(row["rel_path"]),
+            "folder": str(row["folder"]),
+            "filename": str(row["filename"]),
+            "media_type": str(row["media_type"]),
+            "file_size": int(row["file_size"]),
+            "file_size_human": format_bytes_human(int(row["file_size"])),
+            "mtime": float(row["mtime"]),
+            "width": row["width"],
+            "height": row["height"],
+            "duration_sec": row["duration_sec"],
+            "duration_str": format_time_mmss(row["duration_sec"]) if row["duration_sec"] is not None else None,
+            "fps": row["fps"],
+            "taken_at": row["taken_at"],
+            "taken_at_source": row["taken_at_source"],
+            "camera_make": row["camera_make"],
+            "camera_model": row["camera_model"],
+            "gps_lat": row["gps_lat"],
+            "gps_lon": row["gps_lon"],
+            "city": row["city"],
+            "admin1": row["admin1"],
+            "country_code": row["country_code"],
+            "country": row["country"],
+            "location": ", ".join(p for p in (row["city"], row["country"]) if p),
+            "ocr_text": str(row["ocr_text"] or ""),
+            "exif": exif_dict,
+            "thumb_rel_path": row["thumb_rel_path"],
+            "content_hash": row["content_hash"],
+            "indexed_at": row["indexed_at"],
+            "objects": det_summary,
+            "persons": persons_list,
+            "timeline": timeline,
+            "duplicate_groups": dup_groups,
+        }
+
+    # --- Export textového / CSV rejstříku celého archivu ---
+
+    def export_catalog(self, output_path: Path | str, fmt: str = "txt") -> Tuple[Path, int]:
+        """Vyexportuje přehledný textový nebo CSV rejstřík celého zaindexovaného archivu."""
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        conn = self._get_conn()
+        rows = conn.execute(
+            """
+            SELECT
+                m.id, m.rel_path, m.media_type, m.file_size, m.width, m.height,
+                m.duration_sec, m.taken_at, m.camera_model, m.city, m.country, m.ocr_text,
+                (
+                    SELECT GROUP_CONCAT(DISTINCT d.label_cs)
+                    FROM detections d WHERE d.media_id = m.id
+                ) AS objects_csv,
+                (
+                    SELECT GROUP_CONCAT(DISTINCT p.name)
+                    FROM faces f
+                    JOIN persons p ON p.id = f.person_id
+                    WHERE f.media_id = m.id AND p.is_hidden = 0
+                ) AS persons_csv
+            FROM media_files m
+            WHERE m.status = 'ok'
+            ORDER BY COALESCE(m.taken_at, '') DESC, m.rel_path ASC
+            """
+        ).fetchall()
+
+        fmt_clean = fmt.lower().strip()
+        if fmt_clean == "csv":
+            with open(out, "w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.writer(f, delimiter=";")
+                writer.writerow([
+                    "rel_path", "media_type", "taken_at", "size_bytes", "size_human",
+                    "resolution", "duration", "location", "camera", "objects", "persons", "ocr_text",
+                ])
+                for r in rows:
+                    res = f"{r['width']}x{r['height']}" if r["width"] and r["height"] else ""
+                    dur = format_time_mmss(r["duration_sec"]) if r["duration_sec"] is not None else ""
+                    loc = ", ".join(p for p in (r["city"], r["country"]) if p)
+                    ocr_clean = " ".join((r["ocr_text"] or "").split())[:500]
+                    writer.writerow([
+                        r["rel_path"],
+                        r["media_type"],
+                        r["taken_at"] or "",
+                        r["file_size"],
+                        format_bytes_human(int(r["file_size"])),
+                        res,
+                        dur,
+                        loc,
+                        r["camera_model"] or "",
+                        r["objects_csv"] or "",
+                        r["persons_csv"] or "",
+                        ocr_clean,
+                    ])
+        else:
+            stats = self.get_stats()
+            with open(out, "w", encoding="utf-8") as f:
+                f.write("====================================================================\n")
+                f.write("  FINDEX — REJSTŘÍK ARCHIVU FOTEK A VIDEÍ (OFFLINE EXPORT)\n")
+                f.write("====================================================================\n")
+                f.write(
+                    f"Vygenerováno: {utc_now_iso()} UTC | "
+                    f"Fotek: {stats['photos']} | Videí: {stats['videos']} | "
+                    f"Celkem: {stats['total_size_human']}\n\n"
+                )
+                for idx, r in enumerate(rows, 1):
+                    kind = "VIDEO" if r["media_type"] == "video" else "FOTO "
+                    res = f"{r['width']}x{r['height']}" if r["width"] and r["height"] else "?"
+                    dur = f" | délka {format_time_mmss(r['duration_sec'])}" if r["duration_sec"] is not None else ""
+                    loc = ", ".join(p for p in (r["city"], r["country"]) if p)
+                    f.write(
+                        f"[{idx:05d}] [{kind}] {r['rel_path']}\n"
+                        f"        Datum: {r['taken_at'] or '-'} | Rozlišení: {res}{dur} | "
+                        f"Velikost: {format_bytes_human(int(r['file_size']))}\n"
+                    )
+                    meta_bits: List[str] = []
+                    if loc:
+                        meta_bits.append(f"Lokace: {loc}")
+                    if r["camera_model"]:
+                        meta_bits.append(f"Zařízení: {r['camera_model']}")
+                    if r["objects_csv"]:
+                        meta_bits.append(f"Předměty: {r['objects_csv']}")
+                    if r["persons_csv"]:
+                        meta_bits.append(f"Osoby: {r['persons_csv']}")
+                    if meta_bits:
+                        f.write(f"        {' | '.join(meta_bits)}\n")
+                    ocr_clean = " ".join((r["ocr_text"] or "").split())
+                    if ocr_clean:
+                        f.write(f"        OCR: {ocr_clean[:300]}\n")
+                    f.write("\n")
+
+        return out, len(rows)

@@ -1,0 +1,626 @@
+"""
+Hybridní offline vyhledávač Findex:
+- Režimy: ``all`` (Hybrid: SigLIP 2 + FTS5 + COCO objekty + jména osob), ``visual`` (čisté AI), ``ocr`` (čistý OCR text).
+- Kombinovatelné filtry: typ média, rozsah dat, město/stát, detekované předměty (CZ/EN), osoby (vč. kombinací např. „Osoba A + pes“), složka.
+- Chytré časové seskupování 1FPS snímků videa do souvislých úseků (např. ``00:14 – 00:22``),
+  takže výsledky nezaplaví 10 stejných sekund za sebou.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from findex.coco_cz import match_query_to_coco_labels, strip_diacritics
+from findex.config import FindexConfig
+from findex.db import FindexDB, build_safe_fts_query, format_bytes_human, format_time_mmss
+from findex.vectors import VectorStore
+from findex.vision import VisionPipeline
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class SearchQuery:
+    q: str = ""
+    mode: str = "all"  # "all" | "visual" | "ocr"
+    media_type: str = "all"  # "all" | "photo" | "video"
+    date_from: Optional[str] = None
+    date_to: Optional[str] = None
+    location: Optional[str] = None
+    objects: List[str] = field(default_factory=list)
+    person_ids: List[int] = field(default_factory=list)
+    folder: Optional[str] = None
+    sort: str = "relevance"  # "relevance" | "newest" | "oldest" | "largest"
+    limit: int = 60
+    offset: int = 0
+
+
+def group_video_timestamps(
+    hits: Sequence[Dict[str, Any]],
+    max_gap_sec: float = 2.0,
+) -> List[Dict[str, Any]]:
+    """
+    Seskupí po sobě jdoucí nalezené 1FPS sekundy téhož videa do souvislých časových úseků
+    (např. ``00:14 – 00:22``). Každý úsek drží nejlepší snímek (nejvyšší skóre a jeho WebP náhled).
+    """
+    if not hits:
+        return []
+    ordered = sorted(hits, key=lambda h: float(h["timestamp_sec"]))
+    segments: List[Dict[str, Any]] = []
+
+    cur_start = float(ordered[0]["timestamp_sec"])
+    cur_end = float(ordered[0]["timestamp_sec"])
+    best = ordered[0]
+    count = 1
+
+    for h in ordered[1:]:
+        ts = float(h["timestamp_sec"])
+        if ts - cur_end <= max_gap_sec + 1e-6:
+            cur_end = max(cur_end, ts)
+            count += 1
+            if float(h.get("score", 0.0)) > float(best.get("score", 0.0)):
+                best = h
+        else:
+            segments.append(_finalize_segment(cur_start, cur_end, best, count))
+            cur_start = ts
+            cur_end = ts
+            best = h
+            count = 1
+
+    segments.append(_finalize_segment(cur_start, cur_end, best, count))
+    segments.sort(key=lambda s: float(s["score"]), reverse=True)
+    return segments
+
+
+def _finalize_segment(start_s: float, end_s: float, best_hit: Dict[str, Any], frame_count: int) -> Dict[str, Any]:
+    if abs(end_s - start_s) < 0.5:
+        label = format_time_mmss(start_s)
+    else:
+        label = f"{format_time_mmss(start_s)} – {format_time_mmss(end_s)}"
+    return {
+        "start_sec": round(start_s, 2),
+        "end_sec": round(end_s, 2),
+        "time_range": label,
+        "best_timestamp_sec": round(float(best_hit["timestamp_sec"]), 2),
+        "thumb_rel_path": best_hit.get("thumb_rel_path"),
+        "score": round(float(best_hit.get("score", 0.0)), 4),
+        "frame_count": frame_count,
+    }
+
+
+class SearchEngine:
+    """Offline hybridní vyhledávač spojující SQLite FTS5, filtry a float16 vektorový index."""
+
+    def __init__(
+        self,
+        config: FindexConfig,
+        db: FindexDB,
+        visual_store: VectorStore,
+        mock_ai: bool = False,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self.visual_store = visual_store
+        self.mock_ai = mock_ai
+        self._vision: Optional[VisionPipeline] = None
+        self._vision_lock = threading.Lock()
+        self._text_cache: Dict[str, np.ndarray] = {}
+
+    def _get_vision(self) -> VisionPipeline:
+        if self._vision is None:
+            with self._vision_lock:
+                if self._vision is None:
+                    use_mock = self.mock_ai or (self.visual_store.model_name == "mock-vision-64d")
+                    self._vision = VisionPipeline(self.config, mock_ai=use_mock)
+        return self._vision
+
+    def _encode_query_text(self, query: str) -> Optional[np.ndarray]:
+        clean = (query or "").strip()
+        if not clean or self.visual_store.count <= 0:
+            return None
+        cached = self._text_cache.get(clean.lower())
+        if cached is not None:
+            return cached
+        try:
+            vec = self._get_vision().encode_text(clean)
+            if vec is not None:
+                if len(self._text_cache) > 256:
+                    self._text_cache.clear()
+                self._text_cache[clean.lower()] = vec
+            return vec
+        except Exception as exc:
+            logger.warning("Vizuální enkodér není dostupný pro dotaz '%s' (%s) — používám textové/objektové hledání.", clean, exc)
+            return None
+
+    def _filter_candidate_media_ids(self, sq: SearchQuery) -> Tuple[List[int], Dict[int, List[Dict[str, Any]]]]:
+        """
+        Aplikuje všechny strukturované filtry postranního panelu a vrátí:
+        - seznam povolených ``media_id``
+        - u videí filtrovaných podle osoby/předmětu rovnou odpovídající časové výskyty pro seskupení!
+        """
+        conn = self.db._get_conn()
+        clauses = ["m.status = 'ok'"]
+        params: List[Any] = []
+
+        if sq.media_type in ("photo", "video"):
+            clauses.append("m.media_type = ?")
+            params.append(sq.media_type)
+
+        if sq.date_from:
+            clauses.append("substr(m.taken_at, 1, 10) >= ?")
+            params.append(sq.date_from.strip()[:10])
+
+        if sq.date_to:
+            clauses.append("substr(m.taken_at, 1, 10) <= ?")
+            params.append(sq.date_to.strip()[:10])
+
+        if sq.location:
+            loc = sq.location.strip()
+            if "," in loc:
+                city_part, country_part = [p.strip() for p in loc.split(",", 1)]
+                if city_part:
+                    clauses.append("LOWER(COALESCE(m.city, '')) LIKE LOWER(?)")
+                    params.append(f"%{city_part}%")
+                if country_part:
+                    clauses.append("LOWER(COALESCE(m.country, '')) LIKE LOWER(?)")
+                    params.append(f"%{country_part}%")
+            else:
+                clauses.append("(LOWER(COALESCE(m.city, '')) LIKE LOWER(?) OR LOWER(COALESCE(m.country, '')) LIKE LOWER(?))")
+                params.extend([f"%{loc}%", f"%{loc}%"])
+
+        if sq.folder:
+            fld = sq.folder.strip().replace("\\", "/").strip("/")
+            clauses.append("(m.folder = ? OR m.folder LIKE ?)")
+            params.extend([fld, f"{fld}/%"])
+
+        # Filtr podle jednoho či více detekovaných předmětů (AND kombinace)
+        clean_objects = [o.strip().lower() for o in sq.objects if o and o.strip()]
+        for obj in clean_objects:
+            clauses.append(
+                """
+                EXISTS (
+                    SELECT 1 FROM detections d
+                    WHERE d.media_id = m.id
+                      AND (LOWER(d.label_en) = ? OR LOWER(d.label_cs) = ?)
+                )
+                """
+            )
+            params.extend([obj, obj])
+
+        # Filtr podle jedné či více osob (AND kombinace — např. Osoba A + Osoba B + pes)
+        clean_pids = sorted({int(pid) for pid in sq.person_ids})
+        for pid in clean_pids:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM faces f WHERE f.media_id = m.id AND f.person_id = ?)"
+            )
+            params.append(pid)
+
+        where_sql = " AND ".join(clauses)
+        rows = conn.execute(
+            f"SELECT m.id FROM media_files m WHERE {where_sql}", tuple(params)
+        ).fetchall()
+        media_ids = [int(r["id"]) for r in rows]
+
+        # Pokud uživatel filtruje podle osoby nebo objektu a neexistuje sémantický dotaz,
+        # posbírat 1FPS časové výskyty videí pro zobrazení přesného časového úseku!
+        filter_video_hits: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        if media_ids and (clean_objects or clean_pids):
+            ph_m = ",".join("?" for _ in media_ids)
+            if clean_pids:
+                ph_p = ",".join("?" for _ in clean_pids)
+                f_rows = conn.execute(
+                    f"""
+                    SELECT f.media_id, f.timestamp_sec, vf.thumb_rel_path, MAX(f.det_score) AS sc
+                    FROM faces f
+                    LEFT JOIN video_frames vf ON vf.id = f.frame_id
+                    WHERE f.media_id IN ({ph_m})
+                      AND f.timestamp_sec IS NOT NULL
+                      AND f.person_id IN ({ph_p})
+                    GROUP BY f.media_id, f.timestamp_sec
+                    """,
+                    tuple(media_ids) + tuple(clean_pids),
+                ).fetchall()
+                for fr in f_rows:
+                    filter_video_hits[int(fr["media_id"])].append(
+                        {
+                            "timestamp_sec": float(fr["timestamp_sec"]),
+                            "thumb_rel_path": fr["thumb_rel_path"],
+                            "score": float(fr["sc"] or 0.8),
+                        }
+                    )
+            if clean_objects:
+                ph_o = ",".join("?" for _ in clean_objects)
+                d_rows = conn.execute(
+                    f"""
+                    SELECT d.media_id, d.timestamp_sec, vf.thumb_rel_path, MAX(d.confidence) AS sc
+                    FROM detections d
+                    LEFT JOIN video_frames vf ON vf.id = d.frame_id
+                    WHERE d.media_id IN ({ph_m})
+                      AND d.timestamp_sec IS NOT NULL
+                      AND (LOWER(d.label_en) IN ({ph_o}) OR LOWER(d.label_cs) IN ({ph_o}))
+                    GROUP BY d.media_id, d.timestamp_sec
+                    """,
+                    tuple(media_ids) + tuple(clean_objects) + tuple(clean_objects),
+                ).fetchall()
+                for dr in d_rows:
+                    filter_video_hits[int(dr["media_id"])].append(
+                        {
+                            "timestamp_sec": float(dr["timestamp_sec"]),
+                            "thumb_rel_path": dr["thumb_rel_path"],
+                            "score": float(dr["sc"] or 0.7),
+                        }
+                    )
+
+        return media_ids, filter_video_hits
+
+    def search(self, sq: SearchQuery) -> Dict[str, Any]:
+        """Provede hybridní, vizuální nebo OCR vyhledávání a vrátí stránkované výsledky pro UI/CLI."""
+        conn = self.db._get_conn()
+        candidate_ids, filter_video_hits = self._filter_candidate_media_ids(sq)
+        if not candidate_ids:
+            return {
+                "total": 0,
+                "limit": sq.limit,
+                "offset": sq.offset,
+                "mode": sq.mode,
+                "query": sq.q,
+                "visual_active": False,
+                "items": [],
+            }
+
+        cand_set = set(candidate_ids)
+        query_text = (sq.q or "").strip()
+        mode = (sq.mode or "all").lower().strip()
+        if mode not in ("all", "visual", "ocr"):
+            mode = "all"
+
+        scores: Dict[int, float] = {}
+        match_reasons: Dict[int, set[str]] = defaultdict(set)
+        video_hits: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        visual_active = False
+
+        if not query_text:
+            # Procházení bez textového dotazu (čisté filtry + třídění)
+            for mid in candidate_ids:
+                scores[mid] = 1.0
+            for mid, hits in filter_video_hits.items():
+                video_hits[mid].extend(hits)
+        else:
+            # --- 1. SQLite FTS5 (OCR nebo hybridní text + lokace + objekty + osoby) ---
+            if mode in ("all", "ocr"):
+                fts_cols = ["ocr_text"] if mode == "ocr" else None
+                fts_q = build_safe_fts_query(query_text, columns=fts_cols)
+                if fts_q:
+                    try:
+                        fts_rows = conn.execute(
+                            """
+                            SELECT media_id, bm25(media_fts) AS rank_val
+                            FROM media_fts
+                            WHERE media_fts MATCH ?
+                            ORDER BY rank_val ASC
+                            LIMIT 2000
+                            """,
+                            (fts_q,),
+                        ).fetchall()
+                        for fr in fts_rows:
+                            mid = int(fr["media_id"])
+                            if mid not in cand_set:
+                                continue
+                            # bm25 je záporné číslo (čím menší, tím lepší) -> přemapovat na ~0.55..1.0
+                            bm = abs(float(fr["rank_val"] or 0.0))
+                            norm_sc = 0.60 + 0.40 * (1.0 / (1.0 + bm * 0.25))
+                            scores[mid] = max(scores.get(mid, 0.0), norm_sc)
+                            match_reasons[mid].add("OCR" if mode == "ocr" else "Text / Metadata")
+                    except Exception as exc:
+                        logger.debug("FTS5 fallback (%s)", exc)
+
+                # V režimu OCR také prohledat video_frames.ocr_text pro časové úseky videa
+                if mode == "ocr":
+                    like_pat = f"%{query_text}%"
+                    vf_rows = conn.execute(
+                        """
+                        SELECT media_id, timestamp_sec, thumb_rel_path
+                        FROM video_frames
+                        WHERE ocr_text LIKE ?
+                        """,
+                        (like_pat,),
+                    ).fetchall()
+                    for vfr in vf_rows:
+                        mid = int(vfr["media_id"])
+                        if mid in cand_set:
+                            scores[mid] = max(scores.get(mid, 0.0), 0.85)
+                            match_reasons[mid].add("OCR ve videu")
+                            video_hits[mid].append(
+                                {
+                                    "timestamp_sec": float(vfr["timestamp_sec"]),
+                                    "thumb_rel_path": vfr["thumb_rel_path"],
+                                    "score": 0.85,
+                                }
+                            )
+
+            # --- 2. Přesná shoda na COCO objekty (CZ/EN) a jména osob v režimu `all` ---
+            if mode == "all":
+                matched_coco = match_query_to_coco_labels(query_text)
+                if matched_coco:
+                    ph_o = ",".join("?" for _ in matched_coco)
+                    det_rows = conn.execute(
+                        f"""
+                        SELECT d.media_id, d.timestamp_sec, vf.thumb_rel_path, MAX(d.confidence) AS conf
+                        FROM detections d
+                        LEFT JOIN video_frames vf ON vf.id = d.frame_id
+                        WHERE d.label_en IN ({ph_o})
+                        GROUP BY d.media_id, d.timestamp_sec
+                        """,
+                        tuple(matched_coco),
+                    ).fetchall()
+                    for dr in det_rows:
+                        mid = int(dr["media_id"])
+                        if mid not in cand_set:
+                            continue
+                        boost = 0.72 + 0.25 * float(dr["conf"] or 0.5)
+                        scores[mid] = max(scores.get(mid, 0.0), boost)
+                        match_reasons[mid].add("Předmět")
+                        if dr["timestamp_sec"] is not None:
+                            video_hits[mid].append(
+                                {
+                                    "timestamp_sec": float(dr["timestamp_sec"]),
+                                    "thumb_rel_path": dr["thumb_rel_path"],
+                                    "score": boost,
+                                }
+                            )
+
+                # Shoda na jméno osoby (diakriticky tolerantní)
+                q_norm = strip_diacritics(query_text)
+                p_rows = conn.execute("SELECT id, name FROM persons WHERE is_hidden = 0").fetchall()
+                matched_pids = [
+                    int(pr["id"])
+                    for pr in p_rows
+                    if strip_diacritics(str(pr["name"])) and (
+                        strip_diacritics(str(pr["name"])) in q_norm or q_norm in strip_diacritics(str(pr["name"]))
+                    )
+                ]
+                if matched_pids:
+                    ph_p = ",".join("?" for _ in matched_pids)
+                    f_rows = conn.execute(
+                        f"""
+                        SELECT f.media_id, f.timestamp_sec, vf.thumb_rel_path, MAX(f.det_score) AS sc
+                        FROM faces f
+                        LEFT JOIN video_frames vf ON vf.id = f.frame_id
+                        WHERE f.person_id IN ({ph_p})
+                        GROUP BY f.media_id, f.timestamp_sec
+                        """,
+                        tuple(matched_pids),
+                    ).fetchall()
+                    for fr in f_rows:
+                        mid = int(fr["media_id"])
+                        if mid not in cand_set:
+                            continue
+                        boost = 0.88
+                        scores[mid] = max(scores.get(mid, 0.0), boost)
+                        match_reasons[mid].add("Osoba")
+                        if fr["timestamp_sec"] is not None:
+                            video_hits[mid].append(
+                                {
+                                    "timestamp_sec": float(fr["timestamp_sec"]),
+                                    "thumb_rel_path": fr["thumb_rel_path"],
+                                    "score": boost,
+                                }
+                            )
+
+            # --- 3. Vizuální AI vyhledávání (SigLIP 2 nad fotkami i 1FPS snímky videí) ---
+            if mode in ("all", "visual"):
+                q_vec = self._encode_query_text(query_text)
+                if q_vec is not None:
+                    visual_active = True
+                    # Mapování embedding_idx -> (media_id, timestamp_sec, thumb_rel_path)
+                    # pro všechny povolené kandidáty (fotky i 1FPS video snímky)
+                    emb_map: Dict[int, Tuple[int, Optional[float], Optional[str]]] = {}
+                    chunk = 900
+                    for i in range(0, len(candidate_ids), chunk):
+                        sub = candidate_ids[i : i + chunk]
+                        ph = ",".join("?" for _ in sub)
+                        for pr in conn.execute(
+                            f"SELECT id, embedding_idx, thumb_rel_path FROM media_files WHERE id IN ({ph}) AND embedding_idx IS NOT NULL",
+                            tuple(sub),
+                        ).fetchall():
+                            emb_map[int(pr["embedding_idx"])] = (int(pr["id"]), None, pr["thumb_rel_path"])
+                        for vr in conn.execute(
+                            f"SELECT media_id, timestamp_sec, embedding_idx, thumb_rel_path FROM video_frames WHERE media_id IN ({ph}) AND embedding_idx IS NOT NULL",
+                            tuple(sub),
+                        ).fetchall():
+                            emb_map[int(vr["embedding_idx"])] = (
+                                int(vr["media_id"]),
+                                float(vr["timestamp_sec"]),
+                                vr["thumb_rel_path"],
+                            )
+
+                    if emb_map:
+                        allowed_idx = np.fromiter(emb_map.keys(), dtype=np.int64)
+                        min_sim = 0.04 if self.visual_store.model_name != "mock-vision-64d" else 0.10
+                        hit_indices, hit_scores = self.visual_store.search(
+                            q_vec,
+                            allowed_indices=allowed_idx,
+                            top_k=min(3000, len(emb_map)),
+                            min_score=min_sim,
+                        )
+                        if hit_scores.size > 0:
+                            # Relativní normalizace skóre pro čisté slučování s FTS5
+                            max_s = float(hit_scores[0])
+                            for e_idx, raw_s in zip(hit_indices.tolist(), hit_scores.tolist()):
+                                info = emb_map.get(int(e_idx))
+                                if not info:
+                                    continue
+                                mid, ts, thumb = info
+                                # SigLIP 2 kosinové podobnosti text<->image jsou typicky 0.05..0.30
+                                # Zobrazujeme jak surové skóre, tak kombinované hybridní pořadí
+                                norm_vis = float(raw_s) / max(0.20, max_s) if mode == "all" else float(raw_s)
+                                vis_score = min(0.95, norm_vis * 0.85) if mode == "all" else float(raw_s)
+                                if mid in scores and mode == "all":
+                                    scores[mid] = min(1.0, scores[mid] + vis_score * 0.35)
+                                else:
+                                    scores[mid] = max(scores.get(mid, 0.0), vis_score)
+                                match_reasons[mid].add("Vizuální AI")
+                                if ts is not None:
+                                    video_hits[mid].append(
+                                        {
+                                            "timestamp_sec": ts,
+                                            "thumb_rel_path": thumb,
+                                            "score": float(raw_s),
+                                        }
+                                    )
+
+            # Přidat i filtrační video hity, pokud video už bylo nalezeno dotazem
+            for mid, hits in filter_video_hits.items():
+                if mid in scores and not video_hits.get(mid):
+                    video_hits[mid].extend(hits)
+
+        if not scores:
+            return {
+                "total": 0,
+                "limit": sq.limit,
+                "offset": sq.offset,
+                "mode": mode,
+                "query": query_text,
+                "visual_active": visual_active,
+                "items": [],
+            }
+
+        # Načíst metadata pro seřazení a stránkování
+        matched_ids = list(scores.keys())
+        meta_rows: Dict[int, Any] = {}
+        for i in range(0, len(matched_ids), 900):
+            sub = matched_ids[i : i + 900]
+            ph = ",".join("?" for _ in sub)
+            for r in conn.execute(
+                f"""
+                SELECT
+                    id, rel_path, folder, filename, media_type, file_size,
+                    width, height, duration_sec, taken_at, camera_model,
+                    city, country, ocr_text, thumb_rel_path
+                FROM media_files
+                WHERE id IN ({ph})
+                """,
+                tuple(sub),
+            ).fetchall():
+                meta_rows[int(r["id"])] = r
+
+        sort_mode = (sq.sort or "relevance").lower().strip()
+        if not query_text and sort_mode == "relevance":
+            sort_mode = "newest"
+
+        def _sort_key(mid: int) -> Any:
+            r = meta_rows[mid]
+            taken = str(r["taken_at"] or "")
+            if sort_mode == "newest":
+                return (taken, mid)
+            if sort_mode == "oldest":
+                return (taken or "9999-99-99", mid)
+            if sort_mode == "largest":
+                return (int(r["file_size"]), taken)
+            # relevance
+            return (round(scores.get(mid, 0.0), 5), taken)
+
+        reverse = sort_mode != "oldest"
+        ordered_ids = sorted(meta_rows.keys(), key=_sort_key, reverse=reverse)
+        total_count = len(ordered_ids)
+        page_ids = ordered_ids[sq.offset : sq.offset + sq.limit]
+
+        # Doplnit štítky předmětů a osob jen pro zobrazenou stránku (ultra rychlé!)
+        page_objects: Dict[int, List[str]] = defaultdict(list)
+        page_persons: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        if page_ids:
+            ph = ",".join("?" for _ in page_ids)
+            for dr in conn.execute(
+                f"""
+                SELECT media_id, label_cs, MAX(confidence) AS conf
+                FROM detections
+                WHERE media_id IN ({ph})
+                GROUP BY media_id, label_cs
+                ORDER BY conf DESC
+                """,
+                tuple(page_ids),
+            ).fetchall():
+                lst = page_objects[int(dr["media_id"])]
+                if len(lst) < 6:
+                    lst.append(str(dr["label_cs"]))
+
+            for pr in conn.execute(
+                f"""
+                SELECT DISTINCT f.media_id, p.id AS person_id, p.name
+                FROM faces f
+                JOIN persons p ON p.id = f.person_id
+                WHERE f.media_id IN ({ph}) AND p.is_hidden = 0
+                """,
+                tuple(page_ids),
+            ).fetchall():
+                page_persons[int(pr["media_id"])].append(
+                    {"id": int(pr["person_id"]), "name": str(pr["name"])}
+                )
+
+        items_out: List[Dict[str, Any]] = []
+        for mid in page_ids:
+            r = meta_rows[mid]
+            segments: List[Dict[str, Any]] = []
+            display_thumb = r["thumb_rel_path"]
+            primary_segment: Optional[Dict[str, Any]] = None
+
+            if r["media_type"] == "video" and video_hits.get(mid):
+                # Při sémantickém hledání seskupovat pouze relevantní špičkové snímky daného videa
+                raw_hits = video_hits[mid]
+                if query_text and mode in ("all", "visual") and len(raw_hits) > 1:
+                    top_s = max(float(h["score"]) for h in raw_hits)
+                    cut = top_s * 0.78
+                    filtered_hits = [h for h in raw_hits if float(h["score"]) >= cut]
+                else:
+                    filtered_hits = raw_hits
+                segments = group_video_timestamps(filtered_hits, max_gap_sec=2.0)
+                if segments:
+                    primary_segment = segments[0]
+                    if primary_segment.get("thumb_rel_path"):
+                        display_thumb = primary_segment["thumb_rel_path"]
+
+            ocr_snippet = " ".join((r["ocr_text"] or "").split())[:160]
+            items_out.append(
+                {
+                    "id": mid,
+                    "rel_path": str(r["rel_path"]),
+                    "folder": str(r["folder"]),
+                    "filename": str(r["filename"]),
+                    "media_type": str(r["media_type"]),
+                    "file_size": int(r["file_size"]),
+                    "file_size_human": format_bytes_human(int(r["file_size"])),
+                    "width": r["width"],
+                    "height": r["height"],
+                    "duration_sec": r["duration_sec"],
+                    "duration_str": format_time_mmss(r["duration_sec"]) if r["duration_sec"] is not None else None,
+                    "taken_at": r["taken_at"],
+                    "camera_model": r["camera_model"],
+                    "city": r["city"],
+                    "country": r["country"],
+                    "location": ", ".join(p for p in (r["city"], r["country"]) if p),
+                    "thumb_rel_path": display_thumb,
+                    "score": round(float(scores.get(mid, 0.0)), 4) if query_text else None,
+                    "match_reasons": sorted(match_reasons.get(mid, set())),
+                    "objects": page_objects.get(mid, []),
+                    "persons": page_persons.get(mid, []),
+                    "ocr_snippet": ocr_snippet,
+                    "matched_segment": primary_segment,
+                    "matched_segments": segments[:8],
+                }
+            )
+
+        return {
+            "total": total_count,
+            "limit": sq.limit,
+            "offset": sq.offset,
+            "mode": mode,
+            "query": query_text,
+            "visual_active": visual_active,
+            "items": items_out,
+        }

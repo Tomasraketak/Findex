@@ -1,0 +1,408 @@
+"""
+Konfigurace aplikace Findex a odolná (přísně read-only) detekce připojeného externího HDD.
+
+Všechny cesty médií jsou v databázi ukládány výhradně jako relativní POSIX cesty
+(např. ``2024/Dovolena/IMG_001.jpg``). Při změně písmene disku ve Windows dokáže Findex
+najít kořen archivu podle názvu svazku (``archive_volume_label``) nebo značkovacího
+souboru (``archive_marker_file``), aniž by na externí disk cokoliv zapisoval.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import string
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+# Omezit fragmentaci CUDA alokátoru na Windows WDDM ještě před případným importem torch
+if os.name == "nt":
+    os.environ.setdefault(
+        "PYTORCH_CUDA_ALLOC_CONF",
+        "max_split_size_mb:256,garbage_collection_threshold:0.8",
+    )
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
+
+PHOTO_EXTENSIONS: Set[str] = {
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff",
+    ".heic", ".heif", ".avif", ".jfif",
+}
+
+VIDEO_EXTENSIONS: Set[str] = {
+    ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".mts",
+    ".m2ts", ".ts", ".3gp", ".wmv", ".flv", ".mpg", ".mpeg",
+}
+
+SUPPORTED_EXTENSIONS: Set[str] = PHOTO_EXTENSIONS | VIDEO_EXTENSIONS
+
+
+@dataclass
+class FindexConfig:
+    """Hlavní konfigurace Findexu ukládaná na interním SSD do ``config.json``."""
+
+    # Kořen externího archivu (přísně READ-ONLY)
+    archive_root: str = ""
+    archive_volume_label: str = ""
+    archive_marker_file: str = ""
+    archive_subpath: str = ""
+
+    # Lokální úložiště na interním SSD (SQLite, float16 embeddingy, WebP náhledy, modely)
+    data_dir: str = "./data"
+    models_cache_dir: str = "./data/models_cache"
+
+    # AI modely
+    siglip_model: str = "google/siglip2-base-patch16-256"
+    yolo_model: str = "yolo11m.pt"
+    yolo_conf_threshold: float = 0.40
+    face_model: str = "buffalo_l"
+    face_det_threshold: float = 0.55
+    face_min_size_px: int = 28
+
+    enable_siglip: bool = True
+    enable_objects: bool = True
+    enable_faces: bool = True
+    enable_ocr: bool = True
+    enable_video_keyframe_ocr: bool = True
+
+    # Video indexace (přesně 1 FPS + úspora SSD přes sdílené náhledy scény)
+    video_fps: float = 1.0
+    video_max_frame_side: int = 1024
+    video_scene_sim_threshold: float = 0.96
+    video_hwaccel: str = "auto"  # "auto" | "cuda" | "none"
+
+    # Hardware & VRAM rozpočet (RTX 5060 Ti 12 GB VRAM + AMD Ryzen 7 9700X)
+    device: str = "auto"  # "auto" | "cuda" | "cpu"
+    vram_budget_gb: float = 9.5
+    ort_gpu_mem_limit_gb: float = 2.5
+    phased_gpu_mode: bool = False
+    siglip_batch_size: int = 32
+    yolo_batch_size: int = 16
+    cpu_workers: int = 6
+    hdd_read_queue_size: int = 96
+    commit_batch_size: int = 50
+
+    # Offline WebP náhledy na SSD
+    thumb_max_size: int = 360
+    thumb_quality: int = 75
+    face_crop_size: int = 160
+
+    # Detekce duplicit (přísně read-only)
+    duplicate_verify_partial_hash: bool = True
+    duplicate_partial_hash_kb: int = 64
+
+    # Shlukování obličejů
+    face_cluster_eps: float = 0.42
+    face_cluster_min_samples: int = 2
+    face_assign_named_threshold: float = 0.58
+
+    # Web server
+    host: str = "127.0.0.1"
+    port: int = 8765
+
+    # Pomocná interní cesta, odkud byl config načten (neukládá se do JSON)
+    _config_path: Optional[str] = field(default=None, repr=False, compare=False)
+
+    # --- Odvozené cesty na SSD ---
+
+    def _resolve_local_path(self, raw: str) -> Path:
+        p = Path(raw)
+        if p.is_absolute():
+            return p
+        base = Path(self._config_path).resolve().parent if self._config_path else PROJECT_ROOT
+        return (base / p).resolve()
+
+    @property
+    def data_path(self) -> Path:
+        return self._resolve_local_path(self.data_dir)
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_path / "findex.db"
+
+    @property
+    def thumbs_dir(self) -> Path:
+        return self.data_path / "thumbs"
+
+    @property
+    def faces_dir(self) -> Path:
+        return self.data_path / "faces"
+
+    @property
+    def visual_vectors_path(self) -> Path:
+        return self.data_path / "visual_embeddings.f16"
+
+    @property
+    def face_vectors_path(self) -> Path:
+        return self.data_path / "face_embeddings.f16"
+
+    @property
+    def models_cache_path(self) -> Path:
+        return self._resolve_local_path(self.models_cache_dir)
+
+    @property
+    def error_log_path(self) -> Path:
+        return self.data_path / "indexer_errors.log"
+
+    def ensure_ssd_dirs(self) -> None:
+        """Vytvoří potřebné pracovní složky výhradně na lokálním SSD."""
+        for directory in (
+            self.data_path,
+            self.thumbs_dir,
+            self.faces_dir,
+            self.models_cache_path,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        data.pop("_config_path", None)
+        return data
+
+    def save(self, path: Optional[Path | str] = None) -> Path:
+        target = Path(path) if path else (Path(self._config_path) if self._config_path else DEFAULT_CONFIG_PATH)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+        self._config_path = str(target.resolve())
+        return target
+
+    @classmethod
+    def load(cls, path: Optional[Path | str] = None) -> "FindexConfig":
+        env_path = os.environ.get("FINDEX_CONFIG")
+        target = Path(path) if path else (Path(env_path) if env_path else DEFAULT_CONFIG_PATH)
+        cfg = cls(_config_path=str(target.resolve()))
+        if target.is_file():
+            try:
+                with open(target, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    valid_fields = {
+                        k for k in cls.__dataclass_fields__.keys() if not k.startswith("_")
+                    }
+                    for key, value in raw.items():
+                        if key in valid_fields:
+                            setattr(cfg, key, value)
+            except Exception:
+                # Při poškozeném JSON zachováme bezpečné výchozí hodnoty
+                pass
+        return cfg
+
+
+@dataclass
+class ArchiveStatus:
+    """Aktuální stav připojení externího archivu (přísně read-only)."""
+
+    connected: bool
+    resolved_path: Optional[str]
+    method: str
+    volume_label: Optional[str] = None
+    configured_root: str = ""
+    message: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def normalize_rel_path(path: Path | str, root: Optional[Path | str] = None) -> str:
+    """Převede cestu na normalizovanou relativní POSIX cestu s dopřednými lomítky."""
+    if root is not None:
+        rel = Path(path).resolve().relative_to(Path(root).resolve())
+        return rel.as_posix()
+    return str(path).replace("\\", "/").lstrip("/")
+
+
+def _windows_get_volumes() -> List[Tuple[str, str]]:
+    """Vrátí seznam `(drive_root, volume_label)` pro připojené jednotky Windows (read-only)."""
+    if os.name != "nt":
+        return []
+    volumes: List[Tuple[str, str]] = []
+    try:
+        kernel32 = ctypes.windll.kernel32
+        bitmask = kernel32.GetLogicalDrives()
+        for idx, letter in enumerate(string.ascii_uppercase):
+            if not (bitmask & (1 << idx)):
+                continue
+            drive = f"{letter}:\\"
+            vol_buf = ctypes.create_unicode_buffer(261)
+            fs_buf = ctypes.create_unicode_buffer(261)
+            ok = kernel32.GetVolumeInformationW(
+                ctypes.c_wchar_p(drive),
+                vol_buf,
+                ctypes.sizeof(vol_buf) // ctypes.sizeof(ctypes.c_wchar),
+                None,
+                None,
+                None,
+                fs_buf,
+                ctypes.sizeof(fs_buf) // ctypes.sizeof(ctypes.c_wchar),
+            )
+            label = vol_buf.value.strip() if ok else ""
+            volumes.append((drive, label))
+    except Exception:
+        pass
+    return volumes
+
+
+def _windows_volume_label_for_path(path: Path) -> Optional[str]:
+    if os.name != "nt":
+        return None
+    drive = path.drive
+    if not drive:
+        return None
+    root = drive + "\\"
+    try:
+        kernel32 = ctypes.windll.kernel32
+        vol_buf = ctypes.create_unicode_buffer(261)
+        fs_buf = ctypes.create_unicode_buffer(261)
+        ok = kernel32.GetVolumeInformationW(
+            ctypes.c_wchar_p(root),
+            vol_buf,
+            ctypes.sizeof(vol_buf) // ctypes.sizeof(ctypes.c_wchar),
+            None,
+            None,
+            None,
+            fs_buf,
+            ctypes.sizeof(fs_buf) // ctypes.sizeof(ctypes.c_wchar),
+        )
+        if ok:
+            return vol_buf.value.strip() or None
+    except Exception:
+        pass
+    return None
+
+
+def _posix_mount_roots() -> List[Tuple[Path, str]]:
+    """Najde připojené externí svazky na Linuxu/macOS (read-only kontrola běžných mount bodů)."""
+    candidates: List[Tuple[Path, str]] = []
+    for base in (Path("/Volumes"), Path("/mnt"), Path("/media"), Path("/run/media")):
+        if not base.is_dir():
+            continue
+        try:
+            for entry in sorted(base.iterdir()):
+                if not entry.is_dir():
+                    continue
+                candidates.append((entry, entry.name))
+                # /media/<user>/<label> nebo /run/media/<user>/<label>
+                if base.name in {"media"}:
+                    try:
+                        for sub in sorted(entry.iterdir()):
+                            if sub.is_dir():
+                                candidates.append((sub, sub.name))
+                    except PermissionError:
+                        pass
+        except PermissionError:
+            pass
+    return candidates
+
+
+def _candidate_matches_marker(root: Path, marker_file: str) -> bool:
+    if not marker_file:
+        return True
+    try:
+        return (root / marker_file).is_file()
+    except OSError:
+        return False
+
+
+def resolve_archive_root(config: FindexConfig) -> ArchiveStatus:
+    """
+    Určí, zda je externí disk s archivem připojen, a vrátí jeho aktuální kořenovou cestu.
+    Odolné vůči změně písmene disku ve Windows (podle názvu svazku nebo značkovacího souboru).
+    Nikdy nic nevytváří ani nezapisuje na externí disk.
+    """
+    configured_root = (config.archive_root or "").strip()
+    target_label = (config.archive_volume_label or "").strip()
+    marker_file = (config.archive_marker_file or "").strip()
+    subpath = (config.archive_subpath or "").strip().lstrip("/\\")
+
+    # 1. Zkontrolovat přímo nakonfigurovanou cestu
+    if configured_root:
+        direct = Path(configured_root)
+        if direct.is_dir():
+            vol_label = _windows_volume_label_for_path(direct)
+            label_ok = (not target_label) or (
+                vol_label is not None and vol_label.lower() == target_label.lower()
+            )
+            marker_ok = _candidate_matches_marker(direct, marker_file)
+            if label_ok and marker_ok:
+                return ArchiveStatus(
+                    connected=True,
+                    resolved_path=str(direct.resolve()),
+                    method="configured_path",
+                    volume_label=vol_label,
+                    configured_root=configured_root,
+                    message=f"HDD připojen ({direct.resolve()})",
+                )
+
+    # 2. Automatická detekce podle názvu svazku nebo značkovacího souboru
+    if target_label or marker_file:
+        if os.name == "nt":
+            for drive, label in _windows_get_volumes():
+                if target_label and label.lower() != target_label.lower():
+                    continue
+                base_dir = Path(drive) / subpath if subpath else Path(drive)
+                if base_dir.is_dir() and _candidate_matches_marker(base_dir, marker_file):
+                    method = "volume_label" if target_label else "marker_file"
+                    return ArchiveStatus(
+                        connected=True,
+                        resolved_path=str(base_dir.resolve()),
+                        method=method,
+                        volume_label=label or None,
+                        configured_root=configured_root,
+                        message=f"HDD rozpoznán podle svazku '{label or drive}' ({base_dir.resolve()})",
+                    )
+        else:
+            for mount_path, label in _posix_mount_roots():
+                if target_label and label.lower() != target_label.lower():
+                    continue
+                base_dir = mount_path / subpath if subpath else mount_path
+                if base_dir.is_dir() and _candidate_matches_marker(base_dir, marker_file):
+                    method = "volume_label" if target_label else "marker_file"
+                    return ArchiveStatus(
+                        connected=True,
+                        resolved_path=str(base_dir.resolve()),
+                        method=method,
+                        volume_label=label,
+                        configured_root=configured_root,
+                        message=f"HDD rozpoznán ({base_dir.resolve()})",
+                    )
+
+    # 3. Fallback: pokud cesta existuje i bez shody labelu (např. dočasně zkopírovaná složka)
+    if configured_root and Path(configured_root).is_dir() and not marker_file:
+        direct = Path(configured_root)
+        return ArchiveStatus(
+            connected=True,
+            resolved_path=str(direct.resolve()),
+            method="configured_path_fallback",
+            volume_label=_windows_volume_label_for_path(direct),
+            configured_root=configured_root,
+            message=f"Archiv dostupný ({direct.resolve()})",
+        )
+
+    hint = configured_root or target_label or marker_file or "není nastavena cesta k archivu"
+    return ArchiveStatus(
+        connected=False,
+        resolved_path=None,
+        method="disconnected",
+        volume_label=None,
+        configured_root=configured_root,
+        message=f"Externí HDD odpojen ({hint}) — plné offline vyhledávání z SSD je aktivní.",
+    )
+
+
+def resolve_media_abs_path(config: FindexConfig, rel_path: str) -> Optional[Path]:
+    """Bezpečně sestaví absolutní cestu na připojeném HDD (s ochranou proti path traversal)."""
+    status = resolve_archive_root(config)
+    if not status.connected or not status.resolved_path:
+        return None
+    root = Path(status.resolved_path).resolve()
+    clean_rel = rel_path.replace("\\", "/").lstrip("/")
+    candidate = (root / clean_rel).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    return candidate if candidate.is_file() else None
