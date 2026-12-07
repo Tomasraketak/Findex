@@ -39,7 +39,7 @@ def test_diagnosis_cpu_torch_and_ort_conflict(monkeypatch):
     assert d["ort_cpu_package_conflict"] is True
     text = " ".join(d["problems"])
     assert "jen pro procesor" in text and "onnxruntime" in text
-    assert "opravit_gpu.bat" in d["fix_hint"]
+    assert d["fixable"] is True and "Opravit automaticky" in d["fix_hint"]
 
 
 def test_repair_marker_logic(monkeypatch):
@@ -62,3 +62,23 @@ def test_hardware_endpoint_and_accel_in_status():
         client = TestClient(create_app(cfg, mock_ai=True))
         assert client.get("/api/hardware").json()["mock"] is True
         assert "accel" in client.get("/api/index/status").json()
+        assert client.post("/api/hardware/repair").status_code == 400  # mock režim nic neopravuje
+
+
+def test_one_click_repair_flow(monkeypatch):
+    """--wait-pid počká na konec serveru, opraví a znovu spustí Findex."""
+    import subprocess
+
+    calls = []
+    import threading
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.6)"])
+    threading.Thread(target=child.wait, daemon=True).start()  # uklidit zombie (v praxi rodič není oprava)
+    assert gpu_repair.wait_for_pid_exit(child.pid, timeout=10) is True
+
+    monkeypatch.setattr(gpu_repair, "wait_for_pid_exit", lambda pid, timeout=120.0: calls.append(("wait", pid)) or True)
+    monkeypatch.setattr(gpu_repair, "run_repair", lambda: calls.append("repair") or 0)
+    monkeypatch.setattr(gpu_repair, "relaunch_findex", lambda: calls.append("relaunch") or 0)
+    monkeypatch.setattr(gpu_repair.time, "sleep", lambda s: None)
+    assert gpu_repair.main(["--wait-pid", "4242", "--relaunch"]) == 0
+    assert calls == [("wait", 4242), "repair", "relaunch"]

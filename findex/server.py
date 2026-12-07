@@ -337,6 +337,30 @@ def create_app(
 
         return cached_gpu_diagnosis(refresh=refresh)
 
+    @app.post("/api/hardware/repair")
+    def api_hardware_repair() -> Dict[str, Any]:
+        """Oprava GPU jedním klikem: server se ukončí, oprava běží v novém okně a Findex se znovu spustí."""
+        if mock_ai:
+            raise HTTPException(status_code=400, detail="V testovacím režimu (mock AI) se GPU neopravuje.")
+        if index_jobs.is_running or custom_jobs.is_running:
+            raise HTTPException(
+                status_code=409,
+                detail="Právě běží indexace nebo hledání předmětů — zastavte je, nebo počkejte na dokončení.",
+            )
+        from findex import gpu_runtime
+
+        try:
+            gpu_runtime.spawn_repair_and_restart(os.getpid())
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Opravu se nepodařilo spustit: {exc}")
+
+        def _shutdown_jobs() -> None:
+            custom_jobs.shutdown()
+            index_jobs.shutdown()
+
+        gpu_runtime.exit_process_soon(before_exit=_shutdown_jobs)
+        return {"ok": True}
+
     @app.post("/api/index/stop")
     def api_index_stop() -> Dict[str, Any]:
         return index_jobs.stop()

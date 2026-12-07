@@ -95,8 +95,60 @@ print("@@PROBE@@" + json.dumps(out))
 """
 
 
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOG_PATH = os.path.join(APP_DIR, "gpu_repair.log")
+
+
 def _say(msg: str) -> None:
-    print(msg, flush=True)
+    try:
+        print(msg, flush=True)
+    except Exception:
+        pass
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+    except Exception:
+        pass
+
+
+def wait_for_pid_exit(pid: int, timeout: float = 120.0) -> bool:
+    """Počká, až se ukončí proces Findexu (jinak by Windows nedovolil přepsat načtené DLL)."""
+    deadline = time.time() + timeout
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(SYNCHRONIZE, False, int(pid))
+            if not h:
+                return True  # už neběží
+            try:
+                return k32.WaitForSingleObject(h, int(timeout * 1000)) == 0
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            time.sleep(5)
+            return True
+    while time.time() < deadline:
+        try:
+            os.kill(int(pid), 0)
+        except OSError:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def relaunch_findex() -> int:
+    """Znovu spustí Findex stejným spouštěčem jako zástupce na Ploše (otevře i prohlížeč)."""
+    launcher = os.path.join(APP_DIR, "update_and_launch.py")
+    target = launcher if os.path.isfile(launcher) else os.path.join(APP_DIR, "app.py")
+    _say("\nSpouštím Findex znovu…")
+    try:
+        return subprocess.call([_python(), target], cwd=APP_DIR)
+    except Exception as exc:
+        _say(f"[CHYBA] Findex se nepodařilo spustit: {exc}")
+        return 1
 
 
 def _python() -> str:
@@ -129,7 +181,20 @@ def _pip(args: List[str]) -> bool:
     cmd = [_python(), "-m", "pip"] + args
     _say("   > pip " + " ".join(args))
     try:
-        return subprocess.call(cmd) == 0
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                _say("     " + line)
+        return proc.wait() == 0
     except Exception as exc:
         _say(f"   [CHYBA] {exc}")
         return False
@@ -240,6 +305,11 @@ def fix_onnxruntime() -> Dict[str, Any]:
 
 
 def run_repair() -> int:
+    try:
+        with open(LOG_PATH, "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+    except Exception:
+        pass
     _say("=" * 76)
     _say("  FINDEX — kontrola a oprava GPU akcelerace")
     _say("=" * 76)
@@ -270,7 +340,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--if-needed" in argv and not repair_needed():
         return 0
+    if "--wait-pid" in argv:
+        try:
+            pid = int(argv[argv.index("--wait-pid") + 1])
+            _say("Čekám, až se Findex ukončí…")
+            wait_for_pid_exit(pid)
+            time.sleep(1.5)
+        except (IndexError, ValueError):
+            pass
     code = run_repair()
+    if "--relaunch" in argv:
+        if code != 0:
+            _say("\nOprava se úplně nepovedla — Findex poběží, ale část AI zůstane na procesoru.")
+            _say(f"Podrobnosti jsou v souboru {LOG_PATH} (pošlete ho prosím vývojáři).")
+            time.sleep(8)
+        return relaunch_findex()
     if "--pause" in argv:
         try:
             input("\nStiskněte Enter pro zavření…")

@@ -2011,6 +2011,7 @@
   }
 
   function renderAccel(st) {
+    if (gpuRepairing) return;
     const hw = hardwareInfo;
     const panel = $("#accel-panel");
     if (!hw || hw.mock) {
@@ -2060,6 +2061,62 @@
     const fix = $("#accel-fix");
     fix.textContent = anyCpu && hw.fix_hint ? hw.fix_hint : "";
     fix.classList.toggle("hidden", !(anyCpu && hw.fix_hint));
+    $("#accel-actions").classList.toggle("hidden", !(anyCpu && hw.fixable && !live));
+  }
+
+  let gpuRepairing = false;
+
+  async function repairGpu(btn) {
+    if (gpuRepairing) return;
+    const ok = window.confirm(
+      "Findex se teď na pár minut zavře, stáhne správné knihovny pro grafickou kartu a sám se znovu spustí.\n\n" +
+      "Průběh uvidíte v novém černém okně. Pokračovat?"
+    );
+    if (!ok) return;
+    await withBusy(btn, async () => {
+      try {
+        await apiJson("/api/hardware/repair", { method: "POST" });
+      } catch (e) {
+        showToast(e.message, "err");
+        return;
+      }
+      gpuRepairing = true;
+      const panel = $("#accel-panel");
+      panel.classList.add("repairing");
+      $("#accel-title").textContent = "Opravuji GPU akceleraci…";
+      $("#accel-models").replaceChildren();
+      $("#accel-problems").replaceChildren();
+      $("#accel-actions").classList.add("hidden");
+      $("#accel-refresh").classList.add("hidden");
+      $("#index-start").disabled = true;
+      const fix = $("#accel-fix");
+      fix.classList.remove("hidden");
+      fix.textContent =
+        "Findex se zavřel a v novém okně stahuje knihovny (může to trvat několik minut). " +
+        "Až bude hotovo, otevře se znovu sám — tuto stránku pak můžete zavřít.";
+      waitForRestart();
+    });
+  }
+
+  async function waitForRestart() {
+    // nejdřív počkat, až server zmizí, pak až znovu naběhne
+    let wentDown = false;
+    const started = Date.now();
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 3000));
+      let up = false;
+      try {
+        const res = await fetch("/api/status", { cache: "no-store" });
+        up = res.ok;
+      } catch (_) {
+        up = false;
+      }
+      if (!up) wentDown = true;
+      if (up && (wentDown || Date.now() - started > 60000)) {
+        location.reload();
+        return;
+      }
+    }
   }
 
   function openIndexModal() {
@@ -2344,6 +2401,7 @@
     $("#index-close").addEventListener("click", closeIndexModal);
     $("#index-cancel").addEventListener("click", closeIndexModal);
     $("#accel-refresh").addEventListener("click", () => loadHardware(true));
+    $("#accel-repair").addEventListener("click", (e) => repairGpu(e.currentTarget));
     $("#index-modal").addEventListener("click", (e) => {
       if (e.target.id === "index-modal") closeIndexModal();
     });

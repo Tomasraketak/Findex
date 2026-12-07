@@ -3063,3 +3063,18 @@ input[type="checkbox"] {
     transition-duration: 0.01ms !important;
   }
 }
+
+.accel-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.accel-panel.repairing .accel-dot {
+  animation: accel-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes accel-pulse {
+  50% { opacity: 0.3; }
+}

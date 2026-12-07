@@ -10,7 +10,9 @@ a pak zavoláme ``onnxruntime.preload_dlls()`` (ORT >= 1.21).
 from __future__ import annotations
 
 import logging
+import os
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -161,9 +163,10 @@ def gpu_diagnosis() -> Dict[str, Any]:
             out["gpu_name"] = smi.split(",")[0].strip()
 
     if out["problems"]:
+        out["fixable"] = True
         out["fix_hint"] = (
-            "Zavřete Findex a dvojklikem spusťte opravit_gpu.bat ve složce Findex "
-            "(nebo Findex jen znovu spusťte zástupcem — oprava proběhne automaticky)."
+            "Klikněte na Opravit automaticky — Findex se na pár minut zavře, stáhne správné knihovny "
+            "a sám se znovu otevře."
         )
     return out
 
@@ -178,3 +181,36 @@ def cached_gpu_diagnosis(refresh: bool = False) -> Dict[str, Any]:
         if _diag_cache is None or refresh:
             _diag_cache = gpu_diagnosis()
         return dict(_diag_cache)
+
+
+def spawn_repair_and_restart(pid: int) -> None:
+    """
+    Spustí opravu GPU v novém (viditelném) okně konzole. Oprava počká, až se tento proces
+    ukončí (Windows nedovolí přepsat DLL načtené běžícím serverem), opraví knihovny
+    a Findex znovu spustí.
+    """
+    import subprocess
+    import sys
+
+    app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cmd = [sys.executable, "-m", "findex.gpu_repair", "--wait-pid", str(pid), "--relaunch"]
+    kwargs: Dict[str, Any] = {"cwd": app_dir, "close_fds": True}
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+
+def exit_process_soon(before_exit=None, delay: float = 1.5) -> None:
+    """Ukončí server chvíli po odeslání odpovědi (prohlížeč stihne dostat potvrzení)."""
+
+    def _run() -> None:
+        time.sleep(delay)
+        try:
+            if before_exit:
+                before_exit()
+        finally:
+            os._exit(0)
+
+    threading.Thread(target=_run, daemon=True).start()
