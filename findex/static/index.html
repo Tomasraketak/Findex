@@ -26,6 +26,7 @@
     <symbol id="i-user" viewBox="0 0 20 20"><circle cx="10" cy="7" r="3.5"/><path d="M3.5 17c.8-3.3 3.3-5 6.5-5s5.7 1.7 6.5 5"/></symbol>
     <symbol id="i-check" viewBox="0 0 20 20"><path d="M4 10.5l4 4 8-9"/></symbol>
     <symbol id="i-filter" viewBox="0 0 20 20"><path d="M3 5h14M5.5 10h9M8 15h4"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 20 20"><path d="M2.5 5.5A1.5 1.5 0 014 4h3.6l1.8 2H16a1.5 1.5 0 011.5 1.5v7A1.5 1.5 0 0116 16H4a1.5 1.5 0 01-1.5-1.5z"/></symbol>
     <symbol id="i-hdd" viewBox="0 0 20 20"><rect x="2.5" y="5" width="15" height="10" rx="2"/><path d="M5.5 12h5"/><circle cx="14" cy="12" r=".6"/></symbol>
   </svg>
   <!-- Horní lišta -->
@@ -352,29 +353,41 @@
       </div>
       <form id="settings-form" class="dialog-body">
         <p class="muted-sm">
-          Databáze ukládá výhradně relativní cesty. Pro odolnost vůči změně písmene disku ve Windows
-          můžete zadat název svazku nebo volitelný značkovací soubor na disku.
+          Vyberte složku nebo celý disk, kde máte fotky a videa. Findex z něj bude jen číst.
         </p>
 
-        <label class="field-label">
-          <span>Cesta ke kořeni archivu</span>
-          <input type="text" id="cfg-archive-root" class="input-md" placeholder="např. E:\Fotky nebo /mnt/archiv" />
-        </label>
+        <button type="button" class="pick-folder-btn" id="btn-pick-folder">
+          <span class="pick-folder-icon"><svg class="icon"><use href="#i-folder"/></svg></span>
+          <span class="pick-folder-text">
+            <strong>Vybrat složku v Průzkumníku…</strong>
+            <span id="cfg-picked-path">Zatím nevybráno</span>
+          </span>
+        </button>
 
-        <label class="field-label">
-          <span>Název svazku HDD (volitelné — Windows Volume Label)</span>
-          <input type="text" id="cfg-volume-label" class="input-md" placeholder="např. ARCHIV_HDD" />
-        </label>
+        <details class="advanced-box" id="cfg-advanced">
+          <summary>Pokročilé nastavení (ruční zadání cesty)</summary>
+          <div class="advanced-fields">
+            <label class="field-label">
+              <span>Cesta ke kořeni archivu</span>
+              <input type="text" id="cfg-archive-root" class="input-md" placeholder="např. E:\Fotky" />
+            </label>
 
-        <label class="field-label">
-          <span>Podsložka na svazku (volitelné)</span>
-          <input type="text" id="cfg-subpath" class="input-md" placeholder="např. Fotky" />
-        </label>
+            <label class="field-label">
+              <span>Název svazku HDD — vyplní se sám, díky němu nevadí změna písmene disku</span>
+              <input type="text" id="cfg-volume-label" class="input-md" placeholder="např. ARCHIV_HDD" />
+            </label>
 
-        <label class="field-label">
-          <span>Značkovací soubor na disku (volitelné, jen ke čtení)</span>
-          <input type="text" id="cfg-marker-file" class="input-md" placeholder="např. .findex-archive" />
-        </label>
+            <label class="field-label">
+              <span>Podsložka na svazku</span>
+              <input type="text" id="cfg-subpath" class="input-md" placeholder="např. Fotky" />
+            </label>
+
+            <label class="field-label">
+              <span>Značkovací soubor na disku (volitelné, jen ke čtení)</span>
+              <input type="text" id="cfg-marker-file" class="input-md" placeholder="např. .findex-archive" />
+            </label>
+          </div>
+        </details>
 
         <div class="status-box" id="cfg-status-box" aria-live="polite"></div>
 
