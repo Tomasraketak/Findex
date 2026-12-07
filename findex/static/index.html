@@ -27,6 +27,8 @@
     <symbol id="i-check" viewBox="0 0 20 20"><path d="M4 10.5l4 4 8-9"/></symbol>
     <symbol id="i-filter" viewBox="0 0 20 20"><path d="M3 5h14M5.5 10h9M8 15h4"/></symbol>
     <symbol id="i-folder" viewBox="0 0 20 20"><path d="M2.5 5.5A1.5 1.5 0 014 4h3.6l1.8 2H16a1.5 1.5 0 011.5 1.5v7A1.5 1.5 0 0116 16H4a1.5 1.5 0 01-1.5-1.5z"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 20 20"><path d="M3 7V4.5A1.5 1.5 0 014.5 3H7M13 3h2.5A1.5 1.5 0 0117 4.5V7M17 13v2.5a1.5 1.5 0 01-1.5 1.5H13M7 17H4.5A1.5 1.5 0 013 15.5V13"/><path d="M6.5 10h7"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="1.5"/></symbol>
     <symbol id="i-hdd" viewBox="0 0 20 20"><rect x="2.5" y="5" width="15" height="10" rx="2"/><path d="M5.5 12h5"/><circle cx="14" cy="12" r=".6"/></symbol>
   </svg>
   <!-- Horní lišta -->
@@ -61,6 +63,10 @@
     </div>
 
     <div class="topbar-right">
+      <button type="button" class="btn-primary index-btn" id="btn-open-index" title="Zaindexovat nové fotky a videa z připojeného disku">
+        <svg class="icon"><use href="#i-scan"/></svg>
+        <span id="index-btn-text">Indexovat</span>
+      </button>
       <button class="hdd-pill disconnected" id="hdd-status-btn" title="Klikněte pro nastavení cesty k externímu disku">
         <span class="hdd-dot" aria-hidden="true"></span>
         <span id="hdd-status-text">Kontroluji HDD…</span>
@@ -72,6 +78,7 @@
         <svg class="icon"><use href="#i-download"/></svg>
       </button>
     </div>
+    <div class="topbar-progress hidden" id="topbar-progress" aria-hidden="true"><span id="topbar-progress-fill"></span></div>
   </header>
 
   <!-- ZÁLOŽKA 1: GALERIE & HLEDÁNÍ -->
@@ -181,6 +188,16 @@
         </div>
 
         <div class="media-grid" id="media-grid"></div>
+
+        <div class="empty-state hidden" id="gallery-not-indexed">
+          <div class="empty-icon"><svg class="icon"><use href="#i-scan"/></svg></div>
+          <h3>Archiv ještě není zaindexovaný</h3>
+          <p>Vyberte disk nebo složku s fotkami a spusťte indexaci. Pak tu půjde hledat podle obsahu, osob, předmětů i textu.</p>
+          <div class="empty-actions">
+            <button type="button" class="btn-secondary" id="btn-empty-pick">Vybrat disk / složku</button>
+            <button type="button" class="btn-primary" id="btn-empty-index">Zaindexovat archiv</button>
+          </div>
+        </div>
 
         <div class="empty-state hidden" id="gallery-empty">
           <div class="empty-icon"><svg class="icon"><use href="#i-search"/></svg></div>
@@ -396,6 +413,67 @@
           <button type="submit" class="btn-primary">Uložit &amp; ověřit HDD</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL: INDEXACE ARCHIVU -->
+  <div class="modal-backdrop hidden" id="index-modal" role="dialog" aria-modal="true" aria-labelledby="index-title">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <div>
+          <span class="kicker">Indexace archivu · jen čtení z disku</span>
+          <h3 id="index-title">Zaindexovat fotky a videa</h3>
+        </div>
+        <button type="button" class="icon-btn" id="index-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="dialog-body">
+        <div class="index-archive-row">
+          <span class="pick-folder-icon"><svg class="icon"><use href="#i-folder"/></svg></span>
+          <div class="index-archive-text">
+            <span class="muted-xs">Archiv</span>
+            <span id="index-archive-path">–</span>
+          </div>
+          <button type="button" class="btn-secondary" id="index-change-archive">Změnit…</button>
+        </div>
+
+        <!-- Připraveno ke spuštění -->
+        <div id="index-idle">
+          <p class="muted-sm">
+            Findex projde disk, najde nové a změněné soubory a zpracuje je (AI popis scény, předměty, obličeje, text, místo).
+            Už zaindexované soubory přeskočí. Na disk nic nezapisuje.
+          </p>
+          <div class="index-options">
+            <label class="checkbox-label"><input type="checkbox" id="index-opt-post" checked /><span>Po dokončení seskupit obličeje do osob a najít duplicity</span></label>
+            <label class="checkbox-label"><input type="checkbox" id="index-opt-retry" /><span>Znovu zkusit soubory, které minule selhaly</span></label>
+          </div>
+        </div>
+
+        <!-- Běží / dokončeno -->
+        <div id="index-progress" class="hidden">
+          <div class="index-stage-row">
+            <strong id="index-stage">–</strong>
+            <span id="index-percent">0 %</span>
+          </div>
+          <div class="progress-track" id="index-track"><span class="progress-fill" id="index-fill"></span></div>
+          <div class="index-current" id="index-current">&nbsp;</div>
+          <dl class="index-stats">
+            <div><dt>Fotky</dt><dd id="index-stat-photos">0 / 0</dd></div>
+            <div><dt>Videa</dt><dd id="index-stat-videos">0 / 0</dd></div>
+            <div><dt>Přeskočeno</dt><dd id="index-stat-skipped">0</dd></div>
+            <div><dt>Chyby</dt><dd id="index-stat-errors">0</dd></div>
+            <div><dt>Uplynulo</dt><dd id="index-stat-elapsed">0:00</dd></div>
+            <div><dt>Zbývá</dt><dd id="index-stat-eta">–</dd></div>
+          </dl>
+          <div class="status-box" id="index-result" aria-live="polite"></div>
+          <p class="muted-xs" id="index-bg-note">Okno můžete zavřít — indexace poběží na pozadí a průběh uvidíte v horní liště.</p>
+        </div>
+
+        <div class="dialog-footer">
+          <button type="button" class="btn-ghost" id="index-cancel">Zavřít</button>
+          <button type="button" class="btn-secondary hidden" id="index-stop"><svg class="icon"><use href="#i-stop"/></svg>Zastavit</button>
+          <button type="button" class="btn-primary" id="index-start"><svg class="icon"><use href="#i-scan"/></svg>Spustit indexaci</button>
+        </div>
+      </div>
     </div>
   </div>
 

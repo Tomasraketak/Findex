@@ -145,6 +145,7 @@
       $("#header-stats").textContent = `${s.photos.toLocaleString("cs-CZ")} fotek · ${s.videos.toLocaleString("cs-CZ")} videí · ${s.total_size_human}`;
       $("#nav-people-count").textContent = s.persons;
       $("#nav-dups-count").textContent = s.duplicate_groups;
+      updateGalleryOnboarding();
 
       const pill = $("#hdd-status-btn");
       const txt = $("#hdd-status-text");
@@ -374,7 +375,7 @@
         (shown < data.total ? ` · zobrazeno ${shown.toLocaleString("cs-CZ")}` : "") +
         aiFlag;
       $("#load-more-wrap").classList.toggle("hidden", shown >= data.total);
-      $("#gallery-empty").classList.toggle("hidden", data.total > 0);
+      $("#gallery-empty").classList.toggle("hidden", data.total > 0 || Boolean(state.status && !state.status.stats.total_files));
     } catch (e) {
       if (seq === searchSeq) showToast(`Chyba vyhledávání: ${e.message}`, "err");
     }
@@ -971,13 +972,191 @@
         $("#cfg-volume-label").value = res.volume_label || "";
         $("#cfg-subpath").value = res.subpath || "";
         updatePickedPath();
-        await saveArchiveConfig();
+        const saved = await saveArchiveConfig();
+        if (saved.archive.connected && state.status && !state.status.stats.total_files) {
+          $("#settings-modal").classList.add("hidden");
+          openIndexModal();
+        }
       } catch (err) {
         updatePickedPath();
         $("#cfg-advanced").open = true;
         showToast(`${err.message} — zadejte cestu ručně v Pokročilém nastavení.`, "err");
       }
     });
+  }
+
+  // --- Indexace z webového UI ---
+
+  const indexUi = { timer: null, wasRunning: false, procStart: null, procDone0: 0 };
+
+  function fmtDuration(sec) {
+    sec = Math.max(0, Math.round(sec || 0));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  /** Celkový průběh 0..1 — video váží jako 20 fotek, rozpracované video se počítá poměrem času. */
+  function indexFraction(st) {
+    const VIDEO_W = 20;
+    const units = st.photos_total + st.videos_total * VIDEO_W;
+    if (!units) return null;
+    let videoPart = 0;
+    if (st.video_duration > 0 && st.videos_done < st.videos_total) {
+      videoPart = Math.min(1, st.video_sec / st.video_duration);
+    }
+    const done = st.photos_done + (st.videos_done + videoPart) * VIDEO_W;
+    return Math.min(1, done / units);
+  }
+
+  function renderIndexStatus(st) {
+    const running = Boolean(st.running);
+    const finished = !running && ["done", "stopped", "error"].includes(st.stage);
+    const indeterminate = running && ["starting", "scanning"].includes(st.stage);
+    let frac = indexFraction(st);
+    if (st.stage === "faces" || st.stage === "duplicates" || st.stage === "done") frac = 1;
+
+    // Odhad zbývajícího času z rychlosti od začátku vlastního zpracování (bez procházení disku)
+    let eta = "–";
+    if (running && frac !== null && !indeterminate) {
+      if (indexUi.procStart === null) {
+        indexUi.procStart = st.elapsed_sec;
+        indexUi.procDone0 = frac;
+      }
+      const spent = st.elapsed_sec - indexUi.procStart;
+      const gained = frac - indexUi.procDone0;
+      if (spent > 5 && gained > 0.005 && frac < 1) eta = "≈ " + fmtDuration((spent / gained) * (1 - frac));
+    }
+
+    // Lišta nahoře
+    const btn = $("#btn-open-index");
+    btn.classList.toggle("running", running);
+    const pct = frac === null ? null : Math.floor(frac * 100);
+    $("#index-btn-text").textContent = running ? (pct === null || indeterminate ? "Indexuji…" : `Indexuji ${pct} %`) : "Indexovat";
+    const bar = $("#topbar-progress");
+    bar.classList.toggle("hidden", !running);
+    bar.classList.toggle("indeterminate", indeterminate);
+    $("#topbar-progress-fill").style.width = `${pct || 0}%`;
+
+    // Dialog
+    const showProgress = running || finished;
+    $("#index-idle").classList.toggle("hidden", showProgress);
+    $("#index-progress").classList.toggle("hidden", !showProgress);
+    $("#index-start").classList.toggle("hidden", running);
+    $("#index-start").lastChild.textContent = finished ? "Spustit znovu" : "Spustit indexaci";
+    $("#index-stop").classList.toggle("hidden", !running);
+    $("#index-stop").disabled = st.stage === "stopping";
+    $("#index-change-archive").disabled = running;
+    $("#index-bg-note").classList.toggle("hidden", !running);
+
+    let stageText = st.stage_label || "–";
+    if (st.stage === "scanning" && st.scanned) stageText += ` (${st.scanned.toLocaleString("cs-CZ")} souborů)`;
+    $("#index-stage").textContent = stageText;
+    $("#index-percent").textContent = indeterminate || pct === null ? "" : `${pct} %`;
+    const track = $("#index-track");
+    track.classList.toggle("indeterminate", indeterminate);
+    track.classList.toggle("done", st.stage === "done");
+    $("#index-fill").style.width = `${pct || 0}%`;
+    $("#index-current").textContent = st.current || " ";
+
+    const n = (x) => Number(x || 0).toLocaleString("cs-CZ");
+    $("#index-stat-photos").textContent = `${n(st.photos_done)} / ${n(st.photos_total)}`;
+    $("#index-stat-videos").textContent = `${n(st.videos_done)} / ${n(st.videos_total)}`;
+    $("#index-stat-skipped").textContent = n(st.skipped);
+    $("#index-stat-errors").textContent = n(st.errors);
+    $("#index-stat-elapsed").textContent = fmtDuration(st.elapsed_sec);
+    $("#index-stat-eta").textContent = eta;
+
+    const resBox = $("#index-result");
+    resBox.classList.remove("ok", "err");
+    if (st.stage === "error") {
+      resBox.classList.add("err");
+      resBox.textContent = st.error || "Neznámá chyba";
+    } else if (finished && st.result) {
+      const r = st.result;
+      const parts = [
+        `${n(r.photos_indexed)} fotek a ${n(r.videos_indexed)} videí zpracováno`,
+        `${n(r.skipped_unchanged)} beze změny přeskočeno`,
+      ];
+      if (r.photos_errors || r.videos_errors) parts.push(`${n((r.photos_errors || 0) + (r.videos_errors || 0))} souborů nešlo přečíst`);
+      if (r.total_persons !== undefined) parts.push(`osob: ${n(r.total_persons)}`);
+      if (r.duplicate_groups !== undefined) parts.push(`skupin duplicit: ${n(r.duplicate_groups)}`);
+      resBox.classList.toggle("ok", st.stage === "done");
+      resBox.textContent = (st.stage === "stopped" ? "Zastaveno. " : "Hotovo. ") + parts.join(" · ");
+    } else {
+      resBox.textContent = "";
+    }
+  }
+
+  async function pollIndexStatus() {
+    let st;
+    try {
+      st = await apiJson("/api/index/status");
+    } catch (_) {
+      return;
+    }
+    renderIndexStatus(st);
+    if (st.running) {
+      indexUi.wasRunning = true;
+      clearTimeout(indexUi.timer);
+      indexUi.timer = setTimeout(pollIndexStatus, 1000);
+    } else if (indexUi.wasRunning) {
+      indexUi.wasRunning = false;
+      indexUi.procStart = null;
+      if (st.stage === "error") showToast(`Indexace selhala: ${st.error}`, "err");
+      else showToast(st.stage === "stopped" ? "Indexace zastavena — příště naváže" : "Indexace dokončena");
+      await Promise.all([loadStatus(), loadFacets()]);
+      await runSearch(true);
+      if (state.tab === "people") loadPeople();
+      if (state.tab === "duplicates") loadDuplicates();
+    }
+  }
+
+  function openIndexModal() {
+    const arch = (state.status && state.status.archive) || {};
+    const cfg = (state.status && state.status.config) || {};
+    $("#index-archive-path").textContent = arch.connected
+      ? arch.resolved_path
+      : (cfg.archive_root ? `${cfg.archive_root} (nepřipojeno)` : "Zatím nevybráno");
+    $("#index-start").disabled = false;
+    $("#index-modal").classList.remove("hidden");
+    pollIndexStatus();
+  }
+
+  async function startIndexing(btn) {
+    const arch = (state.status && state.status.archive) || {};
+    if (!arch.connected) {
+      showToast("Archiv není dostupný — nejdřív vyberte disk nebo složku.", "err");
+      $("#index-modal").classList.add("hidden");
+      openSettingsModal();
+      return;
+    }
+    await withBusy(btn, async () => {
+      try {
+        indexUi.procStart = null;
+        const st = await apiJson("/api/index/start", {
+          method: "POST",
+          body: JSON.stringify({
+            with_post: $("#index-opt-post").checked,
+            reindex_errors: $("#index-opt-retry").checked,
+          }),
+        });
+        renderIndexStatus(st);
+        indexUi.wasRunning = true;
+        clearTimeout(indexUi.timer);
+        indexUi.timer = setTimeout(pollIndexStatus, 600);
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+  }
+
+  function updateGalleryOnboarding() {
+    const st = state.status;
+    const notIndexed = Boolean(st && !st.stats.total_files);
+    $("#gallery-not-indexed").classList.toggle("hidden", !notIndexed);
+    if (notIndexed) $("#gallery-empty").classList.add("hidden");
   }
 
   // --- Inicializace a události ---
@@ -1100,6 +1279,7 @@
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (!$("#index-modal").classList.contains("hidden")) return $("#index-modal").classList.add("hidden");
         if (!$("#rename-modal").classList.contains("hidden")) return closeRenameModal();
         if (!$("#settings-modal").classList.contains("hidden")) return closeSettingsModal();
       }
@@ -1204,6 +1384,29 @@
     $("#settings-close").addEventListener("click", closeSettings);
     $("#settings-cancel").addEventListener("click", closeSettings);
     $("#btn-pick-folder").addEventListener("click", (e) => pickArchiveFolder(e.currentTarget));
+
+    // Indexace
+    const closeIndexModal = () => $("#index-modal").classList.add("hidden");
+    $("#btn-open-index").addEventListener("click", openIndexModal);
+    $("#btn-empty-index").addEventListener("click", openIndexModal);
+    $("#btn-empty-pick").addEventListener("click", openSettingsModal);
+    $("#index-close").addEventListener("click", closeIndexModal);
+    $("#index-cancel").addEventListener("click", closeIndexModal);
+    $("#index-modal").addEventListener("click", (e) => {
+      if (e.target.id === "index-modal") closeIndexModal();
+    });
+    $("#index-change-archive").addEventListener("click", () => {
+      closeIndexModal();
+      openSettingsModal();
+    });
+    $("#index-start").addEventListener("click", (e) => startIndexing(e.currentTarget));
+    $("#index-stop").addEventListener("click", async () => {
+      try {
+        renderIndexStatus(await apiJson("/api/index/stop", { method: "POST" }));
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
     $("#cfg-archive-root").addEventListener("input", updatePickedPath);
     $("#cfg-volume-label").addEventListener("input", updatePickedPath);
     $("#settings-form").addEventListener("submit", async (e) => {
@@ -1219,6 +1422,7 @@
   async function init() {
     bindEvents();
     await Promise.all([loadStatus(), loadFacets()]);
+    pollIndexStatus(); // indexace mohla běžet už před otevřením stránky
     // První spuštění: archiv ještě není nastavený a nic není zaindexováno → rovnou nabídnout výběr složky.
     const st = state.status;
     if (st && !st.config.archive_root && !st.config.archive_volume_label && !st.stats.total_files) {

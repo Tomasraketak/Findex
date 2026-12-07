@@ -13,6 +13,7 @@ Poskytuje:
 from __future__ import annotations
 
 import mimetypes
+from contextlib import asynccontextmanager
 import os
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from findex import __version__
@@ -38,6 +40,7 @@ from findex.duplicates import (
 )
 from findex.env_check import get_gpu_vram_info
 from findex.faces import cluster_faces
+from findex.jobs import IndexJobManager, JobBusyError
 from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
 from findex.search import SearchEngine, SearchQuery
 from findex.vectors import VectorStore
@@ -50,6 +53,11 @@ class ArchiveConfigUpdate(BaseModel):
     archive_volume_label: str = ""
     archive_marker_file: str = ""
     archive_subpath: str = ""
+
+
+class IndexStartRequest(BaseModel):
+    reindex_errors: bool = False
+    with_post: bool = True
 
 
 class PickFolderRequest(BaseModel):
@@ -122,7 +130,16 @@ def create_app(
     face_store = VectorStore(cfg.face_vectors_path, expected_dim=512, model_name=cfg.face_model)
     search_engine = SearchEngine(cfg, db, visual_store, mock_ai=mock_ai)
 
+    index_jobs = IndexJobManager(cfg, db, visual_store, face_store, mock_ai=mock_ai)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
+        await run_in_threadpool(index_jobs.shutdown)
+
     app = FastAPI(
+        lifespan=lifespan,
         title="Findex — Lokální vyhledávač fotek a videí",
         version=__version__,
         description="100% lokální offline AI vyhledávač archivu (přísně read-only vůči externímu HDD).",
@@ -132,6 +149,11 @@ def create_app(
     app.state.visual_store = visual_store
     app.state.face_store = face_store
     app.state.search_engine = search_engine
+    app.state.index_jobs = index_jobs
+
+    def _ensure_no_job() -> None:
+        if index_jobs.is_running:
+            raise HTTPException(status_code=409, detail="Právě běží indexace — počkejte na její dokončení.")
 
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -225,6 +247,29 @@ def create_app(
         if not path:
             return {"selected": False}
         return {"selected": True, **describe_picked_folder(path)}
+
+    # --- Indexace z webového UI ---
+
+    @app.get("/api/index/status")
+    def api_index_status() -> Dict[str, Any]:
+        return index_jobs.status()
+
+    @app.post("/api/index/start")
+    def api_index_start(payload: IndexStartRequest) -> Dict[str, Any]:
+        archive = resolve_archive_root(cfg)
+        if not archive.connected:
+            raise HTTPException(
+                status_code=409,
+                detail="Archiv není dostupný — připojte disk nebo vyberte složku v nastavení HDD.",
+            )
+        try:
+            return index_jobs.start(reindex_errors=payload.reindex_errors, with_post=payload.with_post)
+        except JobBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/index/stop")
+    def api_index_stop() -> Dict[str, Any]:
+        return index_jobs.stop()
 
     # --- Vyhledávání, fasety a Lightbox detail ---
 
@@ -357,6 +402,7 @@ def create_app(
 
     @app.post("/api/persons/cluster")
     def api_cluster_faces(payload: ClusterFacesRequest) -> Dict[str, Any]:
+        _ensure_no_job()
         res = cluster_faces(
             db=db,
             face_store=face_store,
@@ -379,6 +425,7 @@ def create_app(
 
     @app.post("/api/duplicates/scan")
     def api_scan_duplicates(payload: DuplicateScanRequest) -> Dict[str, Any]:
+        _ensure_no_job()
         summary = find_duplicates(db, cfg, verify_hash=payload.verify_hash)
         return {"ok": True, "summary": summary}
 

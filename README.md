@@ -72,6 +72,15 @@ findex check-env
 
 ---
 
+## 🖱️ Nejjednodušší použití — vše ve webovém rozhraní
+
+1. Spusťte Findex zástupcem na Ploše (otevře se v prohlížeči na `http://127.0.0.1:8765`).
+2. Klikněte na odznak HDD v horní liště → **Vybrat složku v Průzkumníku…** a vyberte disk nebo složku s fotkami.
+   Název svazku se uloží sám, takže nevadí, když disk příště dostane jiné písmeno.
+3. Klikněte na **Indexovat** → **Spustit indexaci**. Průběh, zbývající čas a aktuální soubor vidíte v okně
+   i v horní liště; okno můžete zavřít a indexaci kdykoli **Zastavit** — příště naváže tam, kde skončila.
+4. Po připojení nového disku nebo přidání fotek stačí znovu kliknout na **Indexovat** — zpracují se jen nové a změněné soubory.
+
 ## 💻 Použití (CLI i Webové rozhraní)
 
 ### 1. Ověření prostředí

@@ -112,6 +112,15 @@ class ArchiveIndexer:
         self.stop_event = threading.Event()
         self._error_log_lock = threading.Lock()
 
+    def _emit(self, payload: Dict[str, Any]) -> None:
+        """Bezpečně předá průběh (např. webovému UI) — chyba v callbacku nesmí shodit indexaci."""
+        if self.progress_callback is None:
+            return
+        try:
+            self.progress_callback(payload)
+        except Exception:
+            logger.debug("progress_callback selhal", exc_info=True)
+
     def _log_file_error(self, rel_path: str, exc: Exception | str) -> None:
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         msg = f"[{ts}] {rel_path}: {exc}\n"
@@ -144,7 +153,10 @@ class ArchiveIndexer:
         skipped = 0
 
         root_resolved = archive_root.resolve()
+        scanned = 0
         for dirpath, dirnames, filenames in os.walk(root_resolved):
+            if self.stop_event.is_set():
+                break
             # Ignorovat skryté/systémové složky a zachovat deterministické pořadí pro sekvenční čtení HDD
             dirnames[:] = sorted(
                 d for d in dirnames
@@ -162,6 +174,9 @@ class ArchiveIndexer:
                     continue
 
                 abs_p = Path(dirpath) / fname
+                scanned += 1
+                if scanned % 250 == 0:
+                    self._emit({"stage": "scanning", "scanned": scanned, "current": fname})
                 try:
                     st = abs_p.stat()
                 except OSError as exc:
@@ -427,13 +442,13 @@ class ArchiveIndexer:
                     pbar.update(len(batch))
                     pbar.set_postfix_str(self._vram_postfix())
                     batch.clear()
-                    if self.progress_callback:
-                        self.progress_callback({
-                            "stage": "photos",
-                            "done": indexed_ok + indexed_err,
-                            "total": len(photos),
-                            "errors": indexed_err,
-                        })
+                    self._emit({
+                        "stage": "photos",
+                        "done": indexed_ok + indexed_err,
+                        "total": len(photos),
+                        "errors": indexed_err,
+                        "current": item.candidate.rel_path,
+                    })
                     if self.stop_event.is_set():
                         break
 
@@ -469,6 +484,7 @@ class ArchiveIndexer:
                 cand.abs_path, filename=cand.filename, mtime=cand.mtime, geocoder=self.geocoder
             )
 
+            cand_duration = float(meta.get("duration_sec") or 0.0)
             frame_records: List[Dict[str, Any]] = []
             buf_ts: List[float] = []
             buf_imgs: List[Image.Image] = []
@@ -583,6 +599,12 @@ class ArchiveIndexer:
                 if frame_pbar is not None:
                     frame_pbar.update(len(buf_imgs))
                     frame_pbar.set_postfix_str(self._vram_postfix())
+                self._emit({
+                    "stage": "video_frames",
+                    "current": cand.rel_path,
+                    "video_sec": float(buf_ts[-1]) if buf_ts else 0.0,
+                    "video_duration": cand_duration,
+                })
 
                 buf_ts.clear()
                 buf_imgs.clear()
@@ -715,6 +737,12 @@ class ArchiveIndexer:
                 root, limit=limit, reindex_errors=reindex_errors
             )
 
+            self._emit({
+                "stage": "discovered",
+                "photos": len(photos),
+                "videos": len(videos),
+                "skipped": skipped,
+            })
             self.db.set_meta("embedding_model", self.vision.embedding_model_name)
 
             photo_res = self._index_photos(photos, show_progress=show_progress)
@@ -742,6 +770,14 @@ class ArchiveIndexer:
                         if self.stop_event.is_set():
                             break
                         vid_pbar.set_description(f"Video: {v_cand.filename[:28]}")
+                        self._emit({
+                            "stage": "videos",
+                            "done": videos_ok + videos_err,
+                            "total": len(videos),
+                            "frames": total_video_frames,
+                            "errors": videos_err,
+                            "current": v_cand.rel_path,
+                        })
                         ok, n_frames, err = self._index_single_video(v_cand, frame_pbar=frame_pbar)
                         if ok:
                             videos_ok += 1
@@ -750,14 +786,14 @@ class ArchiveIndexer:
                             videos_err += 1
                         vid_pbar.update(1)
                         vid_pbar.set_postfix_str(self._vram_postfix())
-                        if self.progress_callback:
-                            self.progress_callback({
-                                "stage": "videos",
-                                "done": videos_ok + videos_err,
-                                "total": len(videos),
-                                "frames": total_video_frames,
-                                "errors": videos_err,
-                            })
+                        self._emit({
+                            "stage": "videos",
+                            "done": videos_ok + videos_err,
+                            "total": len(videos),
+                            "frames": total_video_frames,
+                            "errors": videos_err,
+                            "current": v_cand.rel_path,
+                        })
                 finally:
                     frame_pbar.close()
                     vid_pbar.close()
