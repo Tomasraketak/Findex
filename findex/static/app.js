@@ -95,6 +95,25 @@
     }
   }
 
+  function icon(name) {
+    return `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  }
+
+  /** Zablokuje tlačítko po dobu dlouhé operace (zabrání dvojímu spuštění) a ukáže spinner. */
+  async function withBusy(btn, fn) {
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    btn.classList.add("is-busy");
+    btn.setAttribute("aria-busy", "true");
+    try {
+      return await fn();
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove("is-busy");
+      btn.removeAttribute("aria-busy");
+    }
+  }
+
   function thumbUrl(rel) {
     return rel ? `/thumbs/${encodeURI(rel)}` : "";
   }
@@ -123,7 +142,7 @@
       const data = await apiJson("/api/status");
       state.status = data;
       const s = data.stats;
-      $("#header-stats").textContent = `${s.photos.toLocaleString("cs-CZ")} fotek • ${s.videos.toLocaleString("cs-CZ")} videí • ${s.total_size_human}`;
+      $("#header-stats").textContent = `${s.photos.toLocaleString("cs-CZ")} fotek · ${s.videos.toLocaleString("cs-CZ")} videí · ${s.total_size_human}`;
       $("#nav-people-count").textContent = s.persons;
       $("#nav-dups-count").textContent = s.duplicate_groups;
 
@@ -152,7 +171,12 @@
     try {
       const data = await apiJson("/api/facets");
       state.facets = data;
+      // Osoby, které byly mezitím sloučeny nebo skryty, už nesmí tiše filtrovat výsledky.
+      const known = new Set((data.persons || []).map((p) => p.id));
+      const before = state.search.person_ids.length;
+      state.search.person_ids = state.search.person_ids.filter((id) => known.has(id));
       renderFacets();
+      if (before !== state.search.person_ids.length) runSearch(true);
     } catch (e) {
       console.error(e);
     }
@@ -306,7 +330,10 @@
 
   // --- Vyhledávání & Galerie ---
 
+  let searchSeq = 0;
+
   async function runSearch(reset = true) {
+    const seq = ++searchSeq;
     if (reset) {
       state.search.offset = 0;
       state.search.items = [];
@@ -329,6 +356,8 @@
 
     try {
       const data = await apiJson(`/api/search?${params.toString()}`);
+      // Rychlé klikání po filtrech: pozdě doražená odpověď staršího dotazu nesmí přepsat novější výsledky.
+      if (seq !== searchSeq) return;
       state.search.total = data.total;
       if (reset) {
         state.search.items = data.items;
@@ -337,12 +366,15 @@
       }
       renderMediaGrid(reset);
       const shown = state.search.items.length;
-      const modeHint = state.search.q ? (data.visual_active ? " • SigLIP 2 AI aktivní" : "") : "";
-      $("#results-count").textContent = `Nalezeno ${data.total.toLocaleString("cs-CZ")} položek (zobrazeno ${shown})${modeHint}`;
+      const aiFlag = state.search.q && data.visual_active ? '<span class="ai-flag">SigLIP 2 aktivní</span>' : "";
+      $("#results-count").innerHTML =
+        `<strong>${data.total.toLocaleString("cs-CZ")}</strong> položek` +
+        (shown < data.total ? ` · zobrazeno ${shown.toLocaleString("cs-CZ")}` : "") +
+        aiFlag;
       $("#load-more-wrap").classList.toggle("hidden", shown >= data.total);
       $("#gallery-empty").classList.toggle("hidden", data.total > 0);
     } catch (e) {
-      showToast(`Chyba vyhledávání: ${e.message}`, "err");
+      if (seq === searchSeq) showToast(`Chyba vyhledávání: ${e.message}`, "err");
     }
   }
 
@@ -364,13 +396,13 @@
 
       let topLeftBadge = "";
       if (isVideo) {
-        topLeftBadge = `<span class="badge-tl">🎬 ${escHtml(item.duration_str || "Video")}</span>`;
+        topLeftBadge = `<span class="badge-tl">${icon("film")}${escHtml(item.duration_str || "Video")}</span>`;
       }
 
       let bottomLeftBadge = "";
       if (isVideo && seg) {
         const extra = extraSegs > 0 ? ` (+${extraSegs})` : "";
-        bottomLeftBadge = `<span class="badge-bl">▶ ${escHtml(seg.time_range)}${extra}</span>`;
+        bottomLeftBadge = `<span class="badge-bl">${icon("play")}${escHtml(seg.time_range)}${extra}</span>`;
       }
 
       let topRightBadge = "";
@@ -389,7 +421,7 @@
           ${
             item.thumb_rel_path
               ? `<img src="${thumbUrl(item.thumb_rel_path)}" alt="${escHtml(item.filename)}" loading="lazy" />`
-              : `<div class="thumb-placeholder">${isVideo ? "🎬" : "🖼️"}</div>`
+              : `<div class="thumb-placeholder">${icon(isVideo ? "film" : "gallery")}</div>`
           }
           ${topLeftBadge}
           ${topRightBadge}
@@ -404,7 +436,15 @@
           ${tagsHtml ? `<div class="card-tags">${tagsHtml}</div>` : ""}
         </div>
       `;
+      card.tabIndex = 0;
+      card.setAttribute("aria-label", `${item.filename}${dateShort ? ", " + dateShort : ""}`);
       card.addEventListener("click", () => openLightboxByIndex(i));
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openLightboxByIndex(i);
+        }
+      });
       grid.appendChild(card);
     }
   }
@@ -423,6 +463,7 @@
   async function openLightboxByMediaId(mediaId, seekSec = 0, matchedSegments = [], showNav = false) {
     try {
       const detail = await apiJson(`/api/media/${mediaId}`);
+      if (!showNav) state.lightboxIndex = -1;
       state.lightboxDetail = detail;
       renderLightbox(detail, seekSec, matchedSegments, showNav);
       $("#lightbox-modal").classList.remove("hidden");
@@ -526,12 +567,12 @@
       ["Typ", d.media_type === "video" ? `Video (${d.duration_str || "00:00"})` : "Fotografie"],
       ["Datum", d.taken_at ? `${d.taken_at} (${sourceLabels[d.taken_at_source] || d.taken_at_source || ""})` : "–"],
       ["Rozlišení", d.width && d.height ? `${d.width} × ${d.height} px` : "–"],
-      ["Velikost", `${d.file_size_human} (${d.file_size.toLocaleString("cs-CZ")} B)`],
+      ["Velikost", `${d.file_size_human} (${Number(d.file_size || 0).toLocaleString("cs-CZ")} B)`],
       ["Lokace", d.location || "–"],
       ["Fotoaparát", d.camera_model || "–"],
     ];
-    if (d.gps_lat !== null && d.gps_lon !== null) {
-      metaRows.push(["GPS", `${d.gps_lat}, ${d.gps_lon}`]);
+    if (d.gps_lat != null && d.gps_lon != null) {
+      metaRows.push(["GPS", `${Number(d.gps_lat).toFixed(5)}, ${Number(d.gps_lon).toFixed(5)}`]);
     }
     $("#lb-meta-grid").innerHTML = metaRows
       .map(([k, v]) => `<dt>${escHtml(k)}</dt><dd>${escHtml(v)}</dd>`)
@@ -626,7 +667,7 @@
         row.innerHTML = `
           ${sc.thumb_rel_path ? `<img src="${thumbUrl(sc.thumb_rel_path)}" alt="" loading="lazy" />` : ""}
           <div class="timeline-info">
-            <div class="timeline-time">${escHtml(sc.time_range)} ${isMatched ? "• Shoda" : ""}</div>
+            <div class="timeline-time">${escHtml(sc.time_range)}${isMatched ? " · shoda" : ""}</div>
             <div class="timeline-tags" title="${escHtml(tagLine)}">${escHtml(tagLine)}</div>
             ${sc.ocr_text ? `<div class="timeline-tags">OCR: ${escHtml(sc.ocr_text)}</div>` : ""}
           </div>
@@ -706,7 +747,7 @@
           }
         </button>
         <div class="person-name">${escHtml(p.name)}</div>
-        <div class="person-counts">${p.photo_count} fotek • ${p.video_count} videí</div>
+        <div class="person-counts">${p.photo_count} fotek · ${p.video_count} videí</div>
         <div class="person-card-actions">
           <button type="button" class="btn-card-sm act-rename">Přejmenovat</button>
           <button type="button" class="btn-card-sm act-hide">${p.is_hidden ? "Obnovit" : "Skrýt šum"}</button>
@@ -808,12 +849,12 @@
 
       card.innerHTML = `
         <div class="dup-group-head">
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div class="dup-group-title">
             <span class="dup-level-badge ${isExact ? "exact" : "meta"}">${escHtml(g.match_label)}</span>
-            <strong>${g.item_count}× soubor (${escHtml(g.file_size_human)})</strong>
-            <span class="muted-xs">Rozlišení: ${escHtml(resStr)} • Datum: ${escHtml(g.taken_at || "bez EXIF")} • ${escHtml(g.camera_model || "–")}</span>
+            <strong>${g.item_count}× soubor · ${escHtml(g.file_size_human)}</strong>
+            <span class="muted-xs">${escHtml(resStr)} · ${escHtml(g.taken_at || "bez EXIF")} · ${escHtml(g.camera_model || "–")}</span>
           </div>
-          <div style="font-weight:700;color:#fcd34d;">Navíc zabírá: ${escHtml(g.wasted_human)}</div>
+          <div class="dup-wasted">Navíc zabírá <strong>${escHtml(g.wasted_human)}</strong></div>
         </div>
         <div class="dup-items-grid"></div>
       `;
@@ -830,7 +871,7 @@
           }
           <div class="dup-item-info">
             <div class="dup-path">${escHtml(it.rel_path)}</div>
-            <div class="dup-meta">${escHtml(it.file_size_human)} • ${escHtml(it.taken_at || "bez data")}${it.location ? " • " + escHtml(it.location) : ""}</div>
+            <div class="dup-meta">${escHtml(it.file_size_human)} · ${escHtml(it.taken_at || "bez data")}${it.location ? " · " + escHtml(it.location) : ""}</div>
             <div class="dup-item-actions"></div>
           </div>
         `;
@@ -879,8 +920,9 @@
     $("#cfg-volume-label").value = cfg.archive_volume_label || "";
     $("#cfg-subpath").value = cfg.archive_subpath || "";
     $("#cfg-marker-file").value = cfg.archive_marker_file || "";
-    $("#cfg-status-box").textContent =
-      (state.status && state.status.archive && state.status.archive.message) || "–";
+    const arch = (state.status && state.status.archive) || {};
+    $("#cfg-status-box").textContent = arch.message || "–";
+    $("#cfg-status-box").classList.toggle("ok", Boolean(arch.connected));
     $("#settings-modal").classList.remove("hidden");
   }
 
@@ -976,10 +1018,12 @@
       renderSidebarObjects();
       runSearch(true);
     });
-    $("#btn-load-more").addEventListener("click", () => {
-      state.search.offset = state.search.items.length;
-      runSearch(false);
-    });
+    $("#btn-load-more").addEventListener("click", (e) =>
+      withBusy(e.currentTarget, () => {
+        state.search.offset = state.search.items.length;
+        return runSearch(false);
+      })
+    );
     $("#btn-toggle-sidebar").addEventListener("click", () => {
       $("#filter-sidebar").classList.toggle("open");
     });
@@ -991,7 +1035,20 @@
     $("#lightbox-modal").addEventListener("click", (e) => {
       if (e.target.id === "lightbox-modal") closeLightbox();
     });
+    // Esc a klik mimo okno zavírají i dialogy nastavení a přejmenování (dřív zůstaly viset).
+    const closeSettingsModal = () => $("#settings-modal").classList.add("hidden");
+    const closeRenameModal = () => $("#rename-modal").classList.add("hidden");
+    $("#settings-modal").addEventListener("click", (e) => {
+      if (e.target.id === "settings-modal") closeSettingsModal();
+    });
+    $("#rename-modal").addEventListener("click", (e) => {
+      if (e.target.id === "rename-modal") closeRenameModal();
+    });
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (!$("#rename-modal").classList.contains("hidden")) return closeRenameModal();
+        if (!$("#settings-modal").classList.contains("hidden")) return closeSettingsModal();
+      }
       if ($("#lightbox-modal").classList.contains("hidden")) return;
       if (e.key === "Escape") closeLightbox();
       else if (e.key === "ArrowLeft" && state.lightboxIndex > 0) openLightboxByIndex(state.lightboxIndex - 1);
@@ -1015,7 +1072,7 @@
       updateMergeBanner();
       renderPeopleGrid();
     });
-    $("#btn-confirm-merge").addEventListener("click", async () => {
+    $("#btn-confirm-merge").addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
       if (state.people.mergeSelection.length < 2) return;
       const [target_id, ...source_ids] = state.people.mergeSelection;
       try {
@@ -1031,8 +1088,8 @@
       } catch (e) {
         showToast(e.message, "err");
       }
-    });
-    $("#btn-run-cluster").addEventListener("click", async () => {
+    }).then(updateMergeBanner));
+    $("#btn-run-cluster").addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
       try {
         const res = await apiJson("/api/persons/cluster", {
           method: "POST",
@@ -1043,7 +1100,7 @@
       } catch (e) {
         showToast(e.message, "err");
       }
-    });
+    }));
 
     // Rename modal
     const closeRename = () => $("#rename-modal").classList.add("hidden");
@@ -1075,7 +1132,7 @@
     $("#btn-export-dup-txt").addEventListener("click", () => {
       window.location.href = "/api/duplicates/export?fmt=txt";
     });
-    $("#btn-scan-dups").addEventListener("click", async () => {
+    $("#btn-scan-dups").addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
       try {
         const res = await apiJson("/api/duplicates/scan", {
           method: "POST",
@@ -1086,7 +1143,7 @@
       } catch (e) {
         showToast(e.message, "err");
       }
-    });
+    }));
 
     // Nastavení HDD modal
     const closeSettings = () => $("#settings-modal").classList.add("hidden");
@@ -1105,6 +1162,7 @@
           }),
         });
         $("#cfg-status-box").textContent = res.archive.message;
+        $("#cfg-status-box").classList.toggle("ok", Boolean(res.archive.connected));
         await loadStatus();
         showToast(res.archive.connected ? "HDD nalezen a uložen" : "Nastavení uloženo (HDD momentálně odpojen)");
       } catch (err) {

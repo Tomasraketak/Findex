@@ -95,7 +95,9 @@ def _open_file_in_os(path: Path) -> None:
 
 def _reveal_file_in_os(path: Path) -> None:
     if os.name == "nt":
-        subprocess.Popen(["explorer", f"/select,{str(path)}"])
+        # Explorer neumí parametr ve tvaru "/select,C:\cesta s mezerami" (který by vytvořil
+        # list2cmdline) a otevře místo toho Dokumenty — uvozovky musí obalit jen cestu.
+        subprocess.Popen(f'explorer /select,"{path}"')
     elif sys.platform == "darwin":
         subprocess.Popen(["open", "-R", str(path)])
     else:

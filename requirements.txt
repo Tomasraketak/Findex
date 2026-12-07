@@ -11,6 +11,8 @@ fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 python-multipart>=0.0.9
 pydantic>=2.7.0
+# Starlette 0.40+ umí HTTP Range (206) ve FileResponse — nutné pro přetáčení videa v prohlížeči
+starlette>=0.40.0
 
 # Zpracování médií, EXIF, HEIC, video & lokace
 numpy>=1.26.0
@@ -32,7 +34,8 @@ protobuf>=4.25.0
 ultralytics>=8.3.0
 insightface>=0.7.3
 onnxruntime-gpu>=1.20.0
-rapidocr-onnxruntime>=1.3.24
+# RapidOCR zatím nemá balíček pro Python 3.13+ — tam se OCR automaticky vypne (doporučen Python 3.12)
+rapidocr-onnxruntime>=1.3.24; python_version < "3.13"
 scikit-learn>=1.5.0
 
 # Testy

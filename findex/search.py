@@ -94,6 +94,18 @@ def _finalize_segment(start_s: float, end_s: float, best_hit: Dict[str, Any], fr
     }
 
 
+def _person_name_matches(name_words: Sequence[str], query_words: Sequence[str]) -> bool:
+    """Jméno osoby odpovídá, pokud se všechna jeho slova objeví v dotazu, nebo dotaz
+    (min. 3 znaky) tvoří začátek některého slova jména (např. „tom“ → „Tomáš“)."""
+    if not name_words or not query_words:
+        return False
+    q_set = set(query_words)
+    if all(w in q_set for w in name_words):
+        return True
+    q_joined = " ".join(query_words)
+    return len(q_joined) >= 3 and any(w.startswith(q_joined) for w in name_words)
+
+
 class SearchEngine:
     """Offline hybridní vyhledávač spojující SQLite FTS5, filtry a float16 vektorový index."""
 
@@ -176,8 +188,9 @@ class SearchEngine:
 
         if sq.folder:
             fld = sq.folder.strip().replace("\\", "/").strip("/")
-            clauses.append("(m.folder = ? OR m.folder LIKE ?)")
-            params.extend([fld, f"{fld}/%"])
+            fld_like = fld.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("(m.folder = ? OR m.folder LIKE ? ESCAPE '\\')")
+            params.extend([fld, f"{fld_like}/%"])
 
         # Filtr podle jednoho či více detekovaných předmětů (AND kombinace)
         clean_objects = [o.strip().lower() for o in sq.objects if o and o.strip()]
@@ -376,14 +389,16 @@ class SearchEngine:
                             )
 
                 # Shoda na jméno osoby (diakriticky tolerantní)
-                q_norm = strip_diacritics(query_text)
-                p_rows = conn.execute("SELECT id, name FROM persons WHERE is_hidden = 0").fetchall()
+                # Jen pojmenované osoby a shoda po celých slovech (dotaz „a“ nebo „osoba“
+                # nesmí trefit každé jméno / každý nepojmenovaný shluk „Osoba #N“).
+                q_words = strip_diacritics(query_text).split()
+                p_rows = conn.execute(
+                    "SELECT id, name FROM persons WHERE is_hidden = 0 AND is_named = 1"
+                ).fetchall()
                 matched_pids = [
                     int(pr["id"])
                     for pr in p_rows
-                    if strip_diacritics(str(pr["name"])) and (
-                        strip_diacritics(str(pr["name"])) in q_norm or q_norm in strip_diacritics(str(pr["name"]))
-                    )
+                    if _person_name_matches(strip_diacritics(str(pr["name"])).split(), q_words)
                 ]
                 if matched_pids:
                     ph_p = ",".join("?" for _ in matched_pids)
@@ -452,6 +467,9 @@ class SearchEngine:
                         if hit_scores.size > 0:
                             # Relativní normalizace skóre pro čisté slučování s FTS5
                             max_s = float(hit_scores[0])
+                            # Nejlepší vizuální skóre na médium — video s mnoha 1FPS snímky
+                            # se nesmí „nasčítat“ až na 1.0 a přebít všechny fotky.
+                            best_vis: Dict[int, float] = {}
                             for e_idx, raw_s in zip(hit_indices.tolist(), hit_scores.tolist()):
                                 info = emb_map.get(int(e_idx))
                                 if not info:
@@ -461,11 +479,7 @@ class SearchEngine:
                                 # Zobrazujeme jak surové skóre, tak kombinované hybridní pořadí
                                 norm_vis = float(raw_s) / max(0.20, max_s) if mode == "all" else float(raw_s)
                                 vis_score = min(0.95, norm_vis * 0.85) if mode == "all" else float(raw_s)
-                                if mid in scores and mode == "all":
-                                    scores[mid] = min(1.0, scores[mid] + vis_score * 0.35)
-                                else:
-                                    scores[mid] = max(scores.get(mid, 0.0), vis_score)
-                                match_reasons[mid].add("Vizuální AI")
+                                best_vis[mid] = max(best_vis.get(mid, 0.0), vis_score)
                                 if ts is not None:
                                     video_hits[mid].append(
                                         {
@@ -474,6 +488,12 @@ class SearchEngine:
                                             "score": float(raw_s),
                                         }
                                     )
+                            for mid, vis_score in best_vis.items():
+                                if mid in scores and mode == "all":
+                                    scores[mid] = min(1.0, scores[mid] + vis_score * 0.35)
+                                else:
+                                    scores[mid] = max(scores.get(mid, 0.0), vis_score)
+                                match_reasons[mid].add("Vizuální AI")
 
             # Přidat i filtrační video hity, pokud video už bylo nalezeno dotazem
             for mid, hits in filter_video_hits.items():

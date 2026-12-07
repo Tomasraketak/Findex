@@ -222,6 +222,8 @@ def _windows_get_volumes() -> List[Tuple[str, str]]:
     volumes: List[Tuple[str, str]] = []
     try:
         kernel32 = ctypes.windll.kernel32
+        # Potlačit systémový dialog „Do jednotky není vložen disk“ u prázdných čteček karet / DVD.
+        kernel32.SetErrorMode(0x0001 | 0x8000)  # SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX
         bitmask = kernel32.GetLogicalDrives()
         for idx, letter in enumerate(string.ascii_uppercase):
             if not (bitmask & (1 << idx)):
