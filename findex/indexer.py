@@ -36,7 +36,6 @@ from findex.config import (
     FindexConfig,
     PHOTO_EXTENSIONS,
     VIDEO_EXTENSIONS,
-    normalize_rel_path,
     resolve_archive_root,
 )
 from findex.db import FindexDB, utc_now_iso
@@ -48,7 +47,7 @@ from findex.metadata import (
     compute_partial_hash_from_bytes,
     extract_photo_metadata,
     extract_video_metadata,
-    open_image_from_bytes,
+    open_image_for_indexing,
     save_webp_thumbnail,
 )
 from findex.vectors import VectorStore, cosine_similarity
@@ -61,6 +60,32 @@ from findex.vision import (
 logger = logging.getLogger(__name__)
 
 _SENTINEL = object()
+_IGNORED_DIRS = frozenset({"$RECYCLE.BIN", "System Volume Information", "@eaDir", "__pycache__"})
+
+
+def _put_cancellable(q: "queue.Queue[Any]", item: Any, stop_event: threading.Event) -> bool:
+    """Vloží položku do omezené fronty s podporou okamžitého ukončení při stop_event."""
+    while not stop_event.is_set():
+        try:
+            q.put(item, timeout=0.2)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
+def _put_sentinel(q: "queue.Queue[Any]", stop_event: threading.Event) -> None:
+    """Spolehlivě doručí ukončovací _SENTINEL i při plné frontě po stop_event."""
+    while True:
+        try:
+            q.put(_SENTINEL, timeout=0.2)
+            return
+        except queue.Full:
+            if stop_event.is_set():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
 
 
 @dataclass
@@ -106,7 +131,8 @@ class ArchiveIndexer:
         self.progress_callback = progress_callback
 
         self.geocoder = OfflineGeocoder()
-        self.ocr = OcrEngine() if config.enable_ocr else None
+        ocr_pool = max(1, min(4, max(1, int(config.cpu_workers or 8) // 2)))
+        self.ocr = OcrEngine(gpu_pool_size=ocr_pool) if config.enable_ocr else None
         self.vision = VisionPipeline(config, mock_ai=mock_ai)
         self.faces = FaceEngine(config, mock_ai=mock_ai)
         self.stop_event = threading.Event()
@@ -156,8 +182,9 @@ class ArchiveIndexer:
         reindex_errors: bool = False,
     ) -> Tuple[List[ScanCandidate], List[ScanCandidate], int]:
         """
-        Prochází kořen externího archivu striktně read-only v seřazeném pořadí
-        a porovnává ``(rel_path, file_size, mtime)`` proti SQLite pro přeskočení nezměněných souborů.
+        Prochází kořen externího archivu striktně read-only v seřazeném pořadí přes ``os.scandir``
+        (na Windows využívá cachovaná metadata ``WIN32_FIND_DATA`` bez dodatečných ``stat()``/``resolve()``
+        volání na USB HDD) a porovnává ``(rel_path, file_size, mtime)`` proti SQLite.
         """
         existing = self.db.get_indexed_signature_map()
         photos: List[ScanCandidate] = []
@@ -166,18 +193,45 @@ class ArchiveIndexer:
 
         root_resolved = archive_root.resolve()
         scanned = 0
-        for dirpath, dirnames, filenames in os.walk(root_resolved):
+        # Iterativní zásobník (abs_dir, rel_dir_posix) zachovávající deterministické setříděné pořadí
+        stack: List[Tuple[str, str]] = [(str(root_resolved), "")]
+
+        while stack:
             if self.stop_event.is_set():
                 break
-            # Ignorovat skryté/systémové složky a zachovat deterministické pořadí pro sekvenční čtení HDD
-            dirnames[:] = sorted(
-                d for d in dirnames
-                if not d.startswith(".") and d not in ("$RECYCLE.BIN", "System Volume Information", "@eaDir", "__pycache__")
-            )
-            for fname in sorted(filenames):
-                if fname.startswith("."):
-                    continue
-                ext = Path(fname).suffix.lower()
+            cur_dir, rel_dir = stack.pop()
+            subdirs: List[Tuple[str, str]] = []
+            file_entries: List[os.DirEntry[str]] = []
+
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith("."):
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if name not in _IGNORED_DIRS:
+                                    sub_rel = f"{rel_dir}/{name}" if rel_dir else name
+                                    subdirs.append((entry.path, sub_rel))
+                                continue
+                            if not entry.is_file(follow_symlinks=True):
+                                continue
+                        except OSError as exc:
+                            self._log_file_error(entry.path, exc)
+                            continue
+                        file_entries.append(entry)
+            except OSError as exc:
+                self._log_file_error(cur_dir, exc)
+                continue
+
+            file_entries.sort(key=lambda e: e.name)
+            for entry in file_entries:
+                if self.stop_event.is_set():
+                    break
+                fname = entry.name
+                _, ext = os.path.splitext(fname)
+                ext = ext.lower()
                 if ext in PHOTO_EXTENSIONS:
                     mtype = "photo"
                 elif ext in VIDEO_EXTENSIONS:
@@ -185,17 +239,16 @@ class ArchiveIndexer:
                 else:
                     continue
 
-                abs_p = Path(dirpath) / fname
                 scanned += 1
                 if scanned % 250 == 0:
                     self._emit({"stage": "scanning", "scanned": scanned, "current": fname})
                 try:
-                    st = abs_p.stat()
+                    st = entry.stat(follow_symlinks=entry.is_symlink())
                 except OSError as exc:
-                    self._log_file_error(str(abs_p), exc)
+                    self._log_file_error(entry.path, exc)
                     continue
 
-                rel_p = normalize_rel_path(abs_p, root_resolved)
+                rel_p = f"{rel_dir}/{fname}" if rel_dir else fname
                 file_size = int(st.st_size)
                 mtime = round(float(st.st_mtime), 3)
 
@@ -207,14 +260,10 @@ class ArchiveIndexer:
                         skipped += 1
                         continue
 
-                folder_str = Path(rel_p).parent.as_posix()
-                if folder_str == ".":
-                    folder_str = ""
-
                 cand = ScanCandidate(
-                    abs_path=abs_p,
+                    abs_path=Path(entry.path),
                     rel_path=rel_p,
-                    folder=folder_str,
+                    folder=rel_dir,
                     filename=fname,
                     media_type=mtype,
                     file_size=file_size,
@@ -228,20 +277,24 @@ class ArchiveIndexer:
                 if limit is not None and (len(photos) + len(videos)) >= limit:
                     return photos, videos, skipped
 
+            # Vložit podsložky v obráceném pořadí, aby se ze zásobníku zpracovávaly abecedně
+            subdirs.sort(key=lambda item: item[1], reverse=True)
+            stack.extend(subdirs)
+
         return photos, videos, skipped
 
     def _prepare_photo_cpu(self, cand: ScanCandidate, raw_bytes: bytes) -> PreparedPhoto:
-        """CPU fáze (Ryzen 7 9700X): hash, Pillow/HEIF dekódování, EXIF, geocoding, WebP náhled, RapidOCR."""
+        """CPU fáze (Ryzen 7 9700X): hash, rychlé DCT/HEIF dekódování, EXIF, geocoding, WebP náhled, RapidOCR."""
         try:
             content_hash = compute_partial_hash_from_bytes(
                 raw_bytes, chunk_kb=self.config.duplicate_partial_hash_kb
             )
-            orig_img, rgb_img = open_image_from_bytes(raw_bytes)
+            orig_img, rgb_img, (full_w, full_h) = open_image_for_indexing(raw_bytes, max_side=1024)
             meta = extract_photo_metadata(
                 orig_img, filename=cand.filename, mtime=cand.mtime, geocoder=self.geocoder
             )
-            # Skutečné zobrazovací rozměry po EXIF rotaci
-            meta["width"], meta["height"] = rgb_img.size
+            # Skutečné zobrazovací rozměry originálu po EXIF rotaci (důležité pro detekci duplicit)
+            meta["width"], meta["height"] = full_w, full_h
 
             thumb_rel = save_webp_thumbnail(
                 rgb_img,
@@ -255,12 +308,6 @@ class ArchiveIndexer:
             if self.ocr is not None and self.config.enable_ocr:
                 ocr_text = self.ocr.extract_text(rgb_img)
 
-            # Pro GPU inferenci stačí max 1280px (šetří RAM ve frontě u 48MP fotek)
-            gpu_img = rgb_img
-            if max(rgb_img.size) > 1280:
-                gpu_img = rgb_img.copy()
-                gpu_img.thumbnail((1280, 1280), Image.Resampling.BILINEAR)
-
             try:
                 orig_img.close()
             except Exception:
@@ -268,7 +315,7 @@ class ArchiveIndexer:
 
             return PreparedPhoto(
                 candidate=cand,
-                rgb_image=gpu_img,
+                rgb_image=rgb_img,
                 metadata=meta,
                 thumb_rel_path=thumb_rel,
                 ocr_text=ocr_text,
@@ -374,6 +421,24 @@ class ArchiveIndexer:
 
         return len(ok_items), len(err_items)
 
+    def _warmup_models(self) -> None:
+        """Předehřeje GPU modely souběžně s počátečním čtením souborů z externího disku."""
+        if self.mock_ai or self.stop_event.is_set():
+            return
+        try:
+            from findex.gpu_runtime import prepare_onnxruntime_gpu
+
+            prepare_onnxruntime_gpu()
+        except Exception:
+            pass
+        if not self.config.phased_gpu_mode:
+            self.vision.warmup(stop_event=self.stop_event)
+            if self.config.enable_faces and not self.stop_event.is_set():
+                try:
+                    self.faces.load()
+                except Exception:
+                    logger.warning("Předběžné načtení InsightFace selhalo, zkusím později při dávce", exc_info=True)
+
     def _index_photos(
         self,
         photos: List[ScanCandidate],
@@ -383,8 +448,16 @@ class ArchiveIndexer:
         if not photos:
             return {"indexed": 0, "errors": 0}
 
-        raw_q: queue.Queue[Any] = queue.Queue(maxsize=max(16, int(self.config.hdd_read_queue_size)))
-        prepared_q: queue.Queue[Any] = queue.Queue(maxsize=max(16, int(self.config.commit_batch_size) * 2))
+        if not self.mock_ai:
+            try:
+                from findex.gpu_runtime import prepare_onnxruntime_gpu
+
+                prepare_onnxruntime_gpu()
+            except Exception:
+                pass
+
+        raw_q: queue.Queue[Any] = queue.Queue(maxsize=max(16, int(self.config.hdd_read_queue_size or 128)))
+        prepared_q: queue.Queue[Any] = queue.Queue(maxsize=max(16, int(self.config.commit_batch_size or 64) * 2))
 
         def hdd_reader_worker() -> None:
             try:
@@ -393,46 +466,72 @@ class ArchiveIndexer:
                         break
                     try:
                         raw_bytes = cand.abs_path.read_bytes()
-                        raw_q.put((cand, raw_bytes, None))
+                        if not _put_cancellable(raw_q, (cand, raw_bytes, None), self.stop_event):
+                            break
                     except Exception as exc:
                         self._log_file_error(cand.rel_path, exc)
-                        raw_q.put((cand, None, str(exc)))
+                        if not _put_cancellable(raw_q, (cand, None, str(exc)), self.stop_event):
+                            break
             finally:
-                raw_q.put(_SENTINEL)
+                _put_sentinel(raw_q, self.stop_event)
 
         def cpu_prep_coordinator() -> None:
-            workers = max(1, min(int(self.config.cpu_workers or 6), os.cpu_count() or 4))
+            workers = max(1, min(int(self.config.cpu_workers or 8), os.cpu_count() or 4))
+            max_in_flight = max(workers * 2, 8)
+            in_flight = threading.Semaphore(max_in_flight)
+
+            def _worker_task(cand: ScanCandidate, raw_bytes: bytes) -> None:
+                try:
+                    if self.stop_event.is_set():
+                        return
+                    res = self._prepare_photo_cpu(cand, raw_bytes)
+                    _put_cancellable(prepared_q, res, self.stop_event)
+                finally:
+                    in_flight.release()
+
             try:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    pending_futs = []
-                    max_in_flight = workers * 3
-                    while True:
-                        item = raw_q.get()
+                    while not self.stop_event.is_set():
+                        try:
+                            item = raw_q.get(timeout=0.2)
+                        except queue.Empty:
+                            continue
                         if item is _SENTINEL:
                             break
                         cand, raw_bytes, read_err = item
                         if read_err is not None or raw_bytes is None:
-                            prepared_q.put(PreparedPhoto(candidate=cand, error=read_err or "Chyba čtení"))
+                            if not _put_cancellable(
+                                prepared_q,
+                                PreparedPhoto(candidate=cand, error=read_err or "Chyba čtení"),
+                                self.stop_event,
+                            ):
+                                break
                             continue
-                        fut = pool.submit(self._prepare_photo_cpu, cand, raw_bytes)
-                        pending_futs.append(fut)
-                        if len(pending_futs) >= max_in_flight:
-                            done_fut = pending_futs.pop(0)
-                            prepared_q.put(done_fut.result())
-                    for fut in pending_futs:
-                        prepared_q.put(fut.result())
+                        while not in_flight.acquire(timeout=0.2):
+                            if self.stop_event.is_set():
+                                break
+                        if self.stop_event.is_set():
+                            break
+                        try:
+                            pool.submit(_worker_task, cand, raw_bytes)
+                        except Exception:
+                            in_flight.release()
+                            raise
             finally:
-                prepared_q.put(_SENTINEL)
+                _put_sentinel(prepared_q, self.stop_event)
 
         t_reader = threading.Thread(target=hdd_reader_worker, name="findex-hdd-reader", daemon=True)
         t_cpu = threading.Thread(target=cpu_prep_coordinator, name="findex-cpu-prep", daemon=True)
         t_reader.start()
         t_cpu.start()
 
-        commit_n = max(1, int(self.config.commit_batch_size or 50))
+        commit_n = max(1, int(self.config.commit_batch_size or 64))
+        # První menší dávka (max 16 fotek) zajistí okamžitý náběh GPU a průběhu v UI; další běží naplno po commit_n
+        target_n = min(commit_n, 16)
         batch: List[PreparedPhoto] = []
         indexed_ok = 0
         indexed_err = 0
+        last_rel = ""
 
         pbar = tqdm(
             total=len(photos),
@@ -442,24 +541,29 @@ class ArchiveIndexer:
             dynamic_ncols=True,
         )
         try:
+            # Načíst GPU modely ihned paralelně, zatímco HDD reader + CPU workers chystají první dávku
+            self._warmup_models()
+
             while True:
                 item = prepared_q.get()
                 if item is _SENTINEL:
                     break
                 batch.append(item)
-                if len(batch) >= commit_n or self.stop_event.is_set():
+                last_rel = item.candidate.rel_path
+                if len(batch) >= target_n or self.stop_event.is_set():
                     ok_c, err_c = self._commit_photo_batch(batch)
                     indexed_ok += ok_c
                     indexed_err += err_c
                     pbar.update(len(batch))
                     pbar.set_postfix_str(self._vram_postfix())
                     batch.clear()
+                    target_n = commit_n
                     self._emit({
                         "stage": "photos",
                         "done": indexed_ok + indexed_err,
                         "total": len(photos),
                         "errors": indexed_err,
-                        "current": item.candidate.rel_path,
+                        "current": last_rel,
                     })
                     if self.stop_event.is_set():
                         break
@@ -471,9 +575,18 @@ class ArchiveIndexer:
                 pbar.update(len(batch))
                 pbar.set_postfix_str(self._vram_postfix())
                 batch.clear()
+                self._emit({
+                    "stage": "photos",
+                    "done": indexed_ok + indexed_err,
+                    "total": len(photos),
+                    "errors": indexed_err,
+                    "current": last_rel,
+                })
+        except Exception:
+            self.stop_event.set()
+            raise
         finally:
             pbar.close()
-            self.stop_event.set() if self.stop_event.is_set() else None
             t_reader.join(timeout=5)
             t_cpu.join(timeout=5)
 
@@ -500,7 +613,7 @@ class ArchiveIndexer:
             frame_records: List[Dict[str, Any]] = []
             buf_ts: List[float] = []
             buf_imgs: List[Image.Image] = []
-            gpu_batch_n = max(4, int(self.config.siglip_batch_size or 32))
+            gpu_batch_n = max(4, int(self.config.siglip_batch_size or 64))
             scene_thresh = float(self.config.video_scene_sim_threshold or 0.96)
 
             last_rep_vec: Optional[np.ndarray] = None
@@ -621,21 +734,69 @@ class ArchiveIndexer:
                 buf_ts.clear()
                 buf_imgs.clear()
 
-            for ts, frame_img in iter_video_frames_1fps(
-                cand.abs_path,
-                src_width=meta.get("width"),
-                src_height=meta.get("height"),
-                config=self.config,
-            ):
-                if self.stop_event.is_set():
-                    break
-                buf_ts.append(ts)
-                buf_imgs.append(frame_img)
-                if len(buf_imgs) >= gpu_batch_n:
-                    flush_frame_chunk()
+            # Dekódovat 1 FPS snímky v produkčním vlákně souběžně s GPU inferencí
+            frame_q: queue.Queue[Any] = queue.Queue(maxsize=max(64, gpu_batch_n * 2))
+            decode_stop = threading.Event()
+            decode_error: List[BaseException] = []
 
-            if buf_imgs and not self.stop_event.is_set():
-                flush_frame_chunk()
+            def _decode_frames_worker() -> None:
+                gen = iter_video_frames_1fps(
+                    cand.abs_path,
+                    src_width=meta.get("width"),
+                    src_height=meta.get("height"),
+                    config=self.config,
+                )
+                try:
+                    for ts, frame_img in gen:
+                        if decode_stop.is_set() or self.stop_event.is_set():
+                            break
+                        while not decode_stop.is_set() and not self.stop_event.is_set():
+                            try:
+                                frame_q.put((ts, frame_img), timeout=0.2)
+                                break
+                            except queue.Full:
+                                continue
+                except BaseException as exc:
+                    decode_error.append(exc)
+                finally:
+                    try:
+                        gen.close()
+                    except Exception:
+                        pass
+                    _put_sentinel(frame_q, decode_stop)
+
+            t_dec = threading.Thread(
+                target=_decode_frames_worker,
+                name=f"findex-vdec-{cand.filename[:18]}",
+                daemon=True,
+            )
+            t_dec.start()
+            target_chunk_n = min(gpu_batch_n, 16)
+            try:
+                while not self.stop_event.is_set():
+                    try:
+                        item = frame_q.get(timeout=0.2)
+                    except queue.Empty:
+                        if not t_dec.is_alive() and frame_q.empty():
+                            break
+                        continue
+                    if item is _SENTINEL:
+                        break
+                    ts, frame_img = item
+                    buf_ts.append(ts)
+                    buf_imgs.append(frame_img)
+                    if len(buf_imgs) >= target_chunk_n:
+                        flush_frame_chunk()
+                        target_chunk_n = gpu_batch_n
+
+                if buf_imgs and not self.stop_event.is_set():
+                    flush_frame_chunk()
+            finally:
+                decode_stop.set()
+                t_dec.join(timeout=10)
+
+            if decode_error and not self.stop_event.is_set():
+                raise decode_error[0]
 
             if self.stop_event.is_set() and not frame_records:
                 return False, 0, None
@@ -764,6 +925,8 @@ class ArchiveIndexer:
             total_video_frames = 0
 
             if videos and not self.stop_event.is_set():
+                if not photos:
+                    self._warmup_models()
                 vid_pbar = tqdm(
                     total=len(videos),
                     desc="Videa",
@@ -824,7 +987,9 @@ class ArchiveIndexer:
                 "elapsed_sec": elapsed,
             }
         finally:
-            self.vision.release_vram()
+            if self.ocr is not None:
+                self.ocr.unload()
             self.faces.unload()
+            self.vision.release_vram()
             if prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)

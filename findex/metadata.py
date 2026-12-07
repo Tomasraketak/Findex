@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import struct
 import subprocess
@@ -600,6 +601,45 @@ def open_image_from_bytes(raw_bytes: bytes) -> Tuple[Image.Image, Image.Image]:
     return orig, rgb
 
 
+def open_image_for_indexing(
+    raw_bytes: bytes,
+    max_side: int = 1024,
+) -> Tuple[Image.Image, Image.Image, Tuple[int, int]]:
+    """
+    Rychlé otevření fotky pro indexaci:
+    - Přečte skutečné původní rozměry (po zohlednění EXIF rotace) a zachová EXIF hlavičky na ``orig``.
+    - U velkých JPEGů využije libjpeg DCT ``draft()`` dekódování přímo do nižšího rozlišení
+      (4–7× rychlejší dekódování a zlomek spotřeby RAM oproti plnému 24–48 MP dekódování).
+    - Vrátí ``(orig_for_exif, oriented_rgb_max_side, (orig_width, orig_height))``.
+    """
+    bio = io.BytesIO(raw_bytes)
+    orig = Image.open(bio)
+    full_w, full_h = orig.size
+    try:
+        exif = orig.getexif()
+        orient = int(exif.get(274, 1)) if exif else 1
+    except Exception:
+        orient = 1
+    if orient in (5, 6, 7, 8):
+        full_w, full_h = full_h, full_w
+
+    target_side = max(256, int(max_side))
+    if orig.format == "JPEG" and max(orig.size) > target_side:
+        try:
+            orig.draft("RGB", (target_side, target_side))
+        except Exception:
+            pass
+
+    orig.load()
+    transposed = ImageOps.exif_transpose(orig)
+    rgb = _to_rgb(transposed)
+    if max(rgb.size) > target_side:
+        if rgb is orig:
+            rgb = rgb.copy()
+        rgb.thumbnail((target_side, target_side), Image.Resampling.BILINEAR)
+    return orig, rgb, (int(full_w), int(full_h))
+
+
 def _to_rgb(img: Image.Image) -> Image.Image:
     if img.mode == "RGB":
         return img
@@ -630,7 +670,7 @@ def save_webp_thumbnail(
 
     thumb = _to_rgb(img).copy()
     thumb.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
-    thumb.save(dest, format="WEBP", quality=quality, method=4)
+    thumb.save(dest, format="WEBP", quality=quality, method=2)
     return rel
 
 
@@ -638,29 +678,39 @@ class OcrEngine:
     """
     RapidOCR (``rapidocr-onnxruntime``) pro extrakci textu z fotek a klíčových snímků videí.
 
-    * Je-li k dispozici ``onnxruntime-gpu`` s funkčním CUDA, běží OCR na grafické kartě —
-      jediná sdílená instance (VRAM se neplýtvá kopiemi pro každé vlákno), volání se
-      serializují zámkem, což je na GPU stejně rychlejší než souběh.
+    * Je-li k dispozici ``onnxruntime-gpu`` s funkčním CUDA, běží OCR na grafické kartě přes
+      pool souběžných instancí (výchozí ``gpu_pool_size=4``, omezená VRAM aréna na session a
+      vypnutý klasifikátor 180° rotace ``use_cls=False``), takže se CPU vlákna neblokují na
+      jednom globálním zámku.
     * Jinak izolovaná CPU instance na každém pracovním vlákně (``threading.local``)
       s omezeným počtem ORT vláken.
     """
 
-    def __init__(self, min_confidence: float = 0.50, max_side: int = 1600, use_gpu: bool = True) -> None:
+    def __init__(
+        self,
+        min_confidence: float = 0.50,
+        max_side: int = 1024,
+        use_gpu: bool = True,
+        gpu_pool_size: int = 4,
+    ) -> None:
         self.min_confidence = min_confidence
         self.max_side = max_side
         self.use_gpu = use_gpu
+        self.gpu_pool_size = max(1, int(gpu_pool_size))
         self._local = threading.local()
         self._init_lock = threading.Lock()
-        self._gpu_lock = threading.Lock()
-        self._gpu_engine: Any = None
+        self._gpu_pool: "queue.Queue[Any]" = queue.Queue()
+        self._gpu_created = 0
+        self._gpu_create_lock = threading.Lock()
         self._available: Optional[bool] = None
         self.active_device = "cpu"
         self._mode: Optional[str] = None  # "gpu" | "cpu"
 
     @staticmethod
     def _patch_rapidocr_for_gpu() -> None:
-        """RapidOCR volí cudnn_conv_algo_search=EXHAUSTIVE — u proměnlivých velikostí obrázků
-        to znamená minuty ladění pro každý nový tvar. HEURISTIC je okamžitý a skoro stejně rychlý."""
+        """RapidOCR volí cudnn_conv_algo_search=EXHAUSTIVE a neomezenou kNextPowerOfTwo arénu —
+        u proměnlivých velikostí obrázků to znamená zdlouhavé ladění a zbytečnou rezervaci VRAM.
+        HEURISTIC + kSameAsRequested + 512 MB limit na session jsou okamžité a úsporné."""
         try:
             from rapidocr_onnxruntime.utils import infer_engine  # type: ignore
         except Exception:
@@ -678,6 +728,8 @@ class OcrEngine:
                     if isinstance(p, tuple) and p and p[0] == "CUDAExecutionProvider":
                         opts = dict(p[1] or {})
                         opts["cudnn_conv_algo_search"] = "HEURISTIC"
+                        opts["arena_extend_strategy"] = "kSameAsRequested"
+                        opts.setdefault("gpu_mem_limit", 512 * 1024 * 1024)
                         fixed.append((p[0], opts))
                     else:
                         fixed.append(p)
@@ -696,7 +748,17 @@ class OcrEngine:
             self._patch_rapidocr_for_gpu()
             from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
-            eng = RapidOCR(det_use_cuda=True, cls_use_cuda=True, rec_use_cuda=True)
+            try:
+                eng = RapidOCR(
+                    det_use_cuda=True,
+                    cls_use_cuda=False,
+                    rec_use_cuda=True,
+                    use_cls=False,
+                    intra_op_num_threads=2,
+                    inter_op_num_threads=1,
+                )
+            except TypeError:
+                eng = RapidOCR(det_use_cuda=True, cls_use_cuda=False, rec_use_cuda=True)
         except Exception:
             logger.warning("RapidOCR na GPU se nepodařilo spustit, OCR poběží na procesoru", exc_info=True)
             return None
@@ -713,24 +775,63 @@ class OcrEngine:
             pass
         return eng
 
-    def _get_thread_engine(self) -> Any:
+    def _ensure_initialized(self) -> bool:
         if self._available is False:
-            return None
-        if self._mode is None:
-            with self._init_lock:
-                if self._mode is None:
-                    try:
-                        from rapidocr_onnxruntime import RapidOCR  # type: ignore  # noqa: F401
-                    except Exception:
-                        self._available = False
-                        return None
-                    self._gpu_engine = self._create_gpu_engine()
-                    self._mode = "gpu" if self._gpu_engine is not None else "cpu"
-                    self.active_device = "cuda" if self._mode == "gpu" else "cpu"
-                    self._available = True
-                    logger.info("OCR běží na: %s", "GPU (CUDA)" if self._mode == "gpu" else "procesoru")
-        if self._mode == "gpu":
-            return self._gpu_engine
+            return False
+        if self._mode is not None:
+            return True
+        with self._init_lock:
+            if self._available is False:
+                return False
+            if self._mode is not None:
+                return True
+            try:
+                from rapidocr_onnxruntime import RapidOCR  # type: ignore  # noqa: F401
+            except Exception:
+                self._available = False
+                return False
+            first_gpu = self._create_gpu_engine()
+            if first_gpu is not None:
+                self._gpu_pool.put(first_gpu)
+                self._gpu_created = 1
+                self._mode = "gpu"
+                self.active_device = "cuda"
+            else:
+                self._mode = "cpu"
+                self.active_device = "cpu"
+            self._available = True
+            logger.info(
+                "OCR běží na: %s",
+                f"GPU (CUDA, pool={self.gpu_pool_size})" if self._mode == "gpu" else "procesoru",
+            )
+            return True
+
+    def warmup(self) -> None:
+        """Předehřeje režim OCR (GPU/CPU) a první instanci bez čekání na první dávku."""
+        self._ensure_initialized()
+
+    def _acquire_gpu_engine(self) -> Any:
+        try:
+            return self._gpu_pool.get_nowait()
+        except queue.Empty:
+            pass
+
+        should_create = False
+        with self._gpu_create_lock:
+            if self._gpu_created < self.gpu_pool_size:
+                self._gpu_created += 1
+                should_create = True
+
+        if should_create:
+            eng = self._create_gpu_engine()
+            if eng is not None:
+                return eng
+            with self._gpu_create_lock:
+                self._gpu_created = max(0, self._gpu_created - 1)
+
+        return self._gpu_pool.get()
+
+    def _get_cpu_engine(self) -> Any:
         eng = getattr(self._local, "engine", None)
         if eng is not None:
             return eng
@@ -739,7 +840,7 @@ class OcrEngine:
                 from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
             try:
-                eng = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+                eng = RapidOCR(use_cls=False, intra_op_num_threads=2, inter_op_num_threads=1)
             except TypeError:
                 eng = RapidOCR()
             self._local.engine = eng
@@ -748,15 +849,28 @@ class OcrEngine:
             self._available = False
             return None
 
-    def _run(self, eng: Any, arr: Any) -> Any:
-        if self._mode == "gpu":
-            with self._gpu_lock:
-                return eng(arr)
-        return eng(arr)
+    @staticmethod
+    def _invoke_engine(eng: Any, arr: Any) -> Any:
+        try:
+            return eng(arr, use_cls=False)
+        except TypeError:
+            return eng(arr)
+
+    def unload(self) -> None:
+        """Uvolní GPU pool RapidOCR (a VRAM) po dokončení indexace."""
+        with self._init_lock:
+            while True:
+                try:
+                    self._gpu_pool.get_nowait()
+                except queue.Empty:
+                    break
+            with self._gpu_create_lock:
+                self._gpu_created = 0
+            if self._mode == "gpu":
+                self._mode = None
 
     def extract_text(self, img: Image.Image) -> str:
-        eng = self._get_thread_engine()
-        if eng is None:
+        if not self._ensure_initialized():
             return ""
         try:
             rgb = _to_rgb(img)
@@ -764,7 +878,17 @@ class OcrEngine:
                 rgb = rgb.copy()
                 rgb.thumbnail((self.max_side, self.max_side), Image.Resampling.BILINEAR)
             arr = np.asarray(rgb)
-            result, _ = self._run(eng, arr)
+            if self._mode == "gpu":
+                eng = self._acquire_gpu_engine()
+                try:
+                    result, _ = self._invoke_engine(eng, arr)
+                finally:
+                    self._gpu_pool.put(eng)
+            else:
+                eng = self._get_cpu_engine()
+                if eng is None:
+                    return ""
+                result, _ = self._invoke_engine(eng, arr)
             if not result:
                 return ""
             lines: List[str] = []

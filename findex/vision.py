@@ -126,8 +126,14 @@ class Siglip2Encoder:
             if self.device == "cuda" and self.dtype is not None:
                 model_kwargs["dtype"] = self.dtype
 
+            def _load_processor(kwargs: Dict[str, Any]) -> Any:
+                try:
+                    return AutoProcessor.from_pretrained(self.model_id, use_fast=True, **kwargs)
+                except (TypeError, ImportError, ValueError):
+                    return AutoProcessor.from_pretrained(self.model_id, **kwargs)
+
             try:
-                self._processor = AutoProcessor.from_pretrained(self.model_id, **load_kwargs)
+                self._processor = _load_processor(load_kwargs)
                 try:
                     self._model = AutoModel.from_pretrained(self.model_id, **model_kwargs)
                 except TypeError:
@@ -140,7 +146,7 @@ class Siglip2Encoder:
                 logger.info("SigLIP 2: přepínám na lokální offline cache (%s)", first_err)
                 load_kwargs["local_files_only"] = True
                 model_kwargs["local_files_only"] = True
-                self._processor = AutoProcessor.from_pretrained(self.model_id, **load_kwargs)
+                self._processor = _load_processor(load_kwargs)
                 try:
                     self._model = AutoModel.from_pretrained(self.model_id, **model_kwargs)
                 except TypeError:
@@ -461,6 +467,19 @@ class VisionPipeline:
             self.yolo.unload()
         return dets
 
+    def warmup(self, stop_event: Optional[threading.Event] = None) -> None:
+        """Předehřeje povolené GPU modely souběžně s prvním čtením fotek z disku."""
+        if self.mock_ai or self.config.phased_gpu_mode:
+            return
+        if self.config.enable_siglip and self.siglip is not None:
+            if stop_event is not None and stop_event.is_set():
+                return
+            self.siglip.load()
+        if self.config.enable_objects and self.yolo is not None:
+            if stop_event is not None and stop_event.is_set():
+                return
+            self.yolo.load()
+
     def release_vram(self) -> None:
         if self.siglip is not None:
             self.siglip.unload()
@@ -519,28 +538,39 @@ def _iter_ffmpeg_1fps(
         creationflags=CREATE_NO_WINDOW,
     )
     frame_idx = 0
+    eof = False
     try:
         assert proc.stdout is not None
         while True:
             buf = proc.stdout.read(frame_bytes)
             if not buf or len(buf) < frame_bytes:
+                eof = True
                 break
             img = Image.frombytes("RGB", (target_w, target_h), buf)
             ts = round(frame_idx / max(0.01, fps), 3)
             yield ts, img
             frame_idx += 1
     finally:
+        if not eof and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         if proc.stdout:
             proc.stdout.close()
         stderr_txt = ""
         if proc.stderr:
             try:
-                stderr_txt = proc.stderr.read().decode("utf-8", errors="replace")
+                stderr_txt = proc.stderr.read().decode("utf-8", errors="replace") if eof else ""
             except Exception:
                 pass
             proc.stderr.close()
-        ret = proc.wait(timeout=15)
-        if frame_idx == 0 and ret != 0:
+        try:
+            ret = proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            ret = proc.wait(timeout=5)
+        if eof and frame_idx == 0 and ret != 0:
             raise RuntimeError(f"FFmpeg dekódování selhalo (code={ret}): {stderr_txt.strip()[:300]}")
 
 

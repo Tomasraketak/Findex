@@ -79,11 +79,11 @@ class FindexConfig:
     vram_budget_gb: float = 9.5
     ort_gpu_mem_limit_gb: float = 2.5
     phased_gpu_mode: bool = False
-    siglip_batch_size: int = 32
-    yolo_batch_size: int = 16
-    cpu_workers: int = 6
-    hdd_read_queue_size: int = 96
-    commit_batch_size: int = 50
+    siglip_batch_size: int = 64
+    yolo_batch_size: int = 32
+    cpu_workers: int = 8
+    hdd_read_queue_size: int = 128
+    commit_batch_size: int = 64
 
     # Offline WebP náhledy na SSD
     thumb_max_size: int = 360
@@ -195,6 +195,19 @@ class FindexConfig:
                     for key, value in raw.items():
                         if key in valid_fields:
                             setattr(cfg, key, value)
+                    # Plynulý upgrade výchozího ladění pro uživatele s dříve uloženým config.json
+                    # (pouze pokud všech 5 hodnot odpovídá přesně starým výchozím hodnotám v1).
+                    legacy_v1 = {
+                        "siglip_batch_size": 32,
+                        "yolo_batch_size": 16,
+                        "cpu_workers": 6,
+                        "hdd_read_queue_size": 96,
+                        "commit_batch_size": 50,
+                    }
+                    if all(raw.get(k) == v for k, v in legacy_v1.items()):
+                        defaults = cls()
+                        for k in legacy_v1:
+                            setattr(cfg, k, getattr(defaults, k))
             except Exception:
                 # Při poškozeném JSON zachováme bezpečné výchozí hodnoty
                 pass
