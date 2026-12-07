@@ -6,7 +6,7 @@ pro české i anglické dotazy bez ohledu na diakritiku.
 from __future__ import annotations
 
 import unicodedata
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set
 
 # Všech 80 standardních COCO tříd (YOLO11 / YOLOv8) -> srozumitelné české označení
 COCO_EN_TO_CZ: Dict[str, str] = {

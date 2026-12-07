@@ -8,13 +8,24 @@ echo ===========================================================================
 echo.
 
 echo [1/5] Kontroluji Python a vytvarim virtualni prostredi (.venv)...
-if not exist ".venv\Scripts\python.exe" (
-    python -m venv .venv
-    if errorlevel 1 (
-        echo [CHYBA] Python nebyl nalezen! Nainstalujte prosim Python 3.10+ z python.org.
-        pause
-        exit /b 1
-    )
+if exist ".venv\Scripts\python.exe" goto :venv_ready
+rem Preferujeme Python 3.12 (plna podpora RapidOCR / InsightFace / onnxruntime-gpu), pak 3.11, pak vychozi.
+set "FINDEX_PY=python"
+py -3.11 -c "import sys" >nul 2>&1 && set "FINDEX_PY=py -3.11"
+py -3.12 -c "import sys" >nul 2>&1 && set "FINDEX_PY=py -3.12"
+echo Pouzivam interpret: %FINDEX_PY%
+%FINDEX_PY% -m venv .venv
+if errorlevel 1 (
+    echo [CHYBA] Python nebyl nalezen. Nainstalujte prosim Python 3.12 z python.org.
+    pause
+    exit /b 1
+)
+:venv_ready
+
+".\.venv\Scripts\python.exe" -c "import sys; sys.exit(0 if sys.version_info < (3, 13) else 4)"
+if errorlevel 4 (
+    echo [UPOZORNENI] .venv bezi na Pythonu 3.13+. RapidOCR pro nej zatim neexistuje, OCR bude vypnute.
+    echo              Pro plnou funkcnost nainstalujte Python 3.12, smazte slozku .venv a spustte setup.bat znovu.
 )
 
 ".\.venv\Scripts\python.exe" -m pip install --upgrade pip

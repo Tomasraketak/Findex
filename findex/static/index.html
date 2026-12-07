@@ -3,45 +3,56 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#161826" />
   <title>Findex — Lokální AI vyhledávač fotek a videí</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <!-- Sada tahových ikon (currentColor) — místo emoji, která Windows kreslí barevně -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-search" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5"/><path d="M12.6 12.6L17 17"/></symbol>
+    <symbol id="i-gallery" viewBox="0 0 20 20"><rect x="2.5" y="3.5" width="15" height="13" rx="2"/><circle cx="7" cy="8" r="1.5"/><path d="M3 14.5l4.5-4 3 2.5 3-3 4 3.5"/></symbol>
+    <symbol id="i-users" viewBox="0 0 20 20"><circle cx="7.5" cy="7" r="3"/><path d="M2 16.5c.6-2.9 2.8-4.5 5.5-4.5s4.9 1.6 5.5 4.5"/><path d="M13 4.2a3 3 0 010 5.6M15 12.3c1.5.6 2.6 2 3 4.2"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 20 20"><rect x="6.5" y="6.5" width="10" height="10" rx="2"/><path d="M13.5 6.5V5a1.5 1.5 0 00-1.5-1.5H5A1.5 1.5 0 003.5 5v7A1.5 1.5 0 005 13.5h1.5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 20 20"><path d="M16.5 10a6.5 6.5 0 01-11.6 4M3.5 10A6.5 6.5 0 0115.1 6"/><path d="M15.5 2.5V6.2h-3.7M4.5 17.5v-3.7h3.7"/></symbol>
+    <symbol id="i-download" viewBox="0 0 20 20"><path d="M10 3v10M6 9.5l4 4 4-4M3.5 16.5h13"/></symbol>
+    <symbol id="i-x" viewBox="0 0 20 20"><path d="M5 5l10 10M15 5L5 15"/></symbol>
+    <symbol id="i-left" viewBox="0 0 20 20"><path d="M12.5 4.5L7 10l5.5 5.5"/></symbol>
+    <symbol id="i-right" viewBox="0 0 20 20"><path d="M7.5 4.5L13 10l-5.5 5.5"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 20 20"><rect x="4" y="9" width="12" height="8.5" rx="2"/><path d="M6.5 9V6.5a3.5 3.5 0 017 0V9"/></symbol>
+    <symbol id="i-play" viewBox="0 0 20 20"><path d="M6.5 4.5v11l9-5.5z"/></symbol>
+    <symbol id="i-film" viewBox="0 0 20 20"><rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="M6 4v12M14 4v12M2.5 8H6M2.5 12H6M14 8h3.5M14 12h3.5"/></symbol>
+    <symbol id="i-user" viewBox="0 0 20 20"><circle cx="10" cy="7" r="3.5"/><path d="M3.5 17c.8-3.3 3.3-5 6.5-5s5.7 1.7 6.5 5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 20 20"><path d="M4 10.5l4 4 8-9"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 20 20"><path d="M3 5h14M5.5 10h9M8 15h4"/></symbol>
+    <symbol id="i-hdd" viewBox="0 0 20 20"><rect x="2.5" y="5" width="15" height="10" rx="2"/><path d="M5.5 12h5"/><circle cx="14" cy="12" r=".6"/></symbol>
+  </svg>
   <!-- Horní lišta -->
   <header class="topbar">
     <div class="topbar-left">
-      <div class="brand" id="brand-home" title="Findex — 100% lokální offline archiv">
+      <button type="button" class="brand" id="brand-home" title="Findex — 100% lokální offline archiv">
         <span class="brand-logo" aria-hidden="true">
-          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
-            <rect x="2" y="2" width="24" height="24" rx="7" fill="url(#fx-grad)" />
-            <circle cx="12.5" cy="12.5" r="5" stroke="#fff" stroke-width="2.2" />
-            <path d="M16.5 16.5L21 21" stroke="#fff" stroke-width="2.4" stroke-linecap="round" />
-            <defs>
-              <linearGradient id="fx-grad" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
-                <stop stop-color="#3b82f6" />
-                <stop offset="1" stop-color="#8b5cf6" />
-              </linearGradient>
-            </defs>
-          </svg>
+          <svg class="icon" viewBox="0 0 20 20" style="width:18px;height:18px"><use href="#i-search"/></svg>
         </span>
-        <div>
-          <span class="brand-title">Findex</span>
+        <span>
+          <span class="brand-title">Fin<span>dex</span></span>
           <span class="brand-stats" id="header-stats">Načítám archiv…</span>
-        </div>
-      </div>
+        </span>
+      </button>
 
       <nav class="main-nav" aria-label="Hlavní navigace">
         <button class="nav-tab active" data-tab="gallery">
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor"><path d="M4 3a2 2 0 00-2 2v10a2 2 0 002 2h12a2 2 0 002-2V5a2 2 0 00-2-2H4zm12 12H4l4-8 3 6 2-4 3 6z"/></svg>
+          <svg class="icon"><use href="#i-gallery"/></svg>
           <span>Galerie &amp; Hledání</span>
         </button>
         <button class="nav-tab" data-tab="people">
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor"><path d="M9 6a3 3 0 11-6 0 3 3 0 016 0zM17 6a3 3 0 11-6 0 3 3 0 016 0zM12.93 17c.046-.327.07-.66.07-1a6.97 6.97 0 00-1.5-4.33A5 5 0 0119 16v1h-6.07zM6 11a5 5 0 015 5v1H1v-1a5 5 0 015-5z"/></svg>
+          <svg class="icon"><use href="#i-users"/></svg>
           <span>Lidé</span>
           <span class="nav-badge" id="nav-people-count">0</span>
         </button>
         <button class="nav-tab" data-tab="duplicates">
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor"><path d="M7 3a2 2 0 00-2 2v8a2 2 0 002 2h8a2 2 0 002-2V5a2 2 0 00-2-2H7z"/><path d="M3 7a2 2 0 012-2v10h10a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" opacity="0.6"/></svg>
+          <svg class="icon"><use href="#i-copy"/></svg>
           <span>Duplicity <small>(jen ke čtení)</small></span>
           <span class="nav-badge" id="nav-dups-count">0</span>
         </button>
@@ -50,14 +61,14 @@
 
     <div class="topbar-right">
       <button class="hdd-pill disconnected" id="hdd-status-btn" title="Klikněte pro nastavení cesty k externímu disku">
-        <span class="hdd-dot"></span>
+        <span class="hdd-dot" aria-hidden="true"></span>
         <span id="hdd-status-text">Kontroluji HDD…</span>
       </button>
-      <button class="icon-btn" id="btn-refresh-status" title="Znovu ověřit připojený HDD a statistiky">
-        <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor"><path fill-rule="evenodd" d="M4 2a1 1 0 011 1v2.101a7.002 7.002 0 0111.601 2.566 1 1 0 11-1.885.666A5.002 5.002 0 005.999 7H9a1 1 0 010 2H4a1 1 0 01-1-1V3a1 1 0 011-1zm.008 9.057a1 1 0 011.276.61A5.002 5.002 0 0014.001 13H11a1 1 0 110-2h5a1 1 0 011 1v5a1 1 0 11-2 0v-2.101a7.002 7.002 0 01-11.601-2.566 1 1 0 01.61-1.276z" clip-rule="evenodd"/></svg>
+      <button class="icon-btn" id="btn-refresh-status" title="Znovu ověřit připojený HDD a statistiky" aria-label="Obnovit stav">
+        <svg class="icon"><use href="#i-refresh"/></svg>
       </button>
-      <button class="icon-btn" id="btn-export-catalog" title="Exportovat textový rejstřík celého archivu (.txt)">
-        <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor"><path fill-rule="evenodd" d="M3 17a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zm3.293-7.707a1 1 0 011.414 0L9 10.586V3a1 1 0 112 0v7.586l1.293-1.293a1 1 0 111.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z" clip-rule="evenodd"/></svg>
+      <button class="icon-btn" id="btn-export-catalog" title="Exportovat textový rejstřík celého archivu (.txt)" aria-label="Exportovat rejstřík">
+        <svg class="icon"><use href="#i-download"/></svg>
       </button>
     </div>
   </header>
@@ -130,16 +141,15 @@
         <div class="search-bar-wrap">
           <form class="search-form" id="search-form">
             <div class="search-input-box">
-              <svg class="search-icon" viewBox="0 0 20 20" width="18" height="18" fill="currentColor">
-                <path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"/>
-              </svg>
+              <svg class="icon search-icon" aria-hidden="true"><use href="#i-search"/></svg>
               <input
                 type="text"
                 id="search-input"
                 placeholder="Hledejte česky i anglicky… např. „západ slunce u moře“, „pes na kole“, OCR text z dokumentu…"
                 autocomplete="off"
+                aria-label="Hledat v archivu"
               />
-              <button type="button" class="clear-search-btn hidden" id="btn-clear-search" title="Vyčistit hledání">✕</button>
+              <button type="button" class="clear-search-btn hidden" id="btn-clear-search" title="Vyčistit hledání" aria-label="Vyčistit hledání"><svg class="icon"><use href="#i-x"/></svg></button>
             </div>
 
             <div class="mode-toggle" id="search-mode-toggle" role="group" aria-label="Režim vyhledávání">
@@ -153,7 +163,7 @@
 
           <div class="results-toolbar">
             <div class="results-meta">
-              <button class="btn-ghost mobile-filter-btn" id="btn-toggle-sidebar">☰ Filtry</button>
+              <button class="btn-ghost mobile-filter-btn" id="btn-toggle-sidebar"><svg class="icon"><use href="#i-filter"/></svg>Filtry</button>
               <span id="results-count">Načítám…</span>
               <div class="active-chips" id="active-filter-chips"></div>
             </div>
@@ -172,7 +182,7 @@
         <div class="media-grid" id="media-grid"></div>
 
         <div class="empty-state hidden" id="gallery-empty">
-          <div class="empty-icon">🔍</div>
+          <div class="empty-icon"><svg class="icon"><use href="#i-search"/></svg></div>
           <h3>Nic nebylo nalezeno</h3>
           <p id="gallery-empty-desc">Zkuste upravit dotaz, přepnout režim hledání nebo zrušit některé filtry.</p>
         </div>
@@ -189,6 +199,7 @@
     <div class="page-container">
       <div class="page-header">
         <div>
+          <span class="kicker">Rozpoznávání obličejů · InsightFace</span>
           <h1>Lidé v archivu</h1>
           <p class="subtitle">Automaticky seskupené osoby z fotek i 1FPS snímků videí. Kliknutím na osobu zobrazíte všechny její záběry.</p>
         </div>
@@ -217,7 +228,7 @@
       <div class="people-grid" id="people-grid"></div>
 
       <div class="empty-state hidden" id="people-empty">
-        <div class="empty-icon">👤</div>
+        <div class="empty-icon"><svg class="icon"><use href="#i-user"/></svg></div>
         <h3>Zatím žádné seskupené osoby</h3>
         <p>Po indexaci spusťte tlačítko <strong>Spustit shlukování</strong> nebo příkaz <code>findex cluster-faces</code>.</p>
       </div>
@@ -229,9 +240,10 @@
     <div class="page-container">
       <div class="page-header">
         <div>
+          <span class="kicker">Velikost · EXIF · BLAKE2b hash</span>
           <div class="title-row">
             <h1>Duplicitní fotky</h1>
-            <span class="readonly-pill">🔒 Přísně jen ke čtení — bez mazání</span>
+            <span class="readonly-pill"><svg class="icon"><use href="#i-lock"/></svg>Jen ke čtení — bez mazání</span>
           </div>
           <p class="subtitle">Detekce na základě stejné velikosti, klíčových EXIF metadat a částečného BLAKE2b hashe. Funguje plně i při odpojeném HDD.</p>
         </div>
@@ -269,7 +281,7 @@
       <div class="dup-list" id="dup-list"></div>
 
       <div class="empty-state hidden" id="dup-empty">
-        <div class="empty-icon">✨</div>
+        <div class="empty-icon"><svg class="icon"><use href="#i-check"/></svg></div>
         <h3>Žádné duplicitní fotky nebyly nalezeny</h3>
         <p>Klikněte na <strong>Znovu zkontrolovat duplicity</strong> nebo spusťte <code>findex find-duplicates</code>.</p>
       </div>
@@ -277,11 +289,11 @@
   </main>
 
   <!-- LIGHTBOX MODAL -->
-  <div class="modal-backdrop hidden" id="lightbox-modal" role="dialog" aria-modal="true">
+  <div class="modal-backdrop hidden" id="lightbox-modal" role="dialog" aria-modal="true" aria-labelledby="lb-filename">
     <div class="lightbox-shell">
-      <button class="lb-close" id="lb-close" title="Zavřít (Esc)">✕</button>
-      <button class="lb-nav lb-prev" id="lb-prev" title="Předchozí (←)">‹</button>
-      <button class="lb-nav lb-next" id="lb-next" title="Další (→)">›</button>
+      <button class="lb-close" id="lb-close" title="Zavřít (Esc)" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
+      <button class="lb-nav lb-prev" id="lb-prev" title="Předchozí (←)" aria-label="Předchozí"><svg class="icon"><use href="#i-left"/></svg></button>
+      <button class="lb-nav lb-next" id="lb-next" title="Další (→)" aria-label="Další"><svg class="icon"><use href="#i-right"/></svg></button>
 
       <div class="lb-stage" id="lb-stage"></div>
 
@@ -329,11 +341,14 @@
   </div>
 
   <!-- MODAL: NASTAVENÍ EXTERNÍHO HDD -->
-  <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true">
+  <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <div class="dialog-card">
       <div class="dialog-header">
-        <h3>Nastavení externího HDD (přísně READ-ONLY)</h3>
-        <button class="icon-btn" id="settings-close">✕</button>
+        <div>
+          <span class="kicker">Přísně read-only</span>
+          <h3 id="settings-title">Nastavení externího HDD</h3>
+        </div>
+        <button type="button" class="icon-btn" id="settings-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
       </div>
       <form id="settings-form" class="dialog-body">
         <p class="muted-sm">
@@ -361,7 +376,7 @@
           <input type="text" id="cfg-marker-file" class="input-md" placeholder="např. .findex-archive" />
         </label>
 
-        <div class="status-box" id="cfg-status-box"></div>
+        <div class="status-box" id="cfg-status-box" aria-live="polite"></div>
 
         <div class="dialog-footer">
           <button type="button" class="btn-ghost" id="settings-cancel">Zavřít</button>
@@ -372,11 +387,11 @@
   </div>
 
   <!-- MODAL: PŘEJMENOVÁNÍ OSOBY -->
-  <div class="modal-backdrop hidden" id="rename-modal" role="dialog" aria-modal="true">
+  <div class="modal-backdrop hidden" id="rename-modal" role="dialog" aria-modal="true" aria-labelledby="rename-title">
     <div class="dialog-card dialog-sm">
       <div class="dialog-header">
-        <h3>Přejmenovat osobu</h3>
-        <button class="icon-btn" id="rename-close">✕</button>
+        <h3 id="rename-title">Přejmenovat osobu</h3>
+        <button type="button" class="icon-btn" id="rename-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
       </div>
       <form id="rename-form" class="dialog-body">
         <input type="hidden" id="rename-person-id" />
