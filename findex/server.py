@@ -40,7 +40,8 @@ from findex.duplicates import (
 )
 from findex.env_check import get_gpu_vram_info
 from findex.faces import cluster_faces
-from findex.jobs import IndexJobManager, JobBusyError
+from findex.custom_objects import CustomObjectEngine, CustomObjectError
+from findex.jobs import CustomObjectJobManager, IndexJobManager, JobBusyError
 from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
 from findex.search import SearchEngine, SearchQuery
 from findex.vectors import VectorStore
@@ -58,6 +59,31 @@ class ArchiveConfigUpdate(BaseModel):
 class IndexStartRequest(BaseModel):
     reindex_errors: bool = False
     with_post: bool = True
+
+
+class CustomExampleRequest(BaseModel):
+    media_id: int
+    bbox: List[float] = Field(..., min_length=4, max_length=4)
+    name: Optional[str] = None
+    object_id: Optional[int] = None
+    timestamp_sec: Optional[float] = None
+    detection_id: Optional[int] = None
+    negative: bool = False
+
+
+class CustomObjectUpdate(BaseModel):
+    name: Optional[str] = None
+    sensitivity: Optional[int] = Field(default=None, ge=-2, le=2)
+
+
+class CustomDecisionRequest(BaseModel):
+    decision: str
+
+
+class CustomScanRequest(BaseModel):
+    object_ids: List[int] = Field(default_factory=list)
+    thorough: bool = False
+    rescore_only: bool = False
 
 
 class PickFolderRequest(BaseModel):
@@ -130,12 +156,40 @@ def create_app(
     face_store = VectorStore(cfg.face_vectors_path, expected_dim=512, model_name=cfg.face_model)
     search_engine = SearchEngine(cfg, db, visual_store, mock_ai=mock_ai)
 
-    index_jobs = IndexJobManager(cfg, db, visual_store, face_store, mock_ai=mock_ai)
+    custom_engine = CustomObjectEngine(cfg, db, visual_store, mock_ai=mock_ai)
+    custom_jobs: CustomObjectJobManager
+
+    def _after_indexing() -> None:
+        # Nové fotky a videa projít i na vlastní předměty
+        try:
+            if custom_engine.object_count() > 0:
+                custom_jobs.start()
+        except Exception:
+            pass
+
+    index_jobs = IndexJobManager(
+        cfg,
+        db,
+        visual_store,
+        face_store,
+        mock_ai=mock_ai,
+        on_finished=_after_indexing,
+        blocker=lambda: "Právě se hledají vaše předměty — počkejte chvíli nebo hledání zastavte."
+        if custom_jobs.is_running
+        else None,
+    )
+    custom_jobs = CustomObjectJobManager(
+        custom_engine,
+        blocker=lambda: "Právě běží indexace — vlastní předměty se prohledají automaticky po jejím dokončení."
+        if index_jobs.is_running
+        else None,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
+        await run_in_threadpool(custom_jobs.shutdown)
         await run_in_threadpool(index_jobs.shutdown)
 
     app = FastAPI(
@@ -150,6 +204,8 @@ def create_app(
     app.state.face_store = face_store
     app.state.search_engine = search_engine
     app.state.index_jobs = index_jobs
+    app.state.custom_engine = custom_engine
+    app.state.custom_jobs = custom_jobs
 
     def _ensure_no_job() -> None:
         if index_jobs.is_running:
@@ -173,6 +229,11 @@ def create_app(
             media_type="image/webp",
             headers={"Cache-Control": "public, max-age=86400"},
         )
+
+    @app.get("/custom-crops/{rel_path:path}", include_in_schema=False)
+    def serve_custom_crop(rel_path: str) -> FileResponse:
+        target = _safe_subpath(cfg.custom_objects_dir, rel_path)
+        return FileResponse(str(target), media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
 
     @app.get("/faces/{rel_path:path}", include_in_schema=False)
     def serve_face_crop(rel_path: str) -> FileResponse:
@@ -280,6 +341,115 @@ def create_app(
     def api_index_stop() -> Dict[str, Any]:
         return index_jobs.stop()
 
+    # --- Vlastní předměty („tohle je moje raketa“) ---
+
+    def _co_error(exc: Exception) -> HTTPException:
+        return HTTPException(status_code=400, detail=str(exc))
+
+    def _kick_scan(object_ids: Optional[List[int]] = None, rescore_only: bool = False) -> Optional[str]:
+        """Spustí (nebo zařadí) hledání; vrátí důvod, proč teď nejde, pokud běží indexace."""
+        try:
+            custom_jobs.start(object_ids=object_ids, rescore_only=rescore_only)
+            return None
+        except JobBusyError as exc:
+            return str(exc)
+
+    @app.get("/api/custom-objects")
+    def api_custom_objects() -> Dict[str, Any]:
+        return {"objects": custom_engine.list_objects(), "job": custom_jobs.status()}
+
+    @app.get("/api/custom-objects/status")
+    def api_custom_status() -> Dict[str, Any]:
+        return custom_jobs.status()
+
+    @app.post("/api/custom-objects/examples")
+    def api_custom_add_example(payload: CustomExampleRequest) -> Dict[str, Any]:
+        try:
+            obj = custom_engine.add_example(
+                payload.media_id,
+                payload.bbox,
+                name=payload.name,
+                object_id=payload.object_id,
+                timestamp_sec=payload.timestamp_sec,
+                detection_id=payload.detection_id,
+                negative=payload.negative,
+            )
+        except CustomObjectError as exc:
+            raise _co_error(exc) from exc
+        obj["scan_blocked"] = _kick_scan([obj["id"]])
+        return obj
+
+    @app.get("/api/custom-objects/{object_id}")
+    def api_custom_get(object_id: int) -> Dict[str, Any]:
+        try:
+            return custom_engine.get_object(object_id)
+        except CustomObjectError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.patch("/api/custom-objects/{object_id}")
+    def api_custom_update(object_id: int, payload: CustomObjectUpdate) -> Dict[str, Any]:
+        try:
+            obj = custom_engine.get_object(object_id)
+            if payload.name is not None and payload.name.strip() != obj["name"]:
+                obj = custom_engine.rename_object(object_id, payload.name)
+            if payload.sensitivity is not None:
+                obj = custom_engine.set_sensitivity(object_id, payload.sensitivity)
+            return obj
+        except CustomObjectError as exc:
+            raise _co_error(exc) from exc
+
+    @app.delete("/api/custom-objects/{object_id}")
+    def api_custom_delete(object_id: int) -> Dict[str, Any]:
+        if custom_jobs.is_running:
+            raise HTTPException(status_code=409, detail="Počkejte, až doběhne hledání předmětů.")
+        custom_engine.delete_object(object_id)
+        return {"ok": True}
+
+    @app.delete("/api/custom-objects/examples/{example_id}")
+    def api_custom_delete_example(example_id: int) -> Dict[str, Any]:
+        try:
+            obj = custom_engine.delete_example(example_id)
+        except CustomObjectError as exc:
+            raise _co_error(exc) from exc
+        obj["scan_blocked"] = _kick_scan([obj["id"]], rescore_only=True)
+        return obj
+
+    @app.get("/api/custom-objects/{object_id}/matches")
+    def api_custom_matches(
+        object_id: int,
+        status: str = Query(default="review"),
+        limit: int = Query(default=60, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> Dict[str, Any]:
+        try:
+            return custom_engine.list_matches(object_id, status=status, limit=limit, offset=offset)
+        except CustomObjectError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/custom-objects/matches/{match_id}/decision")
+    def api_custom_decide(match_id: int, payload: CustomDecisionRequest) -> Dict[str, Any]:
+        try:
+            return custom_engine.decide_match(match_id, payload.decision)
+        except CustomObjectError as exc:
+            raise _co_error(exc) from exc
+
+    @app.post("/api/custom-objects/scan")
+    def api_custom_scan(payload: CustomScanRequest) -> Dict[str, Any]:
+        if custom_engine.object_count() == 0:
+            raise HTTPException(status_code=400, detail="Zatím nemáte žádný vlastní předmět — označte ho na nějaké fotce.")
+        try:
+            return custom_jobs.start(
+                object_ids=payload.object_ids or None,
+                thorough=payload.thorough,
+                rescore_only=payload.rescore_only,
+            )
+        except JobBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/custom-objects/stop")
+    def api_custom_stop() -> Dict[str, Any]:
+        return custom_jobs.stop()
+
     # --- Vyhledávání, fasety a Lightbox detail ---
 
     @app.get("/api/facets")
@@ -296,6 +466,7 @@ def create_app(
         location: Optional[str] = Query(default=None),
         objects: Optional[str] = Query(default=None, description="Čárkou oddělené štítky předmětů (EN nebo CZ)"),
         person_ids: Optional[str] = Query(default=None, description="Čárkou oddělená ID osob"),
+        custom_object_ids: Optional[str] = Query(default=None, description="Čárkou oddělená ID vlastních předmětů"),
         folder: Optional[str] = Query(default=None),
         sort: str = Query(default="relevance"),
         limit: int = Query(default=60, ge=1, le=200),
@@ -308,8 +479,10 @@ def create_app(
             if raw_pid.isdigit():
                 pid_list.append(int(raw_pid))
 
+        co_list = [int(x) for x in (custom_object_ids or "").split(",") if x.strip().isdigit()]
         sq = SearchQuery(
             q=q,
+            custom_object_ids=co_list,
             mode=mode,
             media_type=media_type,
             date_from=date_from or None,
@@ -332,6 +505,7 @@ def create_app(
         abs_path = resolve_media_abs_path(cfg, detail["rel_path"])
         detail["hdd_connected"] = abs_path is not None
         detail["abs_path"] = str(abs_path) if abs_path is not None else None
+        detail.update(custom_engine.media_annotations(media_id))
         return detail
 
     @app.get("/api/media/{media_id}/original")

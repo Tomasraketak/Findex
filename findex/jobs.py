@@ -55,6 +55,7 @@ class IndexJobManager:
         face_store: VectorStore,
         mock_ai: bool = False,
         on_finished: Optional[Callable[[], None]] = None,
+        blocker: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -62,6 +63,7 @@ class IndexJobManager:
         self.face_store = face_store
         self.mock_ai = mock_ai
         self.on_finished = on_finished
+        self.blocker = blocker
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._indexer: Optional[ArchiveIndexer] = None
@@ -114,6 +116,9 @@ class IndexJobManager:
         return st
 
     def start(self, reindex_errors: bool = False, with_post: bool = True) -> Dict[str, Any]:
+        reason = self.blocker() if self.blocker is not None else None
+        if reason:
+            raise JobBusyError(reason)
         with self._lock:
             if self._state["running"]:
                 raise JobBusyError("Indexace už běží.")
@@ -244,3 +249,165 @@ class IndexJobManager:
                     self.on_finished()
                 except Exception:
                     logger.debug("on_finished selhal", exc_info=True)
+
+
+# ==============================================================================
+# Hledání vlastních předmětů na pozadí
+# ==============================================================================
+
+CUSTOM_STAGE_LABELS = {
+    "starting": "Připravuji…",
+    "preparing": "Připravuji příklady…",
+    "candidates": "Vybírám fotky a scény, kde by předmět mohl být…",
+    "regions": "Prohlížím kandidáty po částech",
+    "scoring": "Vyhodnocuji shody…",
+    "refining": "Zpřesňuji nadějné nálezy",
+    "stopping": "Zastavuji…",
+    "done": "Hotovo",
+    "stopped": "Zastaveno",
+    "error": "Hledání selhalo",
+}
+
+
+class CustomObjectJobManager:
+    """Jedna úloha hledání vlastních předmětů najednou; nikdy souběžně s indexací (sdílí GPU)."""
+
+    def __init__(self, engine: Any, blocker: Optional[Callable[[], Optional[str]]] = None) -> None:
+        self.engine = engine
+        self.blocker = blocker
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._pending: Optional[Dict[str, Any]] = None
+        self._state: Dict[str, Any] = self._blank()
+
+    @staticmethod
+    def _blank() -> Dict[str, Any]:
+        return {
+            "running": False,
+            "stage": "idle",
+            "stage_label": "",
+            "object_ids": [],
+            "rescore_only": False,
+            "done": 0,
+            "total": 0,
+            "candidates": 0,
+            "started_at": None,
+            "finished_at": None,
+            "elapsed_sec": 0.0,
+            "result": None,
+            "error": None,
+        }
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return bool(self._state["running"])
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            st = dict(self._state)
+        if st["running"] and st["started_at"]:
+            st["elapsed_sec"] = round(time.time() - st["started_at"], 1)
+        return st
+
+    def start(
+        self,
+        object_ids: Optional[list] = None,
+        thorough: bool = False,
+        rescore_only: bool = False,
+        queue_if_busy: bool = True,
+    ) -> Dict[str, Any]:
+        reason = self.blocker() if self.blocker is not None else None
+        if reason:
+            raise JobBusyError(reason)
+        req = {"object_ids": list(object_ids or []), "thorough": bool(thorough), "rescore_only": bool(rescore_only)}
+        with self._lock:
+            if self._state["running"]:
+                if not queue_if_busy:
+                    raise JobBusyError("Hledání předmětů už běží.")
+                # Sloučit s čekajícím požadavkem — po doběhnutí se spustí ještě jednou
+                if self._pending is None:
+                    self._pending = req
+                else:
+                    ids = set(self._pending["object_ids"]) if self._pending["object_ids"] else set()
+                    if not req["object_ids"] or not self._pending["object_ids"]:
+                        self._pending["object_ids"] = []
+                    else:
+                        self._pending["object_ids"] = sorted(ids | set(req["object_ids"]))
+                    self._pending["thorough"] = self._pending["thorough"] or req["thorough"]
+                    self._pending["rescore_only"] = self._pending["rescore_only"] and req["rescore_only"]
+                st = dict(self._state)
+                st["queued"] = True
+                return st
+            self._launch(req)
+        return self.status()
+
+    def _launch(self, req: Dict[str, Any]) -> None:
+        self._state = self._blank()
+        self._state.update(
+            running=True,
+            stage="starting",
+            stage_label=CUSTOM_STAGE_LABELS["starting"],
+            object_ids=req["object_ids"],
+            rescore_only=req["rescore_only"],
+            started_at=time.time(),
+        )
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, args=(req,), name="findex-custom-objects", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> Dict[str, Any]:
+        with self._lock:
+            self._pending = None
+            if self._state["running"]:
+                self._state["stage"] = "stopping"
+                self._state["stage_label"] = CUSTOM_STAGE_LABELS["stopping"]
+        self._stop.set()
+        return self.status()
+
+    def shutdown(self, timeout: float = 20.0) -> None:
+        self.stop()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+    def _on_progress(self, ev: Dict[str, Any]) -> None:
+        stage = str(ev.get("stage") or "")
+        with self._lock:
+            if self._stop.is_set():
+                return
+            if stage in CUSTOM_STAGE_LABELS:
+                self._state["stage"] = stage
+                self._state["stage_label"] = CUSTOM_STAGE_LABELS[stage]
+            for k in ("done", "total", "candidates"):
+                if k in ev:
+                    self._state[k] = int(ev[k] or 0)
+
+    def _run(self, req: Dict[str, Any]) -> None:
+        try:
+            res = self.engine.scan(
+                object_ids=req["object_ids"] or None,
+                thorough=req["thorough"],
+                rescore_only=req["rescore_only"],
+                progress=self._on_progress,
+                stop_event=self._stop,
+            )
+            final = "stopped" if res.get("interrupted") else "done"
+            with self._lock:
+                self._state.update(stage=final, stage_label=CUSTOM_STAGE_LABELS[final], result=res)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Hledání vlastních předmětů selhalo")
+            with self._lock:
+                self._state.update(stage="error", stage_label=CUSTOM_STAGE_LABELS["error"], error=str(exc))
+        finally:
+            with self._lock:
+                self._state["running"] = False
+                self._state["finished_at"] = time.time()
+                if self._state["started_at"]:
+                    self._state["elapsed_sec"] = round(time.time() - self._state["started_at"], 1)
+                nxt, self._pending = self._pending, None
+                if nxt is not None and not self._stop.is_set():
+                    blocked = self.blocker() if self.blocker is not None else None
+                    if not blocked:
+                        self._launch(nxt)

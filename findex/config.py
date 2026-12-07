@@ -140,6 +140,14 @@ class FindexConfig:
         return self.data_path / "face_embeddings.f16"
 
     @property
+    def region_vectors_path(self) -> Path:
+        return self.data_path / "region_embeddings.f16"
+
+    @property
+    def custom_objects_dir(self) -> Path:
+        return self.data_path / "custom_objects"
+
+    @property
     def models_cache_path(self) -> Path:
         return self._resolve_local_path(self.models_cache_dir)
 
@@ -153,6 +161,7 @@ class FindexConfig:
             self.data_path,
             self.thumbs_dir,
             self.faces_dir,
+            self.custom_objects_dir,
             self.models_cache_path,
         ):
             directory.mkdir(parents=True, exist_ok=True)

@@ -24,6 +24,13 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tupl
 
 SCHEMA_VERSION = 1
 
+# Shoda vlastního předmětu je „aktivní“ (hledatelná), když ji uživatel potvrdil,
+# nebo ji model našel s jistotou nad automatickým prahem a uživatel ji neodmítl.
+# Očekává aliasy ``cm`` (custom_object_matches) a ``o`` (custom_objects).
+ACTIVE_MATCH_SQL = (
+    "(cm.decision = 'confirmed' OR (cm.decision IS NULL AND o.thr_auto IS NOT NULL AND cm.score >= o.thr_auto))"
+)
+
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -162,6 +169,89 @@ CREATE TABLE IF NOT EXISTS duplicate_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_dupi_media ON duplicate_items(media_id);
+
+-- Vlastní předměty naučené uživatelem („tohle je moje raketa“)
+CREATE TABLE IF NOT EXISTS custom_objects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    created_at TEXT NOT NULL,
+    sensitivity INTEGER NOT NULL DEFAULT 0,
+    bg_median REAL,
+    bg_mad REAL,
+    loo_score REAL,
+    thr_auto REAL,
+    thr_review REAL,
+    last_scan_at TEXT,
+    scanned_units INTEGER NOT NULL DEFAULT 0,
+    needs_scan INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS custom_object_examples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    object_id INTEGER NOT NULL REFERENCES custom_objects(id) ON DELETE CASCADE,
+    media_id INTEGER REFERENCES media_files(id) ON DELETE SET NULL,
+    frame_id INTEGER REFERENCES video_frames(id) ON DELETE SET NULL,
+    timestamp_sec REAL,
+    bbox_json TEXT NOT NULL,
+    is_negative INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'manual',
+    seen_as TEXT NOT NULL DEFAULT '',
+    aspect REAL,
+    crop_rel_path TEXT,
+    model_name TEXT NOT NULL DEFAULT '',
+    vectors BLOB,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_coex_object ON custom_object_examples(object_id, is_negative);
+
+CREATE TABLE IF NOT EXISTS custom_object_matches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    object_id INTEGER NOT NULL REFERENCES custom_objects(id) ON DELETE CASCADE,
+    unit_key TEXT NOT NULL,
+    media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    frame_id INTEGER REFERENCES video_frames(id) ON DELETE CASCADE,
+    timestamp_sec REAL,
+    end_timestamp_sec REAL,
+    bbox_json TEXT NOT NULL DEFAULT '[]',
+    score REAL NOT NULL,
+    decision TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(object_id, unit_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_comatch_obj_score ON custom_object_matches(object_id, score DESC);
+CREATE INDEX IF NOT EXISTS idx_comatch_media ON custom_object_matches(media_id);
+
+-- YOLO detekce, které uživatel opravil (např. „ovladač“ je ve skutečnosti senzor)
+CREATE TABLE IF NOT EXISTS custom_detection_overrides (
+    detection_id INTEGER PRIMARY KEY REFERENCES detections(id) ON DELETE CASCADE,
+    object_id INTEGER NOT NULL REFERENCES custom_objects(id) ON DELETE CASCADE,
+    media_id INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_codo_object ON custom_detection_overrides(object_id);
+
+-- Mezipaměť vektorů výřezů (oblastí) fotek a scén videí pro hledání vlastních předmětů
+CREATE TABLE IF NOT EXISTS region_units (
+    unit_key TEXT PRIMARY KEY,
+    media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    frame_id INTEGER REFERENCES video_frames(id) ON DELETE CASCADE,
+    media_sig TEXT NOT NULL,
+    from_original INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS region_vectors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    unit_key TEXT NOT NULL REFERENCES region_units(unit_key) ON DELETE CASCADE,
+    bbox_json TEXT NOT NULL,
+    embedding_idx INTEGER NOT NULL,
+    -- NULL = společná mřížka; jinak jemné výřezy dohledané pro konkrétní předmět
+    object_id INTEGER REFERENCES custom_objects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_regvec_unit ON region_vectors(unit_key);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
     media_id UNINDEXED,
@@ -544,12 +634,26 @@ class FindexDB:
                 continue
 
             det_rows = conn.execute(
-                "SELECT DISTINCT label_en, label_cs FROM detections WHERE media_id = ?", (mid,)
+                """
+                SELECT DISTINCT label_en, label_cs FROM detections d
+                WHERE d.media_id = ?
+                  AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides o WHERE o.detection_id = d.id)
+                """,
+                (mid,),
             ).fetchall()
             objects_tokens: List[str] = []
             for dr in det_rows:
                 objects_tokens.append(str(dr["label_cs"]))
                 objects_tokens.append(str(dr["label_en"]))
+            for cr in conn.execute(
+                f"""
+                SELECT DISTINCT o.name FROM custom_object_matches cm
+                JOIN custom_objects o ON o.id = cm.object_id
+                WHERE cm.media_id = ? AND {ACTIVE_MATCH_SQL}
+                """,
+                (mid,),
+            ).fetchall():
+                objects_tokens.append(str(cr["name"]))
 
             person_rows = conn.execute(
                 """
@@ -808,6 +912,7 @@ class FindexDB:
                 SELECT d.label_en, d.label_cs, COUNT(DISTINCT d.media_id) AS cnt
                 FROM detections d
                 JOIN media_files m ON m.id = d.media_id AND m.status = 'ok'
+                WHERE NOT EXISTS (SELECT 1 FROM custom_detection_overrides co WHERE co.detection_id = d.id)
                 GROUP BY d.label_en, d.label_cs
                 ORDER BY cnt DESC, d.label_cs ASC
                 LIMIT 100
@@ -894,8 +999,9 @@ class FindexDB:
             for r in conn.execute(
                 """
                 SELECT label_en, label_cs, MAX(confidence) AS max_conf, COUNT(*) AS cnt
-                FROM detections
+                FROM detections d
                 WHERE media_id = ?
+                  AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides o WHERE o.detection_id = d.id)
                 GROUP BY label_en, label_cs
                 ORDER BY max_conf DESC, cnt DESC
                 """,
@@ -950,10 +1056,24 @@ class FindexDB:
 
             frame_dets: Dict[int, List[str]] = {}
             for dr in conn.execute(
-                "SELECT frame_id, label_cs FROM detections WHERE media_id = ? AND frame_id IS NOT NULL",
+                """
+                SELECT frame_id, label_cs FROM detections d
+                WHERE media_id = ? AND frame_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides o WHERE o.detection_id = d.id)
+                """,
                 (media_id,),
             ).fetchall():
                 frame_dets.setdefault(int(dr["frame_id"]), []).append(str(dr["label_cs"]))
+            # Vlastní předměty nalezené ve scéně (shoda je vázaná na reprezentativní snímek)
+            for cr in conn.execute(
+                f"""
+                SELECT cm.frame_id, o.name FROM custom_object_matches cm
+                JOIN custom_objects o ON o.id = cm.object_id
+                WHERE cm.media_id = ? AND cm.frame_id IS NOT NULL AND {ACTIVE_MATCH_SQL}
+                """,
+                (media_id,),
+            ).fetchall():
+                frame_dets.setdefault(int(cr["frame_id"]), []).append(str(cr["name"]))
 
             frame_persons: Dict[int, List[str]] = {}
             for pr in conn.execute(
@@ -1079,8 +1199,14 @@ class FindexDB:
                 m.id, m.rel_path, m.media_type, m.file_size, m.width, m.height,
                 m.duration_sec, m.taken_at, m.camera_model, m.city, m.country, m.ocr_text,
                 (
-                    SELECT GROUP_CONCAT(DISTINCT d.label_cs)
-                    FROM detections d WHERE d.media_id = m.id
+                    SELECT GROUP_CONCAT(DISTINCT lbl) FROM (
+                        SELECT d.label_cs AS lbl FROM detections d WHERE d.media_id = m.id
+                          AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides co WHERE co.detection_id = d.id)
+                        UNION
+                        SELECT o.name FROM custom_object_matches cm JOIN custom_objects o ON o.id = cm.object_id
+                        WHERE cm.media_id = m.id AND (cm.decision = 'confirmed' OR (cm.decision IS NULL
+                              AND o.thr_auto IS NOT NULL AND cm.score >= o.thr_auto))
+                    )
                 ) AS objects_csv,
                 (
                     SELECT GROUP_CONCAT(DISTINCT p.name)
