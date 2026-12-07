@@ -38,6 +38,7 @@ from findex.duplicates import (
 )
 from findex.env_check import get_gpu_vram_info
 from findex.faces import cluster_faces
+from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
 from findex.search import SearchEngine, SearchQuery
 from findex.vectors import VectorStore
 
@@ -49,6 +50,10 @@ class ArchiveConfigUpdate(BaseModel):
     archive_volume_label: str = ""
     archive_marker_file: str = ""
     archive_subpath: str = ""
+
+
+class PickFolderRequest(BaseModel):
+    initial_dir: str = ""
 
 
 class PersonUpdateRequest(BaseModel):
@@ -209,6 +214,17 @@ def create_app(
                 "archive_subpath": cfg.archive_subpath,
             },
         }
+
+    @app.post("/api/config/pick-folder")
+    def api_pick_folder(payload: PickFolderRequest) -> Dict[str, Any]:
+        """Otevře nativní dialog výběru složky (Průzkumník) na počítači, kde Findex běží."""
+        try:
+            path = pick_folder(payload.initial_dir or cfg.archive_root)
+        except FolderPickerError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        if not path:
+            return {"selected": False}
+        return {"selected": True, **describe_picked_folder(path)}
 
     # --- Vyhledávání, fasety a Lightbox detail ---
 

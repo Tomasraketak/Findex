@@ -157,8 +157,10 @@
       } else {
         pill.classList.remove("connected");
         pill.classList.add("disconnected");
-        txt.textContent = "HDD odpojen (offline)";
-        pill.title = data.archive.message;
+        const c = data.config || {};
+        const configured = Boolean(c.archive_root || c.archive_volume_label || c.archive_marker_file);
+        txt.textContent = configured ? "HDD odpojen (offline)" : "Vybrat archiv…";
+        pill.title = configured ? data.archive.message : "Klikněte a vyberte složku nebo disk s fotkami";
       }
     } catch (e) {
       showToast(`Chyba načtení stavu: ${e.message}`, "err");
@@ -920,10 +922,62 @@
     $("#cfg-volume-label").value = cfg.archive_volume_label || "";
     $("#cfg-subpath").value = cfg.archive_subpath || "";
     $("#cfg-marker-file").value = cfg.archive_marker_file || "";
+    updatePickedPath();
     const arch = (state.status && state.status.archive) || {};
     $("#cfg-status-box").textContent = arch.message || "–";
     $("#cfg-status-box").classList.toggle("ok", Boolean(arch.connected));
     $("#settings-modal").classList.remove("hidden");
+  }
+
+  function updatePickedPath() {
+    const root = $("#cfg-archive-root").value.trim();
+    const label = $("#cfg-volume-label").value.trim();
+    $("#cfg-picked-path").textContent = root
+      ? root + (label ? `  ·  svazek „${label}“` : "")
+      : "Zatím nevybráno — klikněte a vyberte složku nebo disk";
+  }
+
+  async function saveArchiveConfig() {
+    const res = await apiJson("/api/config/archive", {
+      method: "POST",
+      body: JSON.stringify({
+        archive_root: $("#cfg-archive-root").value,
+        archive_volume_label: $("#cfg-volume-label").value,
+        archive_subpath: $("#cfg-subpath").value,
+        archive_marker_file: $("#cfg-marker-file").value,
+      }),
+    });
+    $("#cfg-status-box").textContent = res.archive.message;
+    $("#cfg-status-box").classList.toggle("ok", Boolean(res.archive.connected));
+    await loadStatus();
+    showToast(res.archive.connected ? "Archiv nalezen a uložen" : "Nastavení uloženo (HDD momentálně odpojen)");
+    return res;
+  }
+
+  async function pickArchiveFolder(btn) {
+    await withBusy(btn, async () => {
+      $("#cfg-picked-path").textContent = "Otevírám Průzkumník… (okno se může objevit za prohlížečem)";
+      try {
+        const res = await apiJson("/api/config/pick-folder", {
+          method: "POST",
+          body: JSON.stringify({ initial_dir: $("#cfg-archive-root").value }),
+        });
+        if (!res.selected) {
+          updatePickedPath();
+          return;
+        }
+        $("#cfg-archive-root").value = res.path;
+        // Název svazku + podsložka: Findex disk najde i pod jiným písmenem jednotky.
+        $("#cfg-volume-label").value = res.volume_label || "";
+        $("#cfg-subpath").value = res.subpath || "";
+        updatePickedPath();
+        await saveArchiveConfig();
+      } catch (err) {
+        updatePickedPath();
+        $("#cfg-advanced").open = true;
+        showToast(`${err.message} — zadejte cestu ručně v Pokročilém nastavení.`, "err");
+      }
+    });
   }
 
   // --- Inicializace a události ---
@@ -1149,22 +1203,13 @@
     const closeSettings = () => $("#settings-modal").classList.add("hidden");
     $("#settings-close").addEventListener("click", closeSettings);
     $("#settings-cancel").addEventListener("click", closeSettings);
+    $("#btn-pick-folder").addEventListener("click", (e) => pickArchiveFolder(e.currentTarget));
+    $("#cfg-archive-root").addEventListener("input", updatePickedPath);
+    $("#cfg-volume-label").addEventListener("input", updatePickedPath);
     $("#settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        const res = await apiJson("/api/config/archive", {
-          method: "POST",
-          body: JSON.stringify({
-            archive_root: $("#cfg-archive-root").value,
-            archive_volume_label: $("#cfg-volume-label").value,
-            archive_subpath: $("#cfg-subpath").value,
-            archive_marker_file: $("#cfg-marker-file").value,
-          }),
-        });
-        $("#cfg-status-box").textContent = res.archive.message;
-        $("#cfg-status-box").classList.toggle("ok", Boolean(res.archive.connected));
-        await loadStatus();
-        showToast(res.archive.connected ? "HDD nalezen a uložen" : "Nastavení uloženo (HDD momentálně odpojen)");
+        await saveArchiveConfig();
       } catch (err) {
         showToast(err.message, "err");
       }
@@ -1174,6 +1219,11 @@
   async function init() {
     bindEvents();
     await Promise.all([loadStatus(), loadFacets()]);
+    // První spuštění: archiv ještě není nastavený a nic není zaindexováno → rovnou nabídnout výběr složky.
+    const st = state.status;
+    if (st && !st.config.archive_root && !st.config.archive_volume_label && !st.stats.total_files) {
+      openSettingsModal();
+    }
     await runSearch(true);
   }
 
