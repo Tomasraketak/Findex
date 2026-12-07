@@ -18,7 +18,7 @@ import numpy as np
 
 from findex.coco_cz import match_query_to_coco_labels, strip_diacritics
 from findex.config import FindexConfig
-from findex.db import FindexDB, build_safe_fts_query, format_bytes_human, format_time_mmss
+from findex.db import ACTIVE_MATCH_SQL, FindexDB, build_safe_fts_query, format_bytes_human, format_time_mmss
 from findex.vectors import VectorStore
 from findex.vision import VisionPipeline
 
@@ -35,6 +35,7 @@ class SearchQuery:
     location: Optional[str] = None
     objects: List[str] = field(default_factory=list)
     person_ids: List[int] = field(default_factory=list)
+    custom_object_ids: List[int] = field(default_factory=list)
     folder: Optional[str] = None
     sort: str = "relevance"  # "relevance" | "newest" | "oldest" | "largest"
     limit: int = 60
@@ -201,6 +202,7 @@ class SearchEngine:
                     SELECT 1 FROM detections d
                     WHERE d.media_id = m.id
                       AND (LOWER(d.label_en) = ? OR LOWER(d.label_cs) = ?)
+                      AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides co WHERE co.detection_id = d.id)
                 )
                 """
             )
@@ -214,6 +216,19 @@ class SearchEngine:
             )
             params.append(pid)
 
+        # Filtr podle vlastních (uživatelem naučených) předmětů
+        clean_coids = sorted({int(c) for c in sq.custom_object_ids})
+        for coid in clean_coids:
+            clauses.append(
+                f"""
+                EXISTS (
+                    SELECT 1 FROM custom_object_matches cm JOIN custom_objects o ON o.id = cm.object_id
+                    WHERE cm.media_id = m.id AND cm.object_id = ? AND {ACTIVE_MATCH_SQL}
+                )
+                """
+            )
+            params.append(coid)
+
         where_sql = " AND ".join(clauses)
         rows = conn.execute(
             f"SELECT m.id FROM media_files m WHERE {where_sql}", tuple(params)
@@ -223,6 +238,9 @@ class SearchEngine:
         # Pokud uživatel filtruje podle osoby nebo objektu a neexistuje sémantický dotaz,
         # posbírat 1FPS časové výskyty videí pro zobrazení přesného časového úseku!
         filter_video_hits: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        if media_ids and clean_coids:
+            for mid, hits in self._custom_object_video_hits(clean_coids, set(media_ids)).items():
+                filter_video_hits[mid].extend(hits)
         if media_ids and (clean_objects or clean_pids):
             ph_m = ",".join("?" for _ in media_ids)
             if clean_pids:
@@ -257,6 +275,7 @@ class SearchEngine:
                     WHERE d.media_id IN ({ph_m})
                       AND d.timestamp_sec IS NOT NULL
                       AND (LOWER(d.label_en) IN ({ph_o}) OR LOWER(d.label_cs) IN ({ph_o}))
+                      AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides co WHERE co.detection_id = d.id)
                     GROUP BY d.media_id, d.timestamp_sec
                     """,
                     tuple(media_ids) + tuple(clean_objects) + tuple(clean_objects),
@@ -271,6 +290,46 @@ class SearchEngine:
                     )
 
         return media_ids, filter_video_hits
+
+    def _custom_object_video_hits(self, object_ids: Sequence[int], allowed: set) -> Dict[int, List[Dict[str, Any]]]:
+        conn = self.db._get_conn()
+        out: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        if not object_ids:
+            return out
+        ph = ",".join("?" for _ in object_ids)
+        for r in conn.execute(
+            f"""
+            SELECT cm.media_id, cm.timestamp_sec, cm.end_timestamp_sec, cm.score, vf.thumb_rel_path
+            FROM custom_object_matches cm
+            JOIN custom_objects o ON o.id = cm.object_id
+            LEFT JOIN video_frames vf ON vf.id = cm.frame_id
+            WHERE cm.object_id IN ({ph}) AND cm.timestamp_sec IS NOT NULL AND {ACTIVE_MATCH_SQL}
+            """,
+            tuple(object_ids),
+        ).fetchall():
+            mid = int(r["media_id"])
+            if mid not in allowed:
+                continue
+            start = float(r["timestamp_sec"])
+            end = float(r["end_timestamp_sec"] if r["end_timestamp_sec"] is not None else start)
+            # Shoda platí pro celou scénu — rozepsat po sekundách, aby šla správně seskupit
+            t = start
+            while t <= end + 1e-6:
+                out[mid].append({"timestamp_sec": round(t, 3), "thumb_rel_path": r["thumb_rel_path"], "score": 0.92})
+                t += 1.0
+        return out
+
+    def matching_custom_objects(self, query_text: str) -> List[int]:
+        """ID vlastních předmětů, jejichž název odpovídá dotazu (celá slova, bez diakritiky)."""
+        q_words = strip_diacritics(query_text).split()
+        if not q_words:
+            return []
+        rows = self.db._get_conn().execute("SELECT id, name FROM custom_objects").fetchall()
+        return [
+            int(r["id"])
+            for r in rows
+            if _person_name_matches(strip_diacritics(str(r["name"])).split(), q_words)
+        ]
 
     def search(self, sq: SearchQuery) -> Dict[str, Any]:
         """Provede hybridní, vizuální nebo OCR vyhledávání a vrátí stránkované výsledky pro UI/CLI."""
@@ -368,6 +427,7 @@ class SearchEngine:
                         FROM detections d
                         LEFT JOIN video_frames vf ON vf.id = d.frame_id
                         WHERE d.label_en IN ({ph_o})
+                          AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides o WHERE o.detection_id = d.id)
                         GROUP BY d.media_id, d.timestamp_sec
                         """,
                         tuple(matched_coco),
@@ -387,6 +447,25 @@ class SearchEngine:
                                     "score": boost,
                                 }
                             )
+
+                # Vlastní předměty podle názvu („raketa“, „trisense“)
+                co_ids = self.matching_custom_objects(query_text)
+                if co_ids:
+                    ph_c = ",".join("?" for _ in co_ids)
+                    for cr in conn.execute(
+                        f"""
+                        SELECT DISTINCT cm.media_id FROM custom_object_matches cm
+                        JOIN custom_objects o ON o.id = cm.object_id
+                        WHERE cm.object_id IN ({ph_c}) AND {ACTIVE_MATCH_SQL}
+                        """,
+                        tuple(co_ids),
+                    ).fetchall():
+                        mid = int(cr["media_id"])
+                        if mid in cand_set:
+                            scores[mid] = max(scores.get(mid, 0.0), 0.93)
+                            match_reasons[mid].add("Můj předmět")
+                    for mid, hits in self._custom_object_video_hits(co_ids, cand_set).items():
+                        video_hits[mid].extend(hits)
 
                 # Shoda na jméno osoby (diakriticky tolerantní)
                 # Jen pojmenované osoby a shoda po celých slovech (dotaz „a“ nebo „osoba“

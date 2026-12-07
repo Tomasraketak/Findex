@@ -29,6 +29,9 @@
     <symbol id="i-folder" viewBox="0 0 20 20"><path d="M2.5 5.5A1.5 1.5 0 014 4h3.6l1.8 2H16a1.5 1.5 0 011.5 1.5v7A1.5 1.5 0 0116 16H4a1.5 1.5 0 01-1.5-1.5z"/></symbol>
     <symbol id="i-scan" viewBox="0 0 20 20"><path d="M3 7V4.5A1.5 1.5 0 014.5 3H7M13 3h2.5A1.5 1.5 0 0117 4.5V7M17 13v2.5a1.5 1.5 0 01-1.5 1.5H13M7 17H4.5A1.5 1.5 0 013 15.5V13"/><path d="M6.5 10h7"/></symbol>
     <symbol id="i-stop" viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="1.5"/></symbol>
+    <symbol id="i-tag" viewBox="0 0 20 20"><path d="M3 3.5h6.2l7.8 7.8-5.7 5.7-7.8-7.8z"/><circle cx="6.8" cy="7.2" r="1.2"/></symbol>
+    <symbol id="i-target" viewBox="0 0 20 20"><path d="M3 6.5V4.5A1.5 1.5 0 014.5 3h2M13.5 3h2A1.5 1.5 0 0117 4.5v2M17 13.5v2a1.5 1.5 0 01-1.5 1.5h-2M6.5 17h-2A1.5 1.5 0 013 15.5v-2"/><rect x="7" y="7" width="6" height="6" rx="1"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 20 20"><path d="M4 6h12M8 6V4.5h4V6M5.5 6l.8 10h7.4l.8-10"/></symbol>
     <symbol id="i-hdd" viewBox="0 0 20 20"><rect x="2.5" y="5" width="15" height="10" rx="2"/><path d="M5.5 12h5"/><circle cx="14" cy="12" r=".6"/></symbol>
   </svg>
   <!-- Horní lišta -->
@@ -53,6 +56,11 @@
           <svg class="icon"><use href="#i-users"/></svg>
           <span>Lidé</span>
           <span class="nav-badge" id="nav-people-count">0</span>
+        </button>
+        <button class="nav-tab" data-tab="objects">
+          <svg class="icon"><use href="#i-tag"/></svg>
+          <span>Moje předměty</span>
+          <span class="nav-badge" id="nav-objects-count">0</span>
         </button>
         <button class="nav-tab" data-tab="duplicates">
           <svg class="icon"><use href="#i-copy"/></svg>
@@ -133,6 +141,14 @@
           </div>
         </div>
 
+        <div class="filter-group hidden" id="sidebar-custom-group">
+          <div class="filter-label-row">
+            <label class="filter-label">Moje předměty</label>
+            <span class="muted-xs">naučené vámi</span>
+          </div>
+          <div class="object-chips" id="sidebar-custom-objects"></div>
+        </div>
+
         <div class="filter-group">
           <div class="filter-label-row">
             <label class="filter-label">Předměty / Štítky</label>
@@ -208,6 +224,89 @@
         <div class="load-more-wrap hidden" id="load-more-wrap">
           <button class="btn-secondary" id="btn-load-more">Načíst další výsledky</button>
         </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ZÁLOŽKA: MOJE PŘEDMĚTY -->
+  <main class="view" id="view-objects">
+    <div class="page-container">
+      <div class="page-header">
+        <div>
+          <span class="kicker">Naučené z vašich označení · offline</span>
+          <h1>Moje předměty</h1>
+          <p class="subtitle">Otevřete fotku nebo video, klikněte na <strong>Označit předmět</strong> a tažením vyberte věc
+            (třeba senzor, který AI považuje za ovladač). Findex ji pak najde i na dalších fotkách a ve videích.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn-secondary" id="btn-co-rescan" title="Znovu prohledat archiv pro všechny předměty"><svg class="icon"><use href="#i-refresh"/></svg>Prohledat znovu</button>
+        </div>
+      </div>
+
+      <div class="co-job hidden" id="co-job" aria-live="polite">
+        <div class="co-job-row">
+          <span class="co-job-dot"></span>
+          <strong id="co-job-label">Hledám…</strong>
+          <span class="muted-xs" id="co-job-count"></span>
+          <button class="btn-ghost btn-xs" id="co-job-stop"><svg class="icon"><use href="#i-stop"/></svg>Zastavit</button>
+        </div>
+        <div class="progress-track" id="co-job-track"><span class="progress-fill" id="co-job-fill"></span></div>
+      </div>
+
+      <div class="co-empty hidden" id="co-empty">
+        <div class="co-empty-art"><svg class="icon"><use href="#i-target"/></svg></div>
+        <h3>Zatím nemáte žádný vlastní předmět</h3>
+        <ol class="co-steps">
+          <li>V galerii otevřete fotku, kde je věc dobře vidět.</li>
+          <li>Klikněte na <strong>Označit předmět</strong> a myší ji orámujte — nebo klikněte na rámeček, který AI pojmenovala špatně.</li>
+          <li>Napište, co to je („Voltino TriSense senzor“, „Moje raketa“). Findex ji začne hledat v celém archivu.</li>
+          <li>Tady pak potvrďte nebo odmítněte návrhy — s každým rozhodnutím je hledání přesnější.</li>
+        </ol>
+      </div>
+
+      <div class="co-grid" id="co-grid"></div>
+
+      <!-- Detail předmětu -->
+      <section class="co-detail hidden" id="co-detail">
+        <div class="co-detail-head">
+          <button class="btn-ghost" id="co-back"><svg class="icon"><use href="#i-left"/></svg>Všechny předměty</button>
+          <div class="co-detail-title">
+            <h2 id="co-detail-name">–</h2>
+            <span class="muted-sm" id="co-detail-sub"></span>
+          </div>
+          <div class="co-detail-actions">
+            <button class="btn-secondary" id="co-show-gallery"><svg class="icon"><use href="#i-gallery"/></svg>Zobrazit v galerii</button>
+            <button class="btn-ghost" id="co-rename">Přejmenovat</button>
+            <button class="btn-ghost" id="co-thorough" title="Projde úplně všechny fotky a scény videí (pomalejší)">Hledat důkladně</button>
+            <button class="btn-ghost danger" id="co-delete"><svg class="icon"><use href="#i-trash"/></svg>Smazat</button>
+          </div>
+        </div>
+
+        <div class="co-detail-body">
+          <div class="co-panel">
+            <h4>Příklady, ze kterých se učí</h4>
+            <div class="co-examples" id="co-examples"></div>
+            <p class="muted-xs" id="co-mistaken"></p>
+          </div>
+          <div class="co-panel">
+            <h4>Citlivost</h4>
+            <div class="co-sens">
+              <span class="muted-xs">Přísnější</span>
+              <input type="range" min="-2" max="2" step="1" id="co-sens" aria-label="Citlivost hledání" />
+              <span class="muted-xs">Najde víc</span>
+            </div>
+            <p class="muted-xs">Přísnější = méně omylů, ale může něco minout. Změna se projeví okamžitě.</p>
+          </div>
+        </div>
+
+        <div class="segmented co-tabs" id="co-tabs" role="tablist">
+          <button class="seg-btn active" data-status="review">Ke kontrole <span class="chip-count" id="co-count-review">0</span></button>
+          <button class="seg-btn" data-status="found">Nalezeno <span class="chip-count" id="co-count-found">0</span></button>
+          <button class="seg-btn" data-status="rejected">Odmítnuto <span class="chip-count" id="co-count-rejected">0</span></button>
+        </div>
+        <p class="muted-xs co-tab-hint" id="co-tab-hint"></p>
+        <div class="co-matches" id="co-matches"></div>
+        <div class="load-more-wrap hidden" id="co-more-row"><button class="btn-secondary" id="co-more">Načíst další</button></div>
       </section>
     </div>
   </main>
@@ -314,6 +413,13 @@
       <button class="lb-nav lb-next" id="lb-next" title="Další (→)" aria-label="Další"><svg class="icon"><use href="#i-right"/></svg></button>
 
       <div class="lb-stage" id="lb-stage"></div>
+      <div class="lb-toolbar" id="lb-toolbar">
+        <button type="button" class="lb-tool-btn" id="lb-mark-btn" title="Označit předmět na fotce (M)">
+          <svg class="icon"><use href="#i-target"/></svg><span>Označit předmět</span>
+        </button>
+        <span class="lb-mark-hint hidden" id="lb-mark-hint">Táhnutím orámujte předmět, nebo klikněte na rámeček AI · Esc zruší</span>
+      </div>
+      <datalist id="co-names"></datalist>
 
       <aside class="lb-sidebar">
         <div class="lb-header">
@@ -334,6 +440,11 @@
           <section class="lb-section hidden" id="lb-persons-section">
             <h4>Rozpoznané osoby</h4>
             <div class="lb-person-list" id="lb-persons"></div>
+          </section>
+
+          <section class="lb-section hidden" id="lb-custom-section">
+            <h4>Moje předměty</h4>
+            <div class="lb-tag-list" id="lb-custom"></div>
           </section>
 
           <section class="lb-section hidden" id="lb-objects-section">
