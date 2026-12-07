@@ -1010,7 +1010,11 @@
     return Math.min(1, done / units);
   }
 
+  let lastIndexStatus = null;
+
   function renderIndexStatus(st) {
+    lastIndexStatus = st;
+    if (hardwareInfo && st.running && st.accel) renderAccel(st);
     const running = Boolean(st.running);
     const finished = !running && ["done", "stopped", "error"].includes(st.stage);
     const indeterminate = running && ["starting", "scanning"].includes(st.stage);
@@ -1113,6 +1117,83 @@
     }
   }
 
+  // --- GPU akcelerace: na čem indexace poběží ---
+  const ACCEL_MODELS = [
+    ["siglip", "Popis scény"],
+    ["yolo", "Předměty"],
+    ["faces", "Obličeje"],
+    ["ocr", "Text (OCR)"],
+  ];
+  let hardwareInfo = null;
+
+  async function loadHardware(refresh = false) {
+    const panel = $("#accel-panel");
+    panel.classList.remove("hidden");
+    if (!hardwareInfo || refresh) {
+      $("#accel-title").textContent = "Kontroluji grafickou kartu…";
+      try {
+        hardwareInfo = await apiJson(`/api/hardware${refresh ? "?refresh=1" : ""}`);
+      } catch (e) {
+        hardwareInfo = null;
+        panel.classList.add("hidden");
+        return;
+      }
+    }
+    renderAccel(lastIndexStatus);
+  }
+
+  function renderAccel(st) {
+    const hw = hardwareInfo;
+    const panel = $("#accel-panel");
+    if (!hw || hw.mock) {
+      panel.classList.add("hidden");
+      return;
+    }
+    // Za běhu skutečný stav modelů z indexace, jinak odhad z kontroly prostředí
+    const live = st && st.running && st.accel;
+    const torchDev = hw.torch_cuda ? "cuda" : "cpu";
+    const ortDev = hw.ort_cuda ? "cuda" : "cpu";
+    const accel = live || { siglip: torchDev, yolo: torchDev, faces: ortDev, ocr: ortDev };
+    const devices = Object.values(accel).filter((d) => d === "cuda" || d === "cpu");
+    const anyCpu = devices.includes("cpu") || (!live && (hw.problems || []).length > 0);
+    panel.classList.toggle("ok", !anyCpu);
+    panel.classList.toggle("warn", anyCpu);
+
+    const gpu = hw.gpu_name ? `${hw.gpu_name}${hw.vram_total_gb ? ` · ${hw.vram_total_gb} GB` : ""}` : "";
+    $("#accel-title").textContent = !anyCpu
+      ? `Indexace běží na grafické kartě${gpu ? " — " + gpu : ""}`
+      : (gpu ? `${gpu} — část AI běží jen na procesoru` : "Grafická karta se nevyužívá — AI běží na procesoru");
+
+    const models = $("#accel-models");
+    models.replaceChildren();
+    if (accel) {
+      for (const [key, label] of ACCEL_MODELS) {
+        const dev = accel[key];
+        if (dev !== "cuda" && dev !== "cpu") continue;
+        const li = document.createElement("li");
+        li.className = dev === "cuda" ? "gpu" : "cpu";
+        li.append(`${label} `);
+        const b = document.createElement("b");
+        b.textContent = dev === "cuda" ? "GPU" : "CPU";
+        li.append(b);
+        models.append(li);
+      }
+    }
+
+    const probs = $("#accel-problems");
+    probs.replaceChildren();
+    if (anyCpu) {
+      for (const p of hw.problems || []) {
+        const li = document.createElement("li");
+        li.textContent = p;
+        probs.append(li);
+      }
+    }
+    const fix = $("#accel-fix");
+    fix.textContent = anyCpu && hw.fix_hint ? hw.fix_hint : "";
+    fix.classList.toggle("hidden", !(anyCpu && hw.fix_hint));
+  }
+
   function openIndexModal() {
     const arch = (state.status && state.status.archive) || {};
     const cfg = (state.status && state.status.config) || {};
@@ -1122,6 +1203,7 @@
     $("#index-start").disabled = false;
     $("#index-modal").classList.remove("hidden");
     pollIndexStatus();
+    loadHardware();
   }
 
   async function startIndexing(btn) {
@@ -1392,6 +1474,7 @@
     $("#btn-empty-pick").addEventListener("click", openSettingsModal);
     $("#index-close").addEventListener("click", closeIndexModal);
     $("#index-cancel").addEventListener("click", closeIndexModal);
+    $("#accel-refresh").addEventListener("click", () => loadHardware(true));
     $("#index-modal").addEventListener("click", (e) => {
       if (e.target.id === "index-modal") closeIndexModal();
     });

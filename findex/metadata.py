@@ -9,6 +9,7 @@ import datetime
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -23,6 +24,8 @@ from PIL import ExifTags, Image, ImageOps
 
 from findex.coco_cz import country_name_cz
 from findex.env_check import CREATE_NO_WINDOW, find_ffmpeg_executable, find_ffprobe_executable
+
+logger = logging.getLogger(__name__)
 
 # Registrace HEIC/HEIF/AVIF dekodéru v Pillow (iPhone fotky apod.)
 try:
@@ -633,22 +636,101 @@ def save_webp_thumbnail(
 
 class OcrEngine:
     """
-    CPU RapidOCR (``rapidocr-onnxruntime``) pro extrakci textu z fotek a klíčových snímků videí.
-    Používá izolovanou instanci ``RapidOCR`` na každém pracovním vlákně (``threading.local``)
-    s omezeným počtem ORT vláken, takže běží bezpečně a paralelně na AMD Ryzen 7 9700X
-    bez jakékoli spotřeby GPU VRAM.
+    RapidOCR (``rapidocr-onnxruntime``) pro extrakci textu z fotek a klíčových snímků videí.
+
+    * Je-li k dispozici ``onnxruntime-gpu`` s funkčním CUDA, běží OCR na grafické kartě —
+      jediná sdílená instance (VRAM se neplýtvá kopiemi pro každé vlákno), volání se
+      serializují zámkem, což je na GPU stejně rychlejší než souběh.
+    * Jinak izolovaná CPU instance na každém pracovním vlákně (``threading.local``)
+      s omezeným počtem ORT vláken.
     """
 
-    def __init__(self, min_confidence: float = 0.50, max_side: int = 1600) -> None:
+    def __init__(self, min_confidence: float = 0.50, max_side: int = 1600, use_gpu: bool = True) -> None:
         self.min_confidence = min_confidence
         self.max_side = max_side
+        self.use_gpu = use_gpu
         self._local = threading.local()
         self._init_lock = threading.Lock()
+        self._gpu_lock = threading.Lock()
+        self._gpu_engine: Any = None
         self._available: Optional[bool] = None
+        self.active_device = "cpu"
+        self._mode: Optional[str] = None  # "gpu" | "cpu"
+
+    @staticmethod
+    def _patch_rapidocr_for_gpu() -> None:
+        """RapidOCR volí cudnn_conv_algo_search=EXHAUSTIVE — u proměnlivých velikostí obrázků
+        to znamená minuty ladění pro každý nový tvar. HEURISTIC je okamžitý a skoro stejně rychlý."""
+        try:
+            from rapidocr_onnxruntime.utils import infer_engine  # type: ignore
+        except Exception:
+            return
+        if getattr(infer_engine, "_findex_patched", False):
+            return
+        orig = getattr(infer_engine, "InferenceSession", None)
+        if orig is None:
+            return
+
+        def _session(path_or_bytes: Any, sess_options: Any = None, providers: Any = None, **kw: Any) -> Any:
+            if providers:
+                fixed = []
+                for p in providers:
+                    if isinstance(p, tuple) and p and p[0] == "CUDAExecutionProvider":
+                        opts = dict(p[1] or {})
+                        opts["cudnn_conv_algo_search"] = "HEURISTIC"
+                        fixed.append((p[0], opts))
+                    else:
+                        fixed.append(p)
+                providers = fixed
+            return orig(path_or_bytes, sess_options=sess_options, providers=providers, **kw)
+
+        infer_engine.InferenceSession = _session
+        infer_engine._findex_patched = True
+
+    def _create_gpu_engine(self) -> Any:
+        from .gpu_runtime import ort_cuda_available
+
+        if not self.use_gpu or not ort_cuda_available():
+            return None
+        try:
+            self._patch_rapidocr_for_gpu()
+            from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+            eng = RapidOCR(det_use_cuda=True, cls_use_cuda=True, rec_use_cuda=True)
+        except Exception:
+            logger.warning("RapidOCR na GPU se nepodařilo spustit, OCR poběží na procesoru", exc_info=True)
+            return None
+        # ověření, že session opravdu běží na CUDA
+        try:
+            from .gpu_runtime import session_uses_cuda
+
+            sess = getattr(getattr(eng, "text_det", None), "infer", None)
+            sess = getattr(sess, "session", None)
+            if sess is not None and not session_uses_cuda(sess):
+                logger.warning("RapidOCR: CUDA požadována, ale session běží na CPU")
+                return None
+        except Exception:
+            pass
+        return eng
 
     def _get_thread_engine(self) -> Any:
         if self._available is False:
             return None
+        if self._mode is None:
+            with self._init_lock:
+                if self._mode is None:
+                    try:
+                        from rapidocr_onnxruntime import RapidOCR  # type: ignore  # noqa: F401
+                    except Exception:
+                        self._available = False
+                        return None
+                    self._gpu_engine = self._create_gpu_engine()
+                    self._mode = "gpu" if self._gpu_engine is not None else "cpu"
+                    self.active_device = "cuda" if self._mode == "gpu" else "cpu"
+                    self._available = True
+                    logger.info("OCR běží na: %s", "GPU (CUDA)" if self._mode == "gpu" else "procesoru")
+        if self._mode == "gpu":
+            return self._gpu_engine
         eng = getattr(self._local, "engine", None)
         if eng is not None:
             return eng
@@ -661,11 +743,16 @@ class OcrEngine:
             except TypeError:
                 eng = RapidOCR()
             self._local.engine = eng
-            self._available = True
             return eng
         except Exception:
             self._available = False
             return None
+
+    def _run(self, eng: Any, arr: Any) -> Any:
+        if self._mode == "gpu":
+            with self._gpu_lock:
+                return eng(arr)
+        return eng(arr)
 
     def extract_text(self, img: Image.Image) -> str:
         eng = self._get_thread_engine()
@@ -677,7 +764,7 @@ class OcrEngine:
                 rgb = rgb.copy()
                 rgb.thumbnail((self.max_side, self.max_side), Image.Resampling.BILINEAR)
             arr = np.asarray(rgb)
-            result, _ = eng(arr)
+            result, _ = self._run(eng, arr)
             if not result:
                 return ""
             lines: List[str] = []

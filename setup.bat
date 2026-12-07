@@ -50,6 +50,10 @@ echo [3/5] Instaluji knihovny Findex (SigLIP 2, YOLO11m, InsightFace, onnxruntim
 ".\.venv\Scripts\pip.exe" install --no-deps -e .
 
 echo.
+echo Kontroluji GPU akceleraci (PyTorch CUDA + onnxruntime-gpu misto CPU onnxruntime)...
+".\.venv\Scripts\python.exe" -m findex.gpu_repair
+
+echo.
 echo [4/5] Generuji ikonu a vytvarim auto-update zastupce "Findex" na Plose...
 ".\.venv\Scripts\python.exe" generate_icon.py
 ".\.venv\Scripts\python.exe" create_shortcut.py

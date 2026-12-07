@@ -53,7 +53,36 @@ def _run_hidden(cmd: list[str], cwd: str, timeout: int = 20) -> subprocess.Compl
     )
 
 
+_DEPS_REINSTALLED = False
+
+
+def _venv_python(app_dir: str = APP_DIR) -> str:
+    if os.name == "nt":
+        venv_py = os.path.join(app_dir, ".venv", "Scripts", "python.exe")
+    else:
+        venv_py = os.path.join(app_dir, ".venv", "bin", "python")
+    return venv_py if os.path.isfile(venv_py) else sys.executable
+
+
+def ensure_gpu_acceleration(py_exec: str, force: bool = False) -> None:
+    """
+    Jednou (a po každé reinstalaci závislostí) zkontroluje a případně opraví GPU akceleraci:
+    PyTorch s CUDA a onnxruntime-gpu místo CPU onnxruntime (který přibalí RapidOCR).
+    Běží viditelně v konzoli spouštěče, aby uživatel viděl průběh stahování.
+    """
+    args = [py_exec, "-m", "findex.gpu_repair"]
+    if not force:
+        args.append("--if-needed")
+    try:
+        code = subprocess.call(args, cwd=APP_DIR, timeout=3600)
+        if code not in (0, 2):
+            _log(f"Oprava GPU skončila kódem {code}")
+    except Exception as exc:
+        _log(f"Oprava GPU selhala: {exc}")
+
+
 def check_and_apply_git_update(app_dir: str = APP_DIR, branch: str = "main") -> Tuple[bool, str]:
+    global _DEPS_REINSTALLED
     if not os.path.isdir(os.path.join(app_dir, ".git")):
         return False, "Lokální instalace bez .git."
     git_exe = shutil.which("git")
@@ -94,6 +123,8 @@ def check_and_apply_git_update(app_dir: str = APP_DIR, branch: str = "main") -> 
             if os.path.isfile(pip_exe):
                 _run_hidden([pip_exe, "install", "-r", req_path], cwd=app_dir, timeout=300)
                 _run_hidden([pip_exe, "install", "--no-deps", "-e", "."], cwd=app_dir, timeout=60)
+                # pip mohl vrátit CPU onnxruntime (závislost RapidOCR) nebo CPU torch z PyPI
+                _DEPS_REINSTALLED = True
 
         icon_path = os.path.join(app_dir, "app_icon.ico")
         if not os.path.isfile(icon_path):
@@ -117,15 +148,8 @@ def main() -> int:
     updated, msg = check_and_apply_git_update(APP_DIR)
     print(f"[Findex] {msg}")
     app_py = os.path.join(APP_DIR, "app.py")
-    py_exec = sys.executable
-    if os.name == "nt":
-        venv_py = os.path.join(APP_DIR, ".venv", "Scripts", "python.exe")
-        if os.path.isfile(venv_py):
-            py_exec = venv_py
-    else:
-        venv_py = os.path.join(APP_DIR, ".venv", "bin", "python")
-        if os.path.isfile(venv_py):
-            py_exec = venv_py
+    py_exec = _venv_python(APP_DIR)
+    ensure_gpu_acceleration(py_exec, force=_DEPS_REINSTALLED)
 
     cmd = [py_exec, app_py] + sys.argv[1:]
     return subprocess.call(cmd, cwd=APP_DIR)

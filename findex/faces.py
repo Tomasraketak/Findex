@@ -73,6 +73,7 @@ class FaceEngine:
         self.mock_ai = mock_ai
         self._app = None
         self._lock = threading.RLock()
+        self.active_device = "cpu"  # skutečné zařízení po načtení: "cuda" | "cpu"
 
     @property
     def is_loaded(self) -> bool:
@@ -80,6 +81,9 @@ class FaceEngine:
 
     def _build_providers(self) -> List[Any]:
         try:
+            from findex.gpu_runtime import prepare_onnxruntime_gpu
+
+            prepare_onnxruntime_gpu()
             import onnxruntime as ort
 
             avail = ort.get_available_providers()
@@ -121,6 +125,15 @@ class FaceEngine:
             ) else -1
             app.prepare(ctx_id=ctx_id, det_size=(640, 640), det_thresh=float(self.config.face_det_threshold))
             self._app = app
+            from findex.gpu_runtime import session_uses_cuda
+
+            sessions = [getattr(m, "session", None) for m in getattr(app, "models", {}).values()]
+            on_gpu = [session_uses_cuda(sess) for sess in sessions if sess is not None]
+            self.active_device = "cuda" if on_gpu and all(on_gpu) else "cpu"
+            if ctx_id == 0 and self.active_device != "cuda":
+                logger.warning(
+                    "InsightFace měl běžet na GPU, ale onnxruntime přešel na CPU (chybí CUDA/cuDNN knihovny)."
+                )
 
     def unload(self) -> None:
         with self._lock:

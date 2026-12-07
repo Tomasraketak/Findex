@@ -112,6 +112,18 @@ class ArchiveIndexer:
         self.stop_event = threading.Event()
         self._error_log_lock = threading.Lock()
 
+    def accel_report(self) -> Dict[str, str]:
+        """Na čem jednotlivé modely skutečně běží ("cuda" / "cpu" / "off" / "mock")."""
+        if self.mock_ai:
+            return {"siglip": "mock", "yolo": "mock", "faces": "mock", "ocr": "mock"}
+        v = self.vision
+        return {
+            "siglip": (v.siglip.device if v.siglip is not None and self.config.enable_siglip else "off"),
+            "yolo": (v.yolo.device if v.yolo is not None and self.config.enable_objects else "off"),
+            "faces": (getattr(self.faces, "active_device", "cpu") if self.config.enable_faces else "off"),
+            "ocr": (self.ocr.active_device if self.ocr is not None else "off"),
+        }
+
     def _emit(self, payload: Dict[str, Any]) -> None:
         """Bezpečně předá průběh (např. webovému UI) — chyba v callbacku nesmí shodit indexaci."""
         if self.progress_callback is None:
