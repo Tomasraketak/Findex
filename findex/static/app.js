@@ -19,6 +19,7 @@
       folder: "",
       objects: [],
       person_ids: [],
+      custom_object_ids: [],
       sort: "relevance",
       limit: 60,
       offset: 0,
@@ -132,6 +133,10 @@
       loadPeople();
     } else if (tabName === "duplicates") {
       loadDuplicates();
+    } else if (tabName === "objects") {
+      renderObjectsView();
+      loadCustomObjects();
+      if (co.current) refreshCoDetail(true);
     }
   }
 
@@ -321,6 +326,14 @@
         runSearch(true);
       });
     }
+    for (const coid of state.search.custom_object_ids) {
+      const o = co.objects.find((x) => x.id === coid);
+      addChip(`Můj předmět: ${o ? o.name : "#" + coid}`, () => {
+        state.search.custom_object_ids = state.search.custom_object_ids.filter((id) => id !== coid);
+        renderSidebarCustomObjects();
+        runSearch(true);
+      });
+    }
     for (const objEn of state.search.objects) {
       const o = (state.facets.objects || []).find((x) => x.label_en === objEn);
       addChip(`Předmět: ${o ? o.label_cs : objEn}`, () => {
@@ -353,6 +366,7 @@
     if (state.search.folder) params.set("folder", state.search.folder);
     if (state.search.objects.length) params.set("objects", state.search.objects.join(","));
     if (state.search.person_ids.length) params.set("person_ids", state.search.person_ids.join(","));
+    if (state.search.custom_object_ids.length) params.set("custom_object_ids", state.search.custom_object_ids.join(","));
     params.set("sort", state.search.sort);
     params.set("limit", String(state.search.limit));
     params.set("offset", String(state.search.offset));
@@ -619,30 +633,7 @@
       personsSec.classList.add("hidden");
     }
 
-    // Objekty
-    const objSec = $("#lb-objects-section");
-    const objEl = $("#lb-objects");
-    if (d.objects && d.objects.length) {
-      objSec.classList.remove("hidden");
-      objEl.innerHTML = "";
-      for (const o of d.objects) {
-        const btn = document.createElement("button");
-        btn.className = "obj-chip";
-        btn.innerHTML = `<span>${escHtml(o.label_cs)}</span><span class="chip-count">${Math.round(o.max_confidence * 100)}%</span>`;
-        btn.onclick = () => {
-          closeLightbox();
-          if (!state.search.objects.includes(o.label_en)) {
-            state.search.objects.push(o.label_en);
-          }
-          switchTab("gallery");
-          renderSidebarObjects();
-          runSearch(true);
-        };
-        objEl.appendChild(btn);
-      }
-    } else {
-      objSec.classList.add("hidden");
-    }
+    renderLightboxObjects(d);
 
     // OCR
     const ocrSec = $("#lb-ocr-section");
@@ -690,9 +681,39 @@
     } else {
       tlSec.classList.add("hidden");
     }
+
+    setupAnnotations(d);
+  }
+
+  function renderLightboxObjects(d) {
+    const objSec = $("#lb-objects-section");
+    const objEl = $("#lb-objects");
+    if (d.objects && d.objects.length) {
+      objSec.classList.remove("hidden");
+      objEl.innerHTML = "";
+      for (const o of d.objects) {
+        const btn = document.createElement("button");
+        btn.className = "obj-chip";
+        btn.innerHTML = `<span>${escHtml(o.label_cs)}</span><span class="chip-count">${Math.round(o.max_confidence * 100)}%</span>`;
+        btn.onclick = () => {
+          closeLightbox();
+          if (!state.search.objects.includes(o.label_en)) {
+            state.search.objects.push(o.label_en);
+          }
+          switchTab("gallery");
+          renderSidebarObjects();
+          runSearch(true);
+        };
+        objEl.appendChild(btn);
+      }
+    } else {
+      objSec.classList.add("hidden");
+    }
+
   }
 
   function closeLightbox() {
+    teardownAnnotations();
     const vp = $("#lb-video-player");
     if (vp) vp.pause();
     $("#lightbox-modal").classList.add("hidden");
@@ -705,6 +726,852 @@
     switchTab("gallery");
     renderSidebarPersons();
     runSearch(true);
+  }
+
+  // ==========================================================================
+  // Vlastní předměty — označování v lightboxu, záložka Moje předměty, kontrola návrhů
+  // ==========================================================================
+
+  const co = {
+    objects: [],
+    job: null,
+    pollTimer: null,
+    current: null, // detail předmětu
+    status: "review",
+    items: [],
+    total: 0,
+    offset: 0,
+    rescoreTimer: null,
+    sensTimer: null,
+  };
+  const mark = {
+    active: false,
+    overlay: null,
+    draft: null,
+    start: null,
+    pop: null,
+    detail: null,
+    ro: null,
+  };
+
+  function customCropUrl(rel) {
+    return `/custom-crops/${rel.split("/").map(encodeURIComponent).join("/")}`;
+  }
+
+  // Obdélník, který zabírá obsah (object-fit: contain) uvnitř prvku o velikosti boxW × boxH
+  function containRect(natW, natH, boxW, boxH) {
+    if (!natW || !natH || !boxW || !boxH) return { x: 0, y: 0, w: boxW, h: boxH };
+    const scale = Math.min(boxW / natW, boxH / natH);
+    const w = natW * scale;
+    const h = natH * scale;
+    return { x: (boxW - w) / 2, y: (boxH - h) / 2, w, h };
+  }
+
+  async function loadCustomObjects() {
+    try {
+      const data = await apiJson("/api/custom-objects");
+      co.objects = data.objects || [];
+      co.job = data.job;
+    } catch (_) {
+      return;
+    }
+    $("#nav-objects-count").textContent = co.objects.length;
+    const known = new Set(co.objects.map((o) => o.id));
+    const before = state.search.custom_object_ids.length;
+    state.search.custom_object_ids = state.search.custom_object_ids.filter((id) => known.has(id));
+    renderSidebarCustomObjects();
+    renderCoNames();
+    if (state.tab === "objects") renderObjectsView();
+    renderCoJob(co.job);
+    if (co.job && co.job.running) scheduleCoPoll();
+    if (before !== state.search.custom_object_ids.length) runSearch(true);
+  }
+
+  function renderCoNames() {
+    $("#co-names").innerHTML = co.objects.map((o) => `<option value="${escHtml(o.name)}"></option>`).join("");
+  }
+
+  function renderSidebarCustomObjects() {
+    const group = $("#sidebar-custom-group");
+    const wrap = $("#sidebar-custom-objects");
+    group.classList.toggle("hidden", !co.objects.length);
+    wrap.innerHTML = "";
+    for (const o of co.objects) {
+      const active = state.search.custom_object_ids.includes(o.id);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `obj-chip custom${active ? " active" : ""}`;
+      btn.innerHTML = `<span class="chip-dot"></span><span>${escHtml(o.name)}</span><span class="chip-count">${o.media_count}</span>`;
+      btn.addEventListener("click", () => {
+        const idx = state.search.custom_object_ids.indexOf(o.id);
+        if (idx >= 0) state.search.custom_object_ids.splice(idx, 1);
+        else state.search.custom_object_ids.push(o.id);
+        renderSidebarCustomObjects();
+        runSearch(true);
+      });
+      wrap.appendChild(btn);
+    }
+  }
+
+  function filterByCustomObject(objectId) {
+    state.search.custom_object_ids = [objectId];
+    switchTab("gallery");
+    renderSidebarCustomObjects();
+    runSearch(true);
+  }
+
+  // --- Úloha hledání na pozadí ---
+
+  function scheduleCoPoll() {
+    if (co.pollTimer) return;
+    co.pollTimer = setTimeout(async () => {
+      co.pollTimer = null;
+      let st;
+      try {
+        st = await apiJson("/api/custom-objects/status");
+      } catch (_) {
+        scheduleCoPoll();
+        return;
+      }
+      const wasRunning = co.job && co.job.running;
+      co.job = st;
+      renderCoJob(st);
+      if (st.running) {
+        scheduleCoPoll();
+      } else if (wasRunning) {
+        await onCoJobFinished(st);
+      }
+    }, 1000);
+  }
+
+  async function onCoJobFinished(st) {
+    const prev = new Map(co.objects.map((o) => [o.id, o]));
+    await loadCustomObjects();
+    if (st.stage === "error") {
+      showToast(`Hledání předmětů selhalo: ${st.error || "neznámá chyba"}`, "err");
+    } else if (!st.rescore_only && st.stage === "done") {
+      const parts = [];
+      for (const o of co.objects) {
+        if (st.object_ids.length && !st.object_ids.includes(o.id)) continue;
+        const p = prev.get(o.id);
+        const gain = o.media_count - (p ? p.media_count : 0);
+        parts.push(`„${o.name}“: ${o.media_count}× nalezeno${o.review ? `, ${o.review} ke kontrole` : ""}${gain > 0 ? ` (+${gain})` : ""}`);
+      }
+      if (parts.length) showToast(`Hledání dokončeno — ${parts.slice(0, 2).join(" · ")}`);
+    }
+    if (co.current) await refreshCoDetail(false);
+    if (state.search.custom_object_ids.length || state.search.q) runSearch(true);
+    if (mark.detail) refreshLightboxAnnotations();
+  }
+
+  function renderCoJob(st) {
+    const box = $("#co-job");
+    if (!st || !st.running) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    $("#co-job-label").textContent = st.stage_label || "Hledám…";
+    const determinate = ["regions", "refining"].includes(st.stage) && st.total > 0;
+    $("#co-job-count").textContent = determinate ? `${st.done.toLocaleString("cs-CZ")} / ${st.total.toLocaleString("cs-CZ")}` : "";
+    const track = $("#co-job-track");
+    track.classList.toggle("indeterminate", !determinate);
+    $("#co-job-fill").style.width = determinate ? `${Math.round((100 * st.done) / st.total)}%` : "0%";
+  }
+
+  async function startCoScan(body, btn) {
+    const run = async () => {
+      try {
+        const st = await apiJson("/api/custom-objects/scan", { method: "POST", body: JSON.stringify(body) });
+        co.job = st;
+        renderCoJob(st);
+        scheduleCoPoll();
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    };
+    if (btn) await withBusy(btn, run);
+    else await run();
+  }
+
+  function scheduleRescore(objectId) {
+    clearTimeout(co.rescoreTimer);
+    co.rescoreTimer = setTimeout(() => startCoScan({ object_ids: [objectId], rescore_only: true }), 2500);
+  }
+
+  // --- Záložka Moje předměty ---
+
+  function renderObjectsView() {
+    const grid = $("#co-grid");
+    const detail = $("#co-detail");
+    $("#co-empty").classList.toggle("hidden", co.objects.length > 0 || !!co.current);
+    $("#btn-co-rescan").classList.toggle("hidden", !co.objects.length);
+    if (co.current) {
+      grid.classList.add("hidden");
+      detail.classList.remove("hidden");
+      return;
+    }
+    detail.classList.add("hidden");
+    grid.classList.remove("hidden");
+    grid.innerHTML = "";
+    co.objects.forEach((o, i) => {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "co-card";
+      card.style.animationDelay = `${Math.min(i, 12) * 30}ms`;
+      card.innerHTML = `
+        <div class="co-card-cover">
+          ${o.cover_rel_path ? `<img src="${customCropUrl(o.cover_rel_path)}" alt="" loading="lazy" />` : `<svg class="icon"><use href="#i-tag"/></svg>`}
+          ${o.review ? `<span class="co-card-badge" title="Návrhy čekající na kontrolu">${o.review} ke kontrole</span>` : ""}
+        </div>
+        <div class="co-card-body">
+          <h3>${escHtml(o.name)}</h3>
+          <div class="co-card-stats">
+            <span>${o.media_count.toLocaleString("cs-CZ")}× v archivu</span>
+            <span>${o.positive_examples} ${o.positive_examples === 1 ? "příklad" : o.positive_examples < 5 ? "příklady" : "příkladů"}</span>
+            ${o.mistaken_for.length ? `<span>AI: „${escHtml(o.mistaken_for.join(", "))}“</span>` : ""}
+          </div>
+        </div>`;
+      card.addEventListener("click", () => openCoDetail(o.id));
+      grid.appendChild(card);
+    });
+  }
+
+  async function openCoDetail(objectId, status = null) {
+    const o = co.objects.find((x) => x.id === objectId);
+    co.current = o ? { ...o } : { id: objectId };
+    if (status) co.status = status;
+    else co.status = o && o.review ? "review" : "found";
+    renderObjectsView();
+    await refreshCoDetail(true);
+  }
+
+  function closeCoDetail() {
+    co.current = null;
+    renderObjectsView();
+  }
+
+  async function refreshCoDetail(resetMatches = true) {
+    if (!co.current) return;
+    try {
+      co.current = await apiJson(`/api/custom-objects/${co.current.id}`);
+    } catch (e) {
+      co.current = null;
+      renderObjectsView();
+      return;
+    }
+    const o = co.current;
+    $("#co-detail-name").textContent = o.name;
+    const sub = [];
+    sub.push(`${o.media_count.toLocaleString("cs-CZ")}× v archivu`);
+    if (o.last_scan_at) sub.push(`prohledáno ${o.scanned_units.toLocaleString("cs-CZ")} fotek a scén`);
+    else sub.push("čeká na první hledání");
+    $("#co-detail-sub").textContent = sub.join(" · ");
+    $("#co-sens").value = String(o.sensitivity);
+    $("#co-count-review").textContent = o.review;
+    $("#co-count-found").textContent = o.confirmed + o.auto;
+    $("#co-count-rejected").textContent = o.rejected;
+    $$("#co-tabs .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.status === co.status));
+
+    const ex = $("#co-examples");
+    ex.innerHTML = "";
+    for (const e of o.examples) {
+      const el = document.createElement("div");
+      el.className = `co-example${e.is_negative ? " neg" : ""}`;
+      el.title = e.is_negative ? "Negativní příklad — tohle to není" : (e.source === "manual" ? "Vaše označení" : "Potvrzený nález");
+      el.innerHTML = `${e.crop_rel_path ? `<img src="${customCropUrl(e.crop_rel_path)}" alt="" loading="lazy" />` : ""}<button type="button" title="Odebrat příklad" aria-label="Odebrat příklad">✕</button>`;
+      el.querySelector("button").addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (!e.is_negative && o.positive_examples <= 1) {
+          showToast("Předmět potřebuje aspoň jeden příklad — smažte raději celý předmět.", "err");
+          return;
+        }
+        try {
+          await apiJson(`/api/custom-objects/examples/${e.id}`, { method: "DELETE" });
+          scheduleCoPoll();
+          await refreshCoDetail(false);
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
+      if (e.media_id) {
+        el.style.cursor = "zoom-in";
+        el.addEventListener("click", () => openLightboxByMediaId(e.media_id));
+      }
+      ex.appendChild(el);
+    }
+    $("#co-mistaken").textContent = o.mistaken_for.length
+      ? `AI tento předmět dřív označovala jako: ${o.mistaken_for.join(", ")}. Tyto chybné štítky se u nalezených výskytů skryjí.`
+      : "";
+
+    const hints = {
+      review: "Návrhy, kde si Findex není jistý. Potvrďte nebo odmítněte — každé rozhodnutí zpřesní hledání.",
+      found: "Jisté nálezy — jsou ve vyhledávání. Když je nějaký špatně, odmítněte ho.",
+      rejected: "Odmítnuté návrhy se už neobjeví a Findex se z nich učí, co předmět není.",
+    };
+    $("#co-tab-hint").textContent = hints[co.status] || "";
+    if (resetMatches) await loadCoMatches(true);
+  }
+
+  async function loadCoMatches(reset = true) {
+    if (!co.current) return;
+    if (reset) {
+      co.offset = 0;
+      co.items = [];
+    }
+    const objId = co.current.id;
+    const status = co.status;
+    let data;
+    try {
+      data = await apiJson(`/api/custom-objects/${objId}/matches?status=${status}&limit=48&offset=${co.offset}`);
+    } catch (e) {
+      showToast(e.message, "err");
+      return;
+    }
+    if (!co.current || co.current.id !== objId || co.status !== status) return;
+    co.items = co.items.concat(data.items);
+    co.total = data.total;
+    co.offset = co.items.length;
+    renderCoMatches(reset);
+  }
+
+  function renderCoMatches(reset) {
+    const wrap = $("#co-matches");
+    if (reset) wrap.innerHTML = "";
+    if (!co.items.length) {
+      const empty = {
+        review: co.current && co.current.last_scan_at ? "Nic ke kontrole. 🎉" : "Hledání ještě neproběhlo — za chvíli tu budou návrhy.",
+        found: "Zatím žádné jisté nálezy.",
+        rejected: "Nic jste zatím neodmítli.",
+      };
+      wrap.innerHTML = `<div class="muted-sm">${escHtml(empty[co.status] || "")}</div>`;
+    } else {
+      const start = reset ? 0 : wrap.querySelectorAll(".co-match").length;
+      co.items.slice(start).forEach((m) => wrap.appendChild(buildCoMatchCard(m)));
+    }
+    $("#co-more-row").classList.toggle("hidden", co.items.length >= co.total);
+  }
+
+  function buildCoMatchCard(m) {
+    const card = document.createElement("div");
+    card.className = "co-match";
+    const pct = Math.round(m.score * 100);
+    const isVideo = m.media_type === "video";
+    card.innerHTML = `
+      <div class="co-match-thumb" title="Otevřít">
+        <div class="thumb-frame">${m.thumb_rel_path ? `<img src="${thumbUrl(m.thumb_rel_path)}" alt="" loading="lazy" />` : ""}</div>
+        ${isVideo && m.timestamp_sec != null ? `<span class="co-match-time">▶ ${fmtDuration(m.timestamp_sec)}</span>` : ""}
+      </div>
+      <div class="co-match-info"><span title="${escHtml(m.rel_path)}">${escHtml(m.filename)}</span><span>${m.decision === "confirmed" ? "potvrzeno" : `${pct} %`}</span></div>
+      <div class="co-match-actions">
+        <button type="button" class="btn-secondary btn-yes${m.decision === "confirmed" ? " active" : ""}"><svg class="icon"><use href="#i-check"/></svg>Ano</button>
+        <button type="button" class="btn-secondary btn-no${m.decision === "rejected" ? " active" : ""}"><svg class="icon"><use href="#i-x"/></svg>Ne</button>
+      </div>`;
+    const img = card.querySelector("img");
+    const frame = card.querySelector(".thumb-frame");
+    if (img && m.bbox && m.bbox.length === 4) {
+      img.addEventListener("load", () => {
+        const r = containRect(img.naturalWidth, img.naturalHeight, frame.clientWidth, frame.clientHeight);
+        img.style.cssText = `position:absolute;left:${r.x}px;top:${r.y}px;width:${r.w}px;height:${r.h}px;max-width:none;max-height:none`;
+        const box = document.createElement("span");
+        box.className = "match-box";
+        const [x1, y1, x2, y2] = m.bbox;
+        box.style.cssText = `left:${r.x + x1 * r.w}px;top:${r.y + y1 * r.h}px;width:${(x2 - x1) * r.w}px;height:${(y2 - y1) * r.h}px`;
+        frame.appendChild(box);
+      }, { once: true });
+    }
+    card.querySelector(".co-match-thumb").addEventListener("click", () =>
+      openLightboxByMediaId(m.media_id, m.timestamp_sec || 0, m.timestamp_sec != null ? [{ start_sec: m.timestamp_sec, end_sec: m.end_timestamp_sec ?? m.timestamp_sec }] : [])
+    );
+    const decide = async (decision, btn) => {
+      const next = m.decision === decision ? "clear" : decision;
+      await withBusy(btn, async () => {
+        try {
+          const obj = await apiJson(`/api/custom-objects/matches/${m.id}/decision`, {
+            method: "POST",
+            body: JSON.stringify({ decision: next }),
+          });
+          m.decision = next === "clear" ? null : next;
+          card.classList.toggle("decided", co.status !== "found" && m.decision !== null);
+          card.querySelector(".btn-yes").classList.toggle("active", m.decision === "confirmed");
+          card.querySelector(".btn-no").classList.toggle("active", m.decision === "rejected");
+          const idx = co.objects.findIndex((x) => x.id === obj.id);
+          if (idx >= 0) co.objects[idx] = obj;
+          co.current = obj;
+          $("#co-count-review").textContent = obj.review;
+          $("#co-count-found").textContent = obj.confirmed + obj.auto;
+          $("#co-count-rejected").textContent = obj.rejected;
+          scheduleRescore(obj.id);
+        } catch (e) {
+          showToast(e.message, "err");
+        }
+      });
+    };
+    card.querySelector(".btn-yes").addEventListener("click", (e) => decide("confirmed", e.currentTarget));
+    card.querySelector(".btn-no").addEventListener("click", (e) => decide("rejected", e.currentTarget));
+    return card;
+  }
+
+  async function renameCoCurrent() {
+    if (!co.current) return;
+    const name = window.prompt("Nový název předmětu:", co.current.name);
+    if (name === null || !name.trim() || name.trim() === co.current.name) return;
+    try {
+      await apiJson(`/api/custom-objects/${co.current.id}`, { method: "PATCH", body: JSON.stringify({ name: name.trim() }) });
+      await loadCustomObjects();
+      await refreshCoDetail(false);
+      showToast("Přejmenováno");
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  async function deleteCoCurrent() {
+    if (!co.current) return;
+    if (!window.confirm(`Smazat předmět „${co.current.name}“? Fotky na disku zůstanou beze změny, jen se zapomene, co jste Findex naučili.`)) return;
+    try {
+      await apiJson(`/api/custom-objects/${co.current.id}`, { method: "DELETE" });
+      co.current = null;
+      await loadCustomObjects();
+      renderObjectsView();
+      showToast("Předmět smazán");
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  // --- Lightbox: rámečky a označování ---
+
+  function setupAnnotations(d) {
+    teardownAnnotations();
+    mark.detail = d;
+    const stage = $("#lb-stage");
+    const overlay = document.createElement("div");
+    overlay.className = "lb-overlay";
+    overlay.id = "lb-overlay";
+    stage.appendChild(overlay);
+    mark.overlay = overlay;
+    const media = $("#lb-video-player") || $("#lb-preview-img");
+    if (media) {
+      media.addEventListener("load", layoutOverlay);
+      media.addEventListener("loadedmetadata", layoutOverlay);
+      if (media.tagName === "VIDEO") media.addEventListener("timeupdate", updateVideoAnnotations);
+    }
+    mark.ro = new ResizeObserver(layoutOverlay);
+    mark.ro.observe(stage);
+    overlay.addEventListener("pointerdown", onMarkPointerDown);
+    $("#lb-mark-btn").classList.remove("active");
+    layoutOverlay();
+    renderLightboxCustomSection(d);
+  }
+
+  function teardownAnnotations() {
+    setMarkMode(false);
+    closeMarkPop();
+    if (mark.ro) mark.ro.disconnect();
+    mark.ro = null;
+    if (mark.overlay) mark.overlay.remove();
+    mark.overlay = null;
+    mark.detail = null;
+  }
+
+  function mediaContentRect() {
+    const stage = $("#lb-stage");
+    const media = $("#lb-video-player") || $("#lb-preview-img");
+    if (!media) return null;
+    const sr = stage.getBoundingClientRect();
+    const mr = media.getBoundingClientRect();
+    const natW = media.tagName === "VIDEO" ? media.videoWidth : media.naturalWidth;
+    const natH = media.tagName === "VIDEO" ? media.videoHeight : media.naturalHeight;
+    if (!natW || !natH) return null;
+    const r = containRect(natW, natH, mr.width, mr.height);
+    return { x: mr.left - sr.left + r.x, y: mr.top - sr.top + r.y, w: r.w, h: r.h };
+  }
+
+  function layoutOverlay() {
+    const ov = mark.overlay;
+    if (!ov) return;
+    const r = mediaContentRect();
+    if (!r) {
+      ov.style.display = "none";
+      return;
+    }
+    ov.style.display = "";
+    Object.assign(ov.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
+    drawAnnotations();
+  }
+
+  function boxStyle(b) {
+    const [x1, y1, x2, y2] = b;
+    return `left:${x1 * 100}%;top:${y1 * 100}%;width:${(x2 - x1) * 100}%;height:${(y2 - y1) * 100}%`;
+  }
+
+  function drawAnnotations() {
+    const ov = mark.overlay;
+    const d = mark.detail;
+    if (!ov || !d) return;
+    ov.querySelectorAll(".ann-box").forEach((el) => el.remove());
+    const isVideo = d.media_type === "video";
+    // Rámečky YOLO (jen u fotek, viditelné v režimu označování) — kliknutím „tohle je ve skutečnosti…“
+    if (!isVideo) {
+      for (const det of d.detections || []) {
+        const el = document.createElement("div");
+        el.className = `ann-box det${det.corrected ? " corrected" : ""}`;
+        el.style.cssText = boxStyle(det.bbox);
+        el.innerHTML = `<span class="ann-label">${escHtml(det.label_cs)} ${Math.round(det.confidence * 100)} %</span>`;
+        el.title = `AI si myslí: ${det.label_cs}. Klikněte a napište, co to doopravdy je.`;
+        el.addEventListener("pointerdown", (e) => e.stopPropagation());
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (!mark.active) return;
+          openMarkPop(det.bbox, { detection: det });
+        });
+        ov.appendChild(el);
+      }
+    }
+    for (const c of d.custom_objects || []) {
+      if (!c.bbox || c.bbox.length !== 4) continue;
+      const el = document.createElement("div");
+      el.className = "ann-box custom";
+      el.style.cssText = boxStyle(c.bbox);
+      el.dataset.ts = c.timestamp_sec ?? "";
+      el.dataset.te = c.end_timestamp_sec ?? "";
+      el.innerHTML = `<span class="ann-label">${escHtml(c.name)}</span>`;
+      el.title = `${c.name}${c.confirmed ? " (potvrzeno)" : ` · shoda ${Math.round(c.score * 100)} %`}`;
+      el.addEventListener("pointerdown", (e) => e.stopPropagation());
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openCustomPop(c);
+      });
+      ov.appendChild(el);
+    }
+    updateVideoAnnotations();
+  }
+
+  function updateVideoAnnotations() {
+    const v = $("#lb-video-player");
+    if (!v || !mark.overlay) return;
+    const t = v.currentTime;
+    mark.overlay.querySelectorAll(".ann-box.custom").forEach((el) => {
+      const ts = parseFloat(el.dataset.ts);
+      const te = parseFloat(el.dataset.te);
+      const visible = !Number.isNaN(ts) && t >= ts - 0.25 && t <= (Number.isNaN(te) ? ts : te) + 0.75;
+      el.style.display = visible ? "" : "none";
+    });
+  }
+
+  function renderLightboxCustomSection(d) {
+    const sec = $("#lb-custom-section");
+    const wrap = $("#lb-custom");
+    const seen = new Map();
+    for (const c of d.custom_objects || []) if (!seen.has(c.object_id)) seen.set(c.object_id, c);
+    sec.classList.toggle("hidden", !seen.size);
+    wrap.innerHTML = "";
+    for (const c of seen.values()) {
+      const btn = document.createElement("button");
+      btn.className = "obj-chip custom";
+      btn.innerHTML = `<span class="chip-dot"></span><span>${escHtml(c.name)}</span>`;
+      btn.title = "Zobrazit všechny fotky a videa s tímto předmětem";
+      btn.onclick = () => {
+        closeLightbox();
+        filterByCustomObject(c.object_id);
+      };
+      wrap.appendChild(btn);
+    }
+  }
+
+  function setMarkMode(on) {
+    mark.active = Boolean(on) && Boolean(mark.overlay);
+    if (mark.overlay) mark.overlay.classList.toggle("marking", mark.active);
+    $("#lb-mark-btn").classList.toggle("active", mark.active);
+    $("#lb-mark-hint").classList.toggle("hidden", !mark.active);
+    if (mark.active) {
+      const v = $("#lb-video-player");
+      if (v && !v.paused) v.pause();
+      $("#lb-mark-hint").textContent = mark.detail && mark.detail.media_type === "video"
+        ? "Video je zastavené — táhnutím orámujte předmět v tomto snímku · Esc zruší"
+        : ((mark.detail && (mark.detail.detections || []).length)
+          ? "Táhnutím orámujte předmět, nebo klikněte na rámeček, který AI pojmenovala špatně · Esc zruší"
+          : "Táhnutím orámujte předmět · Esc zruší");
+      layoutOverlay();
+    } else if (mark.draft) {
+      mark.draft.remove();
+      mark.draft = null;
+    }
+  }
+
+  function onMarkPointerDown(e) {
+    if (!mark.active || e.button !== 0) return;
+    closeMarkPop();
+    const ov = mark.overlay;
+    const r = ov.getBoundingClientRect();
+    mark.start = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+    if (mark.draft) mark.draft.remove();
+    mark.draft = document.createElement("div");
+    mark.draft.className = "ann-draft";
+    ov.appendChild(mark.draft);
+    ov.setPointerCapture(e.pointerId);
+    const clamp = (v) => Math.max(0, Math.min(1, v));
+    const cur = (ev) => [clamp((ev.clientX - r.left) / r.width), clamp((ev.clientY - r.top) / r.height)];
+    const move = (ev) => {
+      const [x, y] = cur(ev);
+      const b = [Math.min(mark.start.x, x), Math.min(mark.start.y, y), Math.max(mark.start.x, x), Math.max(mark.start.y, y)];
+      mark.draft.style.cssText = boxStyle(b);
+      mark.draft.dataset.bbox = JSON.stringify(b);
+    };
+    const up = (ev) => {
+      ov.removeEventListener("pointermove", move);
+      ov.removeEventListener("pointerup", up);
+      ov.removeEventListener("pointercancel", up);
+      move(ev);
+      const b = JSON.parse(mark.draft.dataset.bbox || "[0,0,0,0]");
+      const pxW = (b[2] - b[0]) * r.width;
+      const pxH = (b[3] - b[1]) * r.height;
+      if (pxW < 10 || pxH < 10) {
+        mark.draft.remove();
+        mark.draft = null;
+        return;
+      }
+      openMarkPop(b, {});
+    };
+    ov.addEventListener("pointermove", move);
+    ov.addEventListener("pointerup", up);
+    ov.addEventListener("pointercancel", up);
+  }
+
+  function placePop(pop, bbox) {
+    const stage = $("#lb-stage");
+    const r = mediaContentRect();
+    stage.appendChild(pop);
+    if (!r) return;
+    const sw = stage.clientWidth;
+    const sh = stage.clientHeight;
+    const pw = pop.offsetWidth;
+    const ph = pop.offsetHeight;
+    let left = r.x + bbox[2] * r.w + 12;
+    if (left + pw > sw - 8) left = r.x + bbox[0] * r.w - pw - 12;
+    if (left < 8) left = Math.min(sw - pw - 8, Math.max(8, r.x + bbox[0] * r.w));
+    let top = r.y + bbox[1] * r.h;
+    if (left === Math.max(8, r.x + bbox[0] * r.w) || left === sw - pw - 8) top = r.y + bbox[3] * r.h + 12;
+    top = Math.max(8, Math.min(sh - ph - 8, top));
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  }
+
+  function closeMarkPop() {
+    if (mark.pop) mark.pop.remove();
+    mark.pop = null;
+  }
+
+  function openMarkPop(bbox, { detection = null } = {}) {
+    closeMarkPop();
+    const d = mark.detail;
+    if (!d) return;
+    if (detection) {
+      if (mark.draft) mark.draft.remove();
+      mark.draft = document.createElement("div");
+      mark.draft.className = "ann-draft";
+      mark.draft.style.cssText = boxStyle(bbox);
+      mark.overlay.appendChild(mark.draft);
+    }
+    const pop = document.createElement("div");
+    pop.className = "mark-pop";
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", "Pojmenovat předmět");
+    const quick = co.objects.slice(0, 6);
+    pop.innerHTML = `
+      <h5>Co to je?</h5>
+      <p class="muted-xs">${detection ? `AI si myslí „${escHtml(detection.label_cs)}“. Napište, co to doopravdy je.` : "Findex si to zapamatuje a najde to i na dalších fotkách a ve videích."}</p>
+      <input type="text" class="input-sm" list="co-names" maxlength="80" placeholder="např. Voltino TriSense senzor" autocomplete="off" />
+      ${quick.length ? `<div class="mark-quick">${quick.map((o) => `<button type="button" class="obj-chip custom" data-name="${escHtml(o.name)}"><span class="chip-dot"></span><span>${escHtml(o.name)}</span></button>`).join("")}</div>` : ""}
+      <div class="mark-actions">
+        <button type="button" class="btn-ghost" data-act="cancel">Zrušit</button>
+        <button type="button" class="btn-primary" data-act="save"><svg class="icon"><use href="#i-search"/></svg>Uložit a najít</button>
+      </div>`;
+    placePop(pop, bbox);
+    mark.pop = pop;
+    const input = pop.querySelector("input");
+    input.focus();
+    pop.addEventListener("pointerdown", (e) => e.stopPropagation());
+    pop.querySelectorAll(".mark-quick .obj-chip").forEach((b) =>
+      b.addEventListener("click", () => {
+        input.value = b.dataset.name;
+        input.focus();
+      })
+    );
+    const save = async (btn) => {
+      const name = input.value.trim();
+      if (!name) {
+        input.focus();
+        showToast("Napište, co to je.", "err");
+        return;
+      }
+      const video = $("#lb-video-player");
+      await withBusy(btn, async () => {
+        try {
+          const obj = await apiJson("/api/custom-objects/examples", {
+            method: "POST",
+            body: JSON.stringify({
+              media_id: d.id,
+              bbox,
+              name,
+              detection_id: detection ? detection.id : null,
+              timestamp_sec: video ? video.currentTime : null,
+            }),
+          });
+          closeMarkPop();
+          setMarkMode(false);
+          const lowRes = obj.from_original === false ? " (z náhledu — pro přesnost připojte disk)" : "";
+          showToast(obj.scan_blocked
+            ? `Uloženo „${obj.name}“${lowRes}. ${obj.scan_blocked}`
+            : `Uloženo „${obj.name}“${lowRes} — hledám ho v celém archivu…`);
+          await loadCustomObjects();
+          scheduleCoPoll();
+          await refreshLightboxAnnotations();
+        } catch (e) {
+          showToast(e.message, "err");
+        }
+      });
+    };
+    pop.querySelector('[data-act="save"]').addEventListener("click", (e) => save(e.currentTarget));
+    pop.querySelector('[data-act="cancel"]').addEventListener("click", () => {
+      closeMarkPop();
+      if (mark.draft) {
+        mark.draft.remove();
+        mark.draft = null;
+      }
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        save(pop.querySelector('[data-act="save"]'));
+      }
+    });
+  }
+
+  function openCustomPop(c) {
+    closeMarkPop();
+    const pop = document.createElement("div");
+    pop.className = "mark-pop";
+    pop.innerHTML = `
+      <h5>${escHtml(c.name)}</h5>
+      <p class="muted-xs">${c.confirmed ? "Potvrzeno vámi." : `Findex si je jistý na ${Math.round(c.score * 100)} %.`}</p>
+      <div class="mark-actions">
+        <button type="button" class="btn-ghost btn-no" data-act="reject">Tohle není ${escHtml(c.name)}</button>
+        <button type="button" class="btn-secondary" data-act="all">Zobrazit všechny</button>
+      </div>`;
+    placePop(pop, c.bbox);
+    mark.pop = pop;
+    pop.addEventListener("pointerdown", (e) => e.stopPropagation());
+    pop.querySelector('[data-act="all"]').addEventListener("click", () => {
+      closeLightbox();
+      filterByCustomObject(c.object_id);
+    });
+    pop.querySelector('[data-act="reject"]').addEventListener("click", async (e) => {
+      await withBusy(e.currentTarget, async () => {
+        try {
+          await apiJson(`/api/custom-objects/matches/${c.match_id}/decision`, {
+            method: "POST",
+            body: JSON.stringify({ decision: "rejected" }),
+          });
+          closeMarkPop();
+          showToast(`Díky — „${c.name}“ se tu už nezobrazí a Findex se z toho poučí.`);
+          scheduleRescore(c.object_id);
+          await loadCustomObjects();
+          await refreshLightboxAnnotations();
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
+    });
+  }
+
+  async function refreshLightboxAnnotations() {
+    const d = mark.detail;
+    if (!d) return;
+    try {
+      const fresh = await apiJson(`/api/media/${d.id}`);
+      if (!mark.detail || mark.detail.id !== d.id) return;
+      mark.detail.detections = fresh.detections;
+      mark.detail.custom_objects = fresh.custom_objects;
+      if (state.lightboxDetail) {
+        state.lightboxDetail.detections = fresh.detections;
+        state.lightboxDetail.custom_objects = fresh.custom_objects;
+        state.lightboxDetail.objects = fresh.objects;
+      }
+      drawAnnotations();
+      renderLightboxCustomSection(mark.detail);
+      renderLightboxObjects(fresh);
+    } catch (_) {}
+  }
+
+  function bindCustomObjectEvents() {
+    $("#lb-mark-btn").addEventListener("click", () => {
+      closeMarkPop();
+      setMarkMode(!mark.active);
+    });
+    $("#co-back").addEventListener("click", closeCoDetail);
+    $("#co-show-gallery").addEventListener("click", () => co.current && filterByCustomObject(co.current.id));
+    $("#co-rename").addEventListener("click", renameCoCurrent);
+    $("#co-delete").addEventListener("click", deleteCoCurrent);
+    $("#co-thorough").addEventListener("click", (e) =>
+      co.current && startCoScan({ object_ids: [co.current.id], thorough: true }, e.currentTarget)
+    );
+    $("#btn-co-rescan").addEventListener("click", (e) => startCoScan({}, e.currentTarget));
+    $("#co-job-stop").addEventListener("click", async () => {
+      try {
+        await apiJson("/api/custom-objects/stop", { method: "POST" });
+      } catch (_) {}
+    });
+    $("#co-more").addEventListener("click", (e) => withBusy(e.currentTarget, () => loadCoMatches(false)));
+    $$("#co-tabs .seg-btn").forEach((b) =>
+      b.addEventListener("click", () => {
+        co.status = b.dataset.status;
+        $$("#co-tabs .seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+        refreshCoDetail(true);
+      })
+    );
+    $("#co-sens").addEventListener("input", (e) => {
+      const val = parseInt(e.target.value, 10);
+      clearTimeout(co.sensTimer);
+      co.sensTimer = setTimeout(async () => {
+        if (!co.current) return;
+        try {
+          await apiJson(`/api/custom-objects/${co.current.id}`, { method: "PATCH", body: JSON.stringify({ sensitivity: val }) });
+          await loadCustomObjects();
+          await refreshCoDetail(true);
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      }, 350);
+    });
+    // Esc / M v lightboxu — zachytit dřív než obecný handler (zavření lightboxu)
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if ($("#lightbox-modal").classList.contains("hidden")) return;
+        const typing = e.target instanceof HTMLElement && e.target.matches("input, textarea");
+        if (e.key === "Escape" && (mark.pop || mark.active)) {
+          e.stopImmediatePropagation();
+          e.preventDefault();
+          if (mark.pop) {
+            closeMarkPop();
+            if (mark.draft) {
+              mark.draft.remove();
+              mark.draft = null;
+            }
+          } else setMarkMode(false);
+          return;
+        }
+        if (typing) return; // obecný handler psaní do políček ignoruje
+        if ((e.key === "m" || e.key === "M") && !e.ctrlKey && !e.metaKey && !e.altKey && mark.overlay) {
+          e.preventDefault();
+          closeMarkPop();
+          setMarkMode(!mark.active);
+        }
+      },
+      true
+    );
   }
 
   // --- Záložka Lidé ---
@@ -1114,6 +1981,7 @@
       await runSearch(true);
       if (state.tab === "people") loadPeople();
       if (state.tab === "duplicates") loadDuplicates();
+      loadCustomObjects(); // server po indexaci sám prohledá nové soubory na vlastní předměty
     }
   }
 
@@ -1366,6 +2234,7 @@
         if (!$("#settings-modal").classList.contains("hidden")) return closeSettingsModal();
       }
       if ($("#lightbox-modal").classList.contains("hidden")) return;
+      if (e.key !== "Escape" && e.target instanceof HTMLElement && e.target.matches("input, textarea, select")) return;
       if (e.key === "Escape") closeLightbox();
       else if (e.key === "ArrowLeft" && state.lightboxIndex > 0) openLightboxByIndex(state.lightboxIndex - 1);
       else if (e.key === "ArrowRight" && state.lightboxIndex >= 0 && state.lightboxIndex < state.search.items.length - 1) {
@@ -1504,6 +2373,8 @@
 
   async function init() {
     bindEvents();
+    bindCustomObjectEvents();
+    loadCustomObjects();
     await Promise.all([loadStatus(), loadFacets()]);
     pollIndexStatus(); // indexace mohla běžet už před otevřením stránky
     // První spuštění: archiv ještě není nastavený a nic není zaindexováno → rovnou nabídnout výběr složky.

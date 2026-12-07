@@ -94,6 +94,20 @@ Oprava proběhne **automaticky při dalším spuštění zástupcem Findex** (je
 Ručně ji spustíte dvojklikem na **`opravit_gpu.bat`** (nebo `.venv\Scripts\python.exe -m findex.gpu_repair`).
 OCR na GPU běží jako jediná sdílená instance, takže zbytečně nezabírá VRAM.
 
+## 🏷️ Moje předměty — naučte Findex vaše vlastní věci
+
+Obecná AI nezná váš **Voltino TriSense senzor** ani **vaši raketu** — senzor nazve „ovladač“, raketu „kartonová trubka“. Naučte ji to:
+
+1. Otevřete fotku (nebo video, zastavené na správném místě) a klikněte na **Označit předmět** (klávesa **M**).
+2. Tažením orámujte věc — nebo klikněte na rámeček, který AI pojmenovala špatně — a napište, co to doopravdy je.
+3. Findex okamžitě prohledá celý archiv (fotky i scény videí) a předmět najde i tam, kde je menší, natočený nebo v jiném prostředí.
+   Špatné označení AI se u nalezených výskytů skryje a předmět jde vyhledat jménem i filtrovat v postranním panelu.
+
+Spolehlivost: jisté nálezy se zaindexují samy, nejisté čekají v záložce **Moje předměty → Ke kontrole**.
+Každé **Ano / Ne** se Findex učí (potvrzený výřez přidá jako další příklad, odmítnutý jako protipříklad) a výsledky se hned přepočítají.
+Posuvník **Citlivost** volí mezi „méně omylů“ a „najde víc“; **Hledat důkladně** projde úplně všechny fotky, nejen předvybrané.
+Po každé indexaci se nové fotky prohledají automaticky. Čím víc příkladů (různé úhly, vzdálenosti, světlo), tím přesnější hledání.
+
 ## 💻 Použití (CLI i Webové rozhraní)
 
 ### 1. Ověření prostředí
