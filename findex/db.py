@@ -80,6 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_media_folder ON media_files(folder);
 CREATE INDEX IF NOT EXISTS idx_media_file_size ON media_files(file_size);
 CREATE INDEX IF NOT EXISTS idx_media_city ON media_files(city);
 CREATE INDEX IF NOT EXISTS idx_media_country ON media_files(country);
+CREATE INDEX IF NOT EXISTS idx_media_camera ON media_files(camera_model);
 CREATE INDEX IF NOT EXISTS idx_media_embedding ON media_files(embedding_idx);
 CREATE INDEX IF NOT EXISTS idx_media_dup_key ON media_files(media_type, file_size, width, height);
 CREATE INDEX IF NOT EXISTS idx_media_hash ON media_files(content_hash);
@@ -785,18 +786,45 @@ class FindexDB:
             self.sync_fts_for_media_ids(affected, conn=conn)
             return True
 
-    def merge_persons(self, target_person_id: int, source_person_ids: Sequence[int]) -> Dict[str, Any]:
+    def merge_persons(
+        self,
+        target_person_id: int,
+        source_person_ids: Sequence[int],
+        new_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Sloučí jeden nebo více shluků osob do cílové osoby ``target_person_id``."""
         sources = sorted({int(pid) for pid in source_person_ids if int(pid) != int(target_person_id)})
         if not sources:
             return {"merged": 0, "target_id": target_person_id}
 
         with self.transaction() as conn:
-            target = conn.execute("SELECT id, name, cover_face_id FROM persons WHERE id = ?", (target_person_id,)).fetchone()
+            target = conn.execute(
+                "SELECT id, name, is_named, cover_face_id FROM persons WHERE id = ?",
+                (target_person_id,),
+            ).fetchone()
             if not target:
                 raise ValueError(f"Cílová osoba #{target_person_id} neexistuje.")
 
             placeholders = ",".join("?" for _ in sources)
+            source_rows = conn.execute(
+                f"SELECT id, name, is_named FROM persons WHERE id IN ({placeholders})",
+                tuple(sources),
+            ).fetchall()
+
+            final_name = str(target["name"])
+            final_named = int(target["is_named"] or 0)
+            clean_new = (new_name or "").strip()
+            if clean_new:
+                final_name = clean_new
+                final_named = 1
+            elif not final_named:
+                # Pokud cílový shluk nebyl pojmenován, ale některý slučovaný ano, převezmeme jeho jméno
+                for sr in source_rows:
+                    if int(sr["is_named"] or 0) and str(sr["name"] or "").strip():
+                        final_name = str(sr["name"]).strip()
+                        final_named = 1
+                        break
+
             affected = [
                 int(r["media_id"])
                 for r in conn.execute(
@@ -814,28 +842,29 @@ class FindexDB:
                 tuple(sources),
             )
 
-            # Vybrat nejlepší cover obličej, pokud cílová osoba žádný nemá
-            if not target["cover_face_id"]:
+            cover_face_id = target["cover_face_id"]
+            if not cover_face_id:
                 best = conn.execute(
                     "SELECT id FROM faces WHERE person_id = ? ORDER BY det_score DESC LIMIT 1",
                     (target_person_id,),
                 ).fetchone()
                 if best:
-                    conn.execute(
-                        "UPDATE persons SET cover_face_id = ?, updated_at = ? WHERE id = ?",
-                        (int(best["id"]), utc_now_iso(), target_person_id),
-                    )
-            else:
-                conn.execute(
-                    "UPDATE persons SET updated_at = ? WHERE id = ?",
-                    (utc_now_iso(), target_person_id),
-                )
+                    cover_face_id = int(best["id"])
+
+            conn.execute(
+                """
+                UPDATE persons
+                SET name = ?, is_named = ?, is_hidden = 0, cover_face_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (final_name, final_named, cover_face_id, utc_now_iso(), target_person_id),
+            )
 
             self.sync_fts_for_media_ids(affected, conn=conn)
             return {
                 "merged": len(sources),
                 "target_id": int(target_person_id),
-                "target_name": str(target["name"]),
+                "target_name": final_name,
                 "affected_media": len(affected),
             }
 
@@ -898,7 +927,7 @@ class FindexDB:
         }
 
     def get_facets(self) -> Dict[str, Any]:
-        """Vrátí agregované filtry pro postranní panel UI (předměty, osoby, lokace, složky, rozsah dat)."""
+        """Vrátí agregované filtry pro postranní panel UI (předměty, osoby, lokace, státy, zařízení, roky, složky)."""
         conn = self._get_conn()
 
         objects = [
@@ -939,6 +968,63 @@ class FindexDB:
             ).fetchall()
         ]
 
+        countries = [
+            {
+                "country": str(r["country"]),
+                "count": int(r["cnt"]),
+            }
+            for r in conn.execute(
+                """
+                SELECT country, COUNT(*) AS cnt
+                FROM media_files
+                WHERE status = 'ok' AND COALESCE(country, '') != ''
+                GROUP BY country
+                ORDER BY cnt DESC, country ASC
+                LIMIT 100
+                """
+            ).fetchall()
+        ]
+
+        cameras = [
+            {
+                "camera": str(r["camera_model"]),
+                "count": int(r["cnt"]),
+            }
+            for r in conn.execute(
+                """
+                SELECT camera_model, COUNT(*) AS cnt
+                FROM media_files
+                WHERE status = 'ok' AND COALESCE(camera_model, '') != ''
+                GROUP BY camera_model
+                ORDER BY cnt DESC, camera_model ASC
+                LIMIT 150
+                """
+            ).fetchall()
+        ]
+
+        unknown_camera_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM media_files WHERE status = 'ok' AND COALESCE(camera_model, '') = ''"
+            ).fetchone()[0]
+        )
+
+        years = [
+            {
+                "year": str(r["yr"]),
+                "count": int(r["cnt"]),
+            }
+            for r in conn.execute(
+                """
+                SELECT substr(taken_at, 1, 4) AS yr, COUNT(*) AS cnt
+                FROM media_files
+                WHERE status = 'ok' AND taken_at IS NOT NULL AND length(taken_at) >= 4
+                  AND substr(taken_at, 1, 4) GLOB '[0-9][0-9][0-9][0-9]'
+                GROUP BY yr
+                ORDER BY yr DESC
+                """
+            ).fetchall()
+        ]
+
         folders = [
             {
                 "folder": str(r["folder"]),
@@ -970,6 +1056,10 @@ class FindexDB:
             "objects": objects,
             "persons": persons,
             "locations": locations,
+            "countries": countries,
+            "cameras": cameras,
+            "unknown_camera_count": unknown_camera_count,
+            "years": years,
             "folders": folders,
             "date_min": date_row["min_date"] if date_row else None,
             "date_max": date_row["max_date"] if date_row else None,

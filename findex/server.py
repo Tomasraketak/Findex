@@ -39,7 +39,7 @@ from findex.duplicates import (
     list_duplicate_groups,
 )
 from findex.env_check import get_gpu_vram_info
-from findex.faces import cluster_faces
+from findex.faces import cluster_faces, suggest_person_merges
 from findex.custom_objects import CustomObjectEngine, CustomObjectError
 from findex.jobs import CustomObjectJobManager, IndexJobManager, JobBusyError
 from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
@@ -98,6 +98,7 @@ class PersonUpdateRequest(BaseModel):
 class PersonMergeRequest(BaseModel):
     target_id: int
     source_ids: List[int] = Field(..., min_length=1)
+    new_name: Optional[str] = None
 
 
 class ClusterFacesRequest(BaseModel):
@@ -487,7 +488,10 @@ def create_app(
         media_type: str = Query(default="all"),
         date_from: Optional[str] = Query(default=None),
         date_to: Optional[str] = Query(default=None),
+        time_from: Optional[str] = Query(default=None),
+        time_to: Optional[str] = Query(default=None),
         location: Optional[str] = Query(default=None),
+        camera: Optional[str] = Query(default=None),
         objects: Optional[str] = Query(default=None, description="Čárkou oddělené štítky předmětů (EN nebo CZ)"),
         person_ids: Optional[str] = Query(default=None, description="Čárkou oddělená ID osob"),
         custom_object_ids: Optional[str] = Query(default=None, description="Čárkou oddělená ID vlastních předmětů"),
@@ -511,7 +515,10 @@ def create_app(
             media_type=media_type,
             date_from=date_from or None,
             date_to=date_to or None,
+            time_from=time_from or None,
+            time_to=time_to or None,
             location=location or None,
+            camera=camera or None,
             objects=obj_list,
             person_ids=pid_list,
             folder=folder or None,
@@ -575,12 +582,27 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Nelze otevřít správce souborů: {exc}") from exc
 
-    # --- Lidé (shlukování, přejmenování, sloučení, skrytí šumu) ---
+    # --- Lidé (shlukování, přejmenování, sloučení, návrhy podobných, skrytí šumu) ---
 
     @app.get("/api/persons")
     def api_list_persons(include_hidden: bool = Query(default=False)) -> Dict[str, Any]:
         persons = db.list_persons(include_hidden=include_hidden)
         return {"total": len(persons), "persons": persons}
+
+    @app.get("/api/persons/suggestions")
+    def api_person_suggestions(
+        person_id: Optional[int] = Query(default=None),
+        min_similarity: float = Query(default=0.42, ge=0.0, le=1.0),
+        limit: int = Query(default=24, ge=1, le=100),
+    ) -> Dict[str, Any]:
+        suggestions = suggest_person_merges(
+            db=db,
+            face_store=face_store,
+            min_similarity=min_similarity,
+            limit=limit,
+            for_person_id=person_id,
+        )
+        return {"suggestions": suggestions}
 
     @app.patch("/api/persons/{person_id}")
     def api_update_person(person_id: int, payload: PersonUpdateRequest) -> Dict[str, Any]:
@@ -602,7 +624,7 @@ def create_app(
     @app.post("/api/persons/merge")
     def api_merge_persons(payload: PersonMergeRequest) -> Dict[str, Any]:
         try:
-            res = db.merge_persons(payload.target_id, payload.source_ids)
+            res = db.merge_persons(payload.target_id, payload.source_ids, new_name=payload.new_name)
             return {"ok": True, **res}
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

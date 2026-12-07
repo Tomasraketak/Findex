@@ -487,3 +487,116 @@ def cluster_faces(
         "noise_faces": noise_faces,
         "total_persons": total_persons,
     }
+
+
+def suggest_person_merges(
+    db: FindexDB,
+    face_store: VectorStore,
+    min_similarity: float = 0.42,
+    limit: int = 24,
+    for_person_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Najde dvojice shluků osob s podobným centroidem 512D embeddingů, které mohou být tentýž člověk
+    (těsně pod prahem automatického DBSCAN shlukování).
+    - Při ``for_person_id=None`` vrací nejpravděpodobnější dvojice ke sloučení (``similarity >= min_similarity``).
+    - Při zadaném ``for_person_id`` vrací ostatní osoby seřazené podle vizuální podobnosti k této osobě.
+    """
+    persons = db.list_persons(include_hidden=False)
+    if len(persons) < 2 or face_store.count <= 0:
+        return []
+
+    person_by_id: Dict[int, Dict[str, Any]] = {int(p["id"]): p for p in persons}
+    conn = db._get_conn()
+    rows = conn.execute(
+        """
+        SELECT f.person_id, f.embedding_idx
+        FROM faces f
+        JOIN persons p ON p.id = f.person_id
+        WHERE p.is_hidden = 0
+        """
+    ).fetchall()
+
+    emb_by_person: Dict[int, List[int]] = {}
+    max_idx = face_store.count
+    for r in rows:
+        pid = int(r["person_id"])
+        eidx = int(r["embedding_idx"])
+        if pid in person_by_id and 0 <= eidx < max_idx:
+            emb_by_person.setdefault(pid, []).append(eidx)
+
+    centroid_pids: List[int] = []
+    centroid_vecs: List[np.ndarray] = []
+    for p in persons:
+        pid = int(p["id"])
+        idxs = emb_by_person.get(pid)
+        if not idxs:
+            continue
+        vecs = face_store.get_vectors(idxs)
+        if vecs.shape[0] == 0:
+            continue
+        centroid_pids.append(pid)
+        centroid_vecs.append(l2_normalize(vecs.mean(axis=0)).astype(np.float32))
+
+    if len(centroid_pids) < 2:
+        return []
+
+    mat = np.vstack(centroid_vecs).astype(np.float32)
+
+    def _brief(pid: int) -> Dict[str, Any]:
+        p = person_by_id[pid]
+        return {
+            "id": pid,
+            "name": p["name"],
+            "is_named": bool(p["is_named"]),
+            "cover_crop": p.get("cover_crop"),
+            "photo_count": int(p.get("photo_count", 0)),
+            "video_count": int(p.get("video_count", 0)),
+            "media_count": int(p.get("media_count", 0)),
+        }
+
+    if for_person_id is not None:
+        if for_person_id not in centroid_pids:
+            return []
+        src_pos = centroid_pids.index(for_person_id)
+        sims = mat @ mat[src_pos]
+        candidates: List[Dict[str, Any]] = []
+        for idx, pid in enumerate(centroid_pids):
+            if pid == for_person_id:
+                continue
+            sim_val = float(sims[idx])
+            candidates.append(
+                {
+                    "person": _brief(pid),
+                    "similarity": round(max(0.0, min(1.0, sim_val)), 4),
+                }
+            )
+        candidates.sort(key=lambda c: c["similarity"], reverse=True)
+        return candidates[: max(1, int(limit))]
+
+    sim_mat = mat @ mat.T
+    pairs: List[Tuple[float, int, int]] = []
+    n = len(centroid_pids)
+    thr = float(min_similarity)
+    for i in range(n):
+        for j in range(i + 1, n):
+            sv = float(sim_mat[i, j])
+            if sv >= thr:
+                pairs.append((sv, centroid_pids[i], centroid_pids[j]))
+
+    pairs.sort(key=lambda t: t[0], reverse=True)
+    out: List[Dict[str, Any]] = []
+    for sv, pid_a, pid_b in pairs[: max(1, int(limit))]:
+        pa = person_by_id[pid_a]
+        pb = person_by_id[pid_b]
+        rank_a = (1 if pa["is_named"] else 0, int(pa.get("media_count", 0)))
+        rank_b = (1 if pb["is_named"] else 0, int(pb.get("media_count", 0)))
+        target_id, source_id = (pid_a, pid_b) if rank_a >= rank_b else (pid_b, pid_a)
+        out.append(
+            {
+                "target": _brief(target_id),
+                "source": _brief(source_id),
+                "similarity": round(max(0.0, min(1.0, sv)), 4),
+            }
+        )
+    return out

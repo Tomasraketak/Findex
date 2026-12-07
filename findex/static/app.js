@@ -8,14 +8,17 @@
   const state = {
     tab: "gallery",
     status: null,
-    facets: { objects: [], persons: [], locations: [], folders: [] },
+    facets: { objects: [], persons: [], locations: [], countries: [], cameras: [], unknown_camera_count: 0, years: [], folders: [] },
     search: {
       q: "",
       mode: "all",
       media_type: "all",
       date_from: "",
       date_to: "",
+      time_from: "",
+      time_to: "",
       location: "",
+      camera: "",
       folder: "",
       objects: [],
       person_ids: [],
@@ -28,8 +31,15 @@
     },
     people: {
       items: [],
+      suggestions: [],
+      dismissedPairs: new Set(),
       mergeMode: false,
       mergeSelection: [],
+      directMerge: {
+        source: null,
+        targetId: null,
+        candidates: [],
+      },
     },
     duplicates: {
       groups: [],
@@ -190,18 +200,93 @@
     }
   }
 
+  function syncYearSelect() {
+    const sel = $("#filter-year");
+    if (!sel) return;
+    const df = state.search.date_from || "";
+    const dt = state.search.date_to || "";
+    const m = /^(\d{4})-01-01$/.exec(df);
+    if (m && dt === `${m[1]}-12-31`) {
+      sel.value = m[1];
+    } else {
+      sel.value = "";
+    }
+  }
+
+  function syncTimePresetChips() {
+    const tf = state.search.time_from || "";
+    const tt = state.search.time_to || "";
+    $$("#time-preset-chips .time-chip").forEach((btn) => {
+      const match = Boolean(tf && tt && btn.dataset.from === tf && btn.dataset.to === tt);
+      btn.classList.toggle("active", match);
+    });
+  }
+
   function renderFacets() {
-    // Lokace
+    // Roky (rychlý výběr)
+    const yearSel = $("#filter-year");
+    if (yearSel) {
+      yearSel.innerHTML = '<option value="">Všechny roky</option>';
+      for (const y of state.facets.years || []) {
+        const opt = document.createElement("option");
+        opt.value = y.year;
+        opt.textContent = `${y.year} (${y.count.toLocaleString("cs-CZ")})`;
+        yearSel.appendChild(opt);
+      }
+      syncYearSelect();
+    }
+
+    // Místo (Státy + Města)
     const locSel = $("#filter-location");
     const prevLoc = state.search.location;
-    locSel.innerHTML = '<option value="">Všechny lokace</option>';
-    for (const loc of state.facets.locations || []) {
-      const opt = document.createElement("option");
-      opt.value = loc.label;
-      opt.textContent = `${loc.label} (${loc.count})`;
-      locSel.appendChild(opt);
+    locSel.innerHTML = '<option value="">Všechna místa</option>';
+    const countries = state.facets.countries || [];
+    const locations = state.facets.locations || [];
+    if (countries.length) {
+      const grpC = document.createElement("optgroup");
+      grpC.label = "Státy";
+      for (const c of countries) {
+        const opt = document.createElement("option");
+        opt.value = c.country;
+        opt.textContent = `${c.country} (${c.count.toLocaleString("cs-CZ")})`;
+        grpC.appendChild(opt);
+      }
+      locSel.appendChild(grpC);
+    }
+    if (locations.length) {
+      const grpL = document.createElement("optgroup");
+      grpL.label = "Města";
+      for (const loc of locations) {
+        const opt = document.createElement("option");
+        opt.value = loc.label;
+        opt.textContent = `${loc.label} (${loc.count.toLocaleString("cs-CZ")})`;
+        grpL.appendChild(opt);
+      }
+      locSel.appendChild(grpL);
     }
     locSel.value = prevLoc;
+
+    // Zařízení / Fotoaparát
+    const camSel = $("#filter-camera");
+    if (camSel) {
+      const prevCam = state.search.camera;
+      camSel.innerHTML = '<option value="">Všechna zařízení</option>';
+      const cams = state.facets.cameras || [];
+      for (const cam of cams) {
+        const opt = document.createElement("option");
+        opt.value = cam.camera;
+        opt.textContent = `${cam.camera} (${cam.count.toLocaleString("cs-CZ")})`;
+        camSel.appendChild(opt);
+      }
+      const unkCnt = Number(state.facets.unknown_camera_count || 0);
+      if (unkCnt > 0 && cams.length > 0) {
+        const opt = document.createElement("option");
+        opt.value = "__unknown__";
+        opt.textContent = `Bez údaje o zařízení (${unkCnt.toLocaleString("cs-CZ")})`;
+        camSel.appendChild(opt);
+      }
+      camSel.value = prevCam;
+    }
 
     // Složky
     const fldSel = $("#filter-folder");
@@ -214,6 +299,20 @@
       fldSel.appendChild(opt);
     }
     fldSel.value = prevFld;
+
+    // Našeptávač jmen osob (pro přejmenování / sloučení podle jména)
+    const namesDl = $("#person-names-list");
+    if (namesDl) {
+      const seen = new Set();
+      namesDl.innerHTML = "";
+      for (const p of state.facets.persons || []) {
+        if (!p.is_named || !p.name || seen.has(p.name.toLowerCase())) continue;
+        seen.add(p.name.toLowerCase());
+        const opt = document.createElement("option");
+        opt.value = p.name;
+        namesDl.appendChild(opt);
+      }
+    }
 
     renderSidebarPersons();
     renderSidebarObjects();
@@ -301,13 +400,32 @@
         state.search.date_to = "";
         $("#filter-date-from").value = "";
         $("#filter-date-to").value = "";
+        syncYearSelect();
+        runSearch(true);
+      });
+    }
+    if (state.search.time_from || state.search.time_to) {
+      addChip(`Čas: ${state.search.time_from || "…"} – ${state.search.time_to || "…"}`, () => {
+        state.search.time_from = "";
+        state.search.time_to = "";
+        $("#filter-time-from").value = "";
+        $("#filter-time-to").value = "";
+        syncTimePresetChips();
         runSearch(true);
       });
     }
     if (state.search.location) {
-      addChip(`Lokace: ${state.search.location}`, () => {
+      addChip(`Místo: ${state.search.location}`, () => {
         state.search.location = "";
         $("#filter-location").value = "";
+        runSearch(true);
+      });
+    }
+    if (state.search.camera) {
+      const camLabel = state.search.camera === "__unknown__" ? "Bez údaje o zařízení" : state.search.camera;
+      addChip(`Zařízení: ${camLabel}`, () => {
+        state.search.camera = "";
+        $("#filter-camera").value = "";
         runSearch(true);
       });
     }
@@ -362,7 +480,10 @@
     params.set("media_type", state.search.media_type);
     if (state.search.date_from) params.set("date_from", state.search.date_from);
     if (state.search.date_to) params.set("date_to", state.search.date_to);
+    if (state.search.time_from) params.set("time_from", state.search.time_from);
+    if (state.search.time_to) params.set("time_to", state.search.time_to);
     if (state.search.location) params.set("location", state.search.location);
+    if (state.search.camera) params.set("camera", state.search.camera);
     if (state.search.folder) params.set("folder", state.search.folder);
     if (state.search.objects.length) params.set("objects", state.search.objects.join(","));
     if (state.search.person_ids.length) params.set("person_ids", state.search.person_ids.join(","));
@@ -578,22 +699,37 @@
     btnCopy.onclick = () => copyText(d.abs_path || d.rel_path, "Cesta zkopírována");
     actionsWrap.appendChild(btnCopy);
 
-    // Metadata tabulka
+    // Metadata tabulka (místo a zařízení jsou rovnou klikatelné filtry)
     const sourceLabels = { exif: "EXIF", video_meta: "Video", filename: "Název souboru", mtime: "Datum souboru" };
-    const metaRows = [
-      ["Typ", d.media_type === "video" ? `Video (${d.duration_str || "00:00"})` : "Fotografie"],
-      ["Datum", d.taken_at ? `${d.taken_at} (${sourceLabels[d.taken_at_source] || d.taken_at_source || ""})` : "–"],
-      ["Rozlišení", d.width && d.height ? `${d.width} × ${d.height} px` : "–"],
-      ["Velikost", `${d.file_size_human} (${Number(d.file_size || 0).toLocaleString("cs-CZ")} B)`],
-      ["Lokace", d.location || "–"],
-      ["Fotoaparát", d.camera_model || "–"],
-    ];
+    const metaGrid = $("#lb-meta-grid");
+    metaGrid.innerHTML = "";
+    const addMetaRow = (label, value, onClick = null) => {
+      const dt = document.createElement("dt");
+      dt.textContent = label;
+      const dd = document.createElement("dd");
+      if (onClick && value && value !== "–") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "lb-meta-link";
+        btn.title = `Filtrovat podle: ${value}`;
+        btn.textContent = value;
+        btn.addEventListener("click", onClick);
+        dd.appendChild(btn);
+      } else {
+        dd.textContent = value;
+      }
+      metaGrid.appendChild(dt);
+      metaGrid.appendChild(dd);
+    };
+    addMetaRow("Typ", d.media_type === "video" ? `Video (${d.duration_str || "00:00"})` : "Fotografie");
+    addMetaRow("Datum a čas", d.taken_at ? `${d.taken_at} (${sourceLabels[d.taken_at_source] || d.taken_at_source || ""})` : "–");
+    addMetaRow("Rozlišení", d.width && d.height ? `${d.width} × ${d.height} px` : "–");
+    addMetaRow("Velikost", `${d.file_size_human} (${Number(d.file_size || 0).toLocaleString("cs-CZ")} B)`);
+    addMetaRow("Místo", d.location || "–", d.location ? () => { closeLightbox(); filterByLocation(d.location); } : null);
+    addMetaRow("Zařízení", d.camera_model || "–", d.camera_model ? () => { closeLightbox(); filterByCamera(d.camera_model); } : null);
     if (d.gps_lat != null && d.gps_lon != null) {
-      metaRows.push(["GPS", `${Number(d.gps_lat).toFixed(5)}, ${Number(d.gps_lon).toFixed(5)}`]);
+      addMetaRow("GPS", `${Number(d.gps_lat).toFixed(5)}, ${Number(d.gps_lon).toFixed(5)}`);
     }
-    $("#lb-meta-grid").innerHTML = metaRows
-      .map(([k, v]) => `<dt>${escHtml(k)}</dt><dd>${escHtml(v)}</dd>`)
-      .join("");
 
     // EXIF pills
     const exif = d.exif || {};
@@ -725,6 +861,21 @@
     state.search.person_ids = [personId];
     switchTab("gallery");
     renderSidebarPersons();
+    runSearch(true);
+  }
+
+  function filterByLocation(location) {
+    state.search.location = location;
+    $("#filter-location").value = location;
+    switchTab("gallery");
+    runSearch(true);
+  }
+
+  function filterByCamera(camera) {
+    state.search.camera = camera;
+    const sel = $("#filter-camera");
+    if (sel) sel.value = camera;
+    switchTab("gallery");
     runSearch(true);
   }
 
@@ -1582,8 +1733,76 @@
       const data = await apiJson(`/api/persons?include_hidden=${includeHidden}`);
       state.people.items = data.persons || [];
       renderPeopleGrid();
+      loadPersonSuggestions();
     } catch (e) {
       showToast(`Chyba načtení osob: ${e.message}`, "err");
+    }
+  }
+
+  async function loadPersonSuggestions() {
+    try {
+      const data = await apiJson("/api/persons/suggestions?min_similarity=0.42&limit=12");
+      state.people.suggestions = data.suggestions || [];
+      renderPersonSuggestions();
+    } catch (_) {
+      state.people.suggestions = [];
+      renderPersonSuggestions();
+    }
+  }
+
+  function renderPersonSuggestions() {
+    const box = $("#people-suggestions");
+    const listEl = $("#people-suggestions-list");
+    if (!box || !listEl) return;
+    const active = (state.people.suggestions || []).filter((pair) => {
+      const key = [Math.min(pair.target.id, pair.source.id), Math.max(pair.target.id, pair.source.id)].join(":");
+      return !state.people.dismissedPairs.has(key);
+    });
+    box.classList.toggle("hidden", !active.length);
+    listEl.innerHTML = "";
+    for (const pair of active) {
+      const key = [Math.min(pair.target.id, pair.source.id), Math.max(pair.target.id, pair.source.id)].join(":");
+      const card = document.createElement("div");
+      card.className = "suggest-pair";
+      const simPct = Math.round((pair.similarity || 0) * 100);
+      const renderSide = (p) => `
+        <div class="suggest-person">
+          ${p.cover_crop ? `<img src="${faceUrl(p.cover_crop)}" alt="${escHtml(p.name)}" loading="lazy" />` : `<div class="suggest-avatar-empty"></div>`}
+          <div class="suggest-person-meta">
+            <div class="suggest-person-name" title="${escHtml(p.name)}">${escHtml(p.name)}</div>
+            <div class="suggest-person-count">${p.photo_count} fotek · ${p.video_count} videí</div>
+          </div>
+        </div>`;
+      card.innerHTML = `
+        <div class="suggest-pair-faces">
+          ${renderSide(pair.target)}
+          <span class="suggest-sim" title="Vizuální podobnost obličejů">${simPct} %</span>
+          ${renderSide(pair.source)}
+        </div>
+        <div class="suggest-pair-actions">
+          <button type="button" class="btn-ghost btn-xs act-dismiss">Nejsou stejní</button>
+          <button type="button" class="btn-primary btn-xs act-merge-pair">Sloučit do jedné</button>
+        </div>
+      `;
+      card.querySelector(".act-dismiss").addEventListener("click", () => {
+        state.people.dismissedPairs.add(key);
+        renderPersonSuggestions();
+      });
+      card.querySelector(".act-merge-pair").addEventListener("click", (ev) =>
+        withBusy(ev.currentTarget, async () => {
+          try {
+            const res = await apiJson("/api/persons/merge", {
+              method: "POST",
+              body: JSON.stringify({ target_id: pair.target.id, source_ids: [pair.source.id] }),
+            });
+            showToast(`Sloučeno do osoby „${res.target_name}“`);
+            await Promise.all([loadPeople(), loadFacets(), loadStatus()]);
+          } catch (e) {
+            showToast(e.message, "err");
+          }
+        })
+      );
+      listEl.appendChild(card);
     }
   }
 
@@ -1620,6 +1839,7 @@
         <div class="person-counts">${p.photo_count} fotek · ${p.video_count} videí</div>
         <div class="person-card-actions">
           <button type="button" class="btn-card-sm act-rename">Přejmenovat</button>
+          <button type="button" class="btn-card-sm act-merge" title="Sloučit tuto osobu s jinou">Sloučit</button>
           <button type="button" class="btn-card-sm act-hide">${p.is_hidden ? "Obnovit" : "Skrýt šum"}</button>
         </div>
       `;
@@ -1645,6 +1865,7 @@
       }
 
       card.querySelector(".act-rename").onclick = () => openRenameModal(p);
+      card.querySelector(".act-merge").onclick = () => openDirectMergeModal(p);
       card.querySelector(".act-hide").onclick = async () => {
         try {
           await apiJson(`/api/persons/${p.id}`, {
@@ -1679,11 +1900,164 @@
     }
   }
 
+  function findExistingPersonByName(rawName, excludeId) {
+    const clean = (rawName || "").trim().toLowerCase();
+    if (!clean) return null;
+    const pool = state.people.items.length ? state.people.items : (state.facets.persons || []);
+    return pool.find((p) => p.id !== excludeId && !p.is_hidden && (p.name || "").trim().toLowerCase() === clean) || null;
+  }
+
+  function updateRenameMergeHint() {
+    const pid = Number($("#rename-person-id").value);
+    const val = $("#rename-person-input").value.trim();
+    const match = findExistingPersonByName(val, pid);
+    const hint = $("#rename-merge-hint");
+    const submitBtn = $("#rename-submit-btn");
+    if (match) {
+      hint.classList.add("rename-merge-alert");
+      hint.textContent = `Osoba „${match.name}“ už existuje (${match.media_count} médií) — po potvrzení se oba shluky sloučí do jedné osoby.`;
+      submitBtn.textContent = `Sloučit s „${match.name}“`;
+    } else {
+      hint.classList.remove("rename-merge-alert");
+      hint.textContent = "Tip: zadáním jména již existující osoby můžete oba shluky rovnou sloučit do jednoho.";
+      submitBtn.textContent = "Uložit jméno";
+    }
+  }
+
   function openRenameModal(person) {
     $("#rename-person-id").value = String(person.id);
     $("#rename-person-input").value = person.name;
+    updateRenameMergeHint();
     $("#rename-modal").classList.remove("hidden");
-    setTimeout(() => $("#rename-person-input").focus(), 40);
+    setTimeout(() => {
+      const inp = $("#rename-person-input");
+      inp.focus();
+      inp.select();
+    }, 40);
+  }
+
+  function closeDirectMergeModal() {
+    $("#merge-person-modal").classList.add("hidden");
+    state.people.directMerge = { source: null, targetId: null, candidates: [] };
+  }
+
+  function renderDirectMergePreview() {
+    const dm = state.people.directMerge;
+    const box = $("#merge-preview");
+    const submitBtn = $("#merge-person-submit");
+    if (!box || !dm.source) return;
+    const src = dm.source;
+    const tgtCand = dm.candidates.find((c) => c.person.id === dm.targetId);
+    const tgt = tgtCand ? tgtCand.person : null;
+    submitBtn.disabled = !tgt;
+
+    const sideHtml = (p, placeholder) => {
+      if (!p) {
+        return `<div class="merge-preview-person"><div class="merge-preview-avatar-empty"></div><div><div class="merge-target-name muted-xs">${escHtml(placeholder)}</div></div></div>`;
+      }
+      return `
+        <div class="merge-preview-person">
+          ${p.cover_crop ? `<img src="${faceUrl(p.cover_crop)}" alt="${escHtml(p.name)}" />` : `<div class="merge-preview-avatar-empty"></div>`}
+          <div class="merge-target-info">
+            <div class="merge-target-name">${escHtml(p.name)}</div>
+            <div class="merge-target-meta">${p.photo_count} fotek · ${p.video_count} videí</div>
+          </div>
+        </div>`;
+    };
+
+    box.innerHTML = `${sideHtml(src, "")}<span class="merge-preview-arrow" aria-hidden="true">→</span>${sideHtml(tgt, "Vyberte osobu níže…")}`;
+  }
+
+  function renderDirectMergeTargets() {
+    const dm = state.people.directMerge;
+    const listEl = $("#merge-target-list");
+    if (!listEl) return;
+    const q = ($("#merge-target-search").value || "").trim().toLowerCase();
+    const filtered = dm.candidates.filter((c) => !q || (c.person.name || "").toLowerCase().includes(q));
+    listEl.innerHTML = "";
+
+    if (!filtered.length) {
+      listEl.innerHTML = '<div class="muted-xs">Žádná další osoba ke sloučení.</div>';
+      return;
+    }
+
+    for (const c of filtered) {
+      const p = c.person;
+      const selected = dm.targetId === p.id;
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = `merge-target-row${selected ? " selected" : ""}`;
+      const simBadge = c.similarity != null && c.similarity >= 0.35
+        ? `<span class="merge-sim-badge">${Math.round(c.similarity * 100)} % shoda</span>`
+        : "";
+      row.innerHTML = `
+        ${p.cover_crop ? `<img src="${faceUrl(p.cover_crop)}" alt="${escHtml(p.name)}" loading="lazy" />` : `<div class="merge-target-avatar-empty"></div>`}
+        <div class="merge-target-info">
+          <div class="merge-target-name">${escHtml(p.name)}</div>
+          <div class="merge-target-meta">${p.photo_count} fotek · ${p.video_count} videí</div>
+        </div>
+        ${simBadge}
+      `;
+      row.addEventListener("click", () => {
+        dm.targetId = p.id;
+        // Předvyplnit výsledné jméno — upřednostnit již pojmenovanou osobu
+        const preferred = p.is_named ? p.name : (dm.source && dm.source.is_named ? dm.source.name : p.name);
+        $("#merge-result-name").value = preferred;
+        renderDirectMergePreview();
+        renderDirectMergeTargets();
+      });
+      listEl.appendChild(row);
+    }
+  }
+
+  async function openDirectMergeModal(sourcePerson) {
+    const allOthers = state.people.items.filter((p) => p.id !== sourcePerson.id && !p.is_hidden);
+    if (!allOthers.length) {
+      showToast("Neexistuje žádná další osoba, se kterou by šlo tento shluk sloučit.", "err");
+      return;
+    }
+
+    state.people.directMerge = {
+      source: sourcePerson,
+      targetId: null,
+      candidates: allOthers.map((p) => ({ person: p, similarity: null })),
+    };
+
+    $("#merge-person-title").textContent = `Sloučit „${sourcePerson.name}“`;
+    $("#merge-target-search").value = "";
+    $("#merge-result-name").value = sourcePerson.is_named ? sourcePerson.name : "";
+    renderDirectMergePreview();
+    renderDirectMergeTargets();
+    $("#merge-person-modal").classList.remove("hidden");
+
+    // Doplnit řazení podle vizuální podobnosti 512D embeddingů
+    try {
+      const data = await apiJson(`/api/persons/suggestions?person_id=${sourcePerson.id}&limit=100`);
+      if (!state.people.directMerge.source || state.people.directMerge.source.id !== sourcePerson.id) return;
+      const simMap = new Map();
+      for (const s of data.suggestions || []) {
+        simMap.set(s.person.id, s.similarity);
+      }
+      const merged = allOthers.map((p) => ({
+        person: p,
+        similarity: simMap.has(p.id) ? simMap.get(p.id) : null,
+      }));
+      merged.sort((a, b) => {
+        const sa = a.similarity ?? -1;
+        const sb = b.similarity ?? -1;
+        if (sb !== sa) return sb - sa;
+        return (b.person.media_count || 0) - (a.person.media_count || 0);
+      });
+      state.people.directMerge.candidates = merged;
+      // Pokud je první návrh velmi podobný (>= 0.45), rovnou ho předvybrat pro rychlé potvrzení
+      if (!state.people.directMerge.targetId && merged.length && (merged[0].similarity ?? 0) >= 0.45) {
+        const top = merged[0].person;
+        state.people.directMerge.targetId = top.id;
+        $("#merge-result-name").value = top.is_named ? top.name : (sourcePerson.is_named ? sourcePerson.name : top.name);
+        renderDirectMergePreview();
+      }
+      renderDirectMergeTargets();
+    } catch (_) {}
   }
 
   // --- Záložka Duplicity (přísně READ-ONLY) ---
@@ -2215,18 +2589,60 @@
         runSearch(true);
       });
     });
+    const yearSel = $("#filter-year");
+    if (yearSel) {
+      yearSel.addEventListener("change", (e) => {
+        const yr = e.target.value;
+        state.search.date_from = yr ? `${yr}-01-01` : "";
+        state.search.date_to = yr ? `${yr}-12-31` : "";
+        $("#filter-date-from").value = state.search.date_from;
+        $("#filter-date-to").value = state.search.date_to;
+        runSearch(true);
+      });
+    }
     $("#filter-date-from").addEventListener("change", (e) => {
       state.search.date_from = e.target.value;
+      syncYearSelect();
       runSearch(true);
     });
     $("#filter-date-to").addEventListener("change", (e) => {
       state.search.date_to = e.target.value;
+      syncYearSelect();
       runSearch(true);
+    });
+    $("#filter-time-from").addEventListener("change", (e) => {
+      state.search.time_from = e.target.value;
+      syncTimePresetChips();
+      runSearch(true);
+    });
+    $("#filter-time-to").addEventListener("change", (e) => {
+      state.search.time_to = e.target.value;
+      syncTimePresetChips();
+      runSearch(true);
+    });
+    $$("#time-preset-chips .time-chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const already =
+          state.search.time_from === btn.dataset.from && state.search.time_to === btn.dataset.to;
+        state.search.time_from = already ? "" : btn.dataset.from;
+        state.search.time_to = already ? "" : btn.dataset.to;
+        $("#filter-time-from").value = state.search.time_from;
+        $("#filter-time-to").value = state.search.time_to;
+        syncTimePresetChips();
+        runSearch(true);
+      });
     });
     $("#filter-location").addEventListener("change", (e) => {
       state.search.location = e.target.value;
       runSearch(true);
     });
+    const camSel = $("#filter-camera");
+    if (camSel) {
+      camSel.addEventListener("change", (e) => {
+        state.search.camera = e.target.value;
+        runSearch(true);
+      });
+    }
     $("#filter-folder").addEventListener("change", (e) => {
       state.search.folder = e.target.value;
       runSearch(true);
@@ -2242,19 +2658,29 @@
       state.search.media_type = "all";
       state.search.date_from = "";
       state.search.date_to = "";
+      state.search.time_from = "";
+      state.search.time_to = "";
       state.search.location = "";
+      state.search.camera = "";
       state.search.folder = "";
       state.search.objects = [];
       state.search.person_ids = [];
+      state.search.custom_object_ids = [];
       $("#search-input").value = "";
       $("#btn-clear-search").classList.add("hidden");
+      if ($("#filter-year")) $("#filter-year").value = "";
       $("#filter-date-from").value = "";
       $("#filter-date-to").value = "";
+      $("#filter-time-from").value = "";
+      $("#filter-time-to").value = "";
       $("#filter-location").value = "";
+      if ($("#filter-camera")) $("#filter-camera").value = "";
       $("#filter-folder").value = "";
+      syncTimePresetChips();
       $$("#media-type-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.type === "all"));
       $$("#search-mode-toggle .mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === "all"));
       renderSidebarPersons();
+      renderSidebarCustomObjects();
       renderSidebarObjects();
       runSearch(true);
     });
@@ -2275,7 +2701,7 @@
     $("#lightbox-modal").addEventListener("click", (e) => {
       if (e.target.id === "lightbox-modal") closeLightbox();
     });
-    // Esc a klik mimo okno zavírají i dialogy nastavení a přejmenování (dřív zůstaly viset).
+    // Esc a klik mimo okno zavírají i dialogy nastavení, přejmenování a slučování.
     const closeSettingsModal = () => $("#settings-modal").classList.add("hidden");
     const closeRenameModal = () => $("#rename-modal").classList.add("hidden");
     $("#settings-modal").addEventListener("click", (e) => {
@@ -2284,8 +2710,12 @@
     $("#rename-modal").addEventListener("click", (e) => {
       if (e.target.id === "rename-modal") closeRenameModal();
     });
+    $("#merge-person-modal").addEventListener("click", (e) => {
+      if (e.target.id === "merge-person-modal") closeDirectMergeModal();
+    });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (!$("#merge-person-modal").classList.contains("hidden")) return closeDirectMergeModal();
         if (!$("#index-modal").classList.contains("hidden")) return $("#index-modal").classList.add("hidden");
         if (!$("#rename-modal").classList.contains("hidden")) return closeRenameModal();
         if (!$("#settings-modal").classList.contains("hidden")) return closeSettingsModal();
@@ -2344,22 +2774,61 @@
       }
     }));
 
-    // Rename modal
+    // Přímý modal sloučení osoby
+    $("#merge-person-close").addEventListener("click", closeDirectMergeModal);
+    $("#merge-person-cancel").addEventListener("click", closeDirectMergeModal);
+    $("#merge-target-search").addEventListener("input", renderDirectMergeTargets);
+    $("#merge-person-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const dm = state.people.directMerge;
+      if (!dm.source || !dm.targetId) return;
+      const newName = ($("#merge-result-name").value || "").trim() || null;
+      await withBusy($("#merge-person-submit"), async () => {
+        try {
+          const res = await apiJson("/api/persons/merge", {
+            method: "POST",
+            body: JSON.stringify({
+              target_id: dm.targetId,
+              source_ids: [dm.source.id],
+              new_name: newName,
+            }),
+          });
+          closeDirectMergeModal();
+          showToast(`Osoby sloučeny do „${res.target_name}“`);
+          await Promise.all([loadPeople(), loadFacets(), loadStatus()]);
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
+    });
+
+    // Rename modal (při shodě se jménem jiné osoby nabídne rovnou sloučení do jedné)
     const closeRename = () => $("#rename-modal").classList.add("hidden");
     $("#rename-close").addEventListener("click", closeRename);
     $("#rename-cancel").addEventListener("click", closeRename);
+    $("#rename-person-input").addEventListener("input", updateRenameMergeHint);
     $("#rename-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const pid = Number($("#rename-person-id").value);
       const name = $("#rename-person-input").value.trim();
       if (!name) return;
+      const existing = findExistingPersonByName(name, pid);
       try {
-        await apiJson(`/api/persons/${pid}`, {
-          method: "PATCH",
-          body: JSON.stringify({ name }),
-        });
-        closeRename();
-        showToast(`Osoba přejmenována na „${name}“`);
+        if (existing) {
+          const res = await apiJson("/api/persons/merge", {
+            method: "POST",
+            body: JSON.stringify({ target_id: existing.id, source_ids: [pid] }),
+          });
+          closeRename();
+          showToast(`Sloučeno do existující osoby „${res.target_name}“`);
+        } else {
+          await apiJson(`/api/persons/${pid}`, {
+            method: "PATCH",
+            body: JSON.stringify({ name }),
+          });
+          closeRename();
+          showToast(`Osoba přejmenována na „${name}“`);
+        }
         await Promise.all([loadPeople(), loadFacets(), loadStatus()]);
       } catch (err) {
         showToast(err.message, "err");

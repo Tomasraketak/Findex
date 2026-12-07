@@ -109,18 +109,42 @@
         </div>
 
         <div class="filter-group">
-          <label class="filter-label">Datum pořízení</label>
+          <div class="filter-label-row">
+            <label class="filter-label" for="filter-year">Datum a čas pořízení</label>
+            <select id="filter-year" class="select-xs year-select" title="Rychlý výběr roku">
+              <option value="">Všechny roky</option>
+            </select>
+          </div>
           <div class="date-row">
-            <input type="date" id="filter-date-from" class="input-sm" title="Od data" />
+            <input type="date" id="filter-date-from" class="input-sm" title="Od data" aria-label="Od data" />
             <span class="date-sep">–</span>
-            <input type="date" id="filter-date-to" class="input-sm" title="Do data" />
+            <input type="date" id="filter-date-to" class="input-sm" title="Do data" aria-label="Do data" />
+          </div>
+          <div class="time-sublabel muted-xs">Denní doba (čas)</div>
+          <div class="date-row">
+            <input type="time" id="filter-time-from" class="input-sm" title="Čas od" aria-label="Čas od" />
+            <span class="date-sep">–</span>
+            <input type="time" id="filter-time-to" class="input-sm" title="Čas do" aria-label="Čas do" />
+          </div>
+          <div class="time-presets" id="time-preset-chips">
+            <button type="button" class="time-chip" data-from="05:00" data-to="10:59">Ráno</button>
+            <button type="button" class="time-chip" data-from="11:00" data-to="16:59">Den</button>
+            <button type="button" class="time-chip" data-from="17:00" data-to="21:59">Večer</button>
+            <button type="button" class="time-chip" data-from="22:00" data-to="04:59">Noc</button>
           </div>
         </div>
 
         <div class="filter-group">
-          <label class="filter-label" for="filter-location">Město / Stát</label>
+          <label class="filter-label" for="filter-location">Místo (Město / Stát)</label>
           <select id="filter-location" class="select-sm">
-            <option value="">Všechny lokace</option>
+            <option value="">Všechna místa</option>
+          </select>
+        </div>
+
+        <div class="filter-group">
+          <label class="filter-label" for="filter-camera">Zařízení / Fotoaparát</label>
+          <select id="filter-camera" class="select-sm">
+            <option value="">Všechna zařízení</option>
           </select>
         </div>
 
@@ -326,10 +350,20 @@
             <input type="checkbox" id="toggle-hidden-people" />
             <span>Zobrazit skrytý šum</span>
           </label>
-          <button class="btn-secondary" id="btn-merge-mode">Sloučit shluky</button>
+          <button class="btn-secondary" id="btn-merge-mode">Sloučit více osob</button>
           <button class="btn-primary" id="btn-run-cluster">Spustit shlukování</button>
         </div>
       </div>
+
+      <section class="people-suggestions hidden" id="people-suggestions" aria-live="polite">
+        <div class="people-suggestions-head">
+          <div>
+            <strong>Podobné osoby — možná jde o stejného člověka</strong>
+            <span class="muted-xs">Kliknutím sloučíte oba shluky do jedné osoby.</span>
+          </div>
+        </div>
+        <div class="people-suggestions-list" id="people-suggestions-list"></div>
+      </section>
 
       <div class="merge-banner hidden" id="merge-banner">
         <div>
@@ -614,11 +648,42 @@
         <input type="hidden" id="rename-person-id" />
         <label class="field-label">
           <span>Jméno osoby</span>
-          <input type="text" id="rename-person-input" class="input-md" placeholder="např. Tomáš, Jana…" required />
+          <input type="text" id="rename-person-input" class="input-md" list="person-names-list" placeholder="např. Tomáš, Jana…" required />
         </label>
+        <datalist id="person-names-list"></datalist>
+        <p class="muted-xs" id="rename-merge-hint">Tip: zadáním jména již existující osoby můžete oba shluky rovnou sloučit do jednoho.</p>
         <div class="dialog-footer">
           <button type="button" class="btn-ghost" id="rename-cancel">Zrušit</button>
-          <button type="submit" class="btn-primary">Uložit jméno</button>
+          <button type="submit" class="btn-primary" id="rename-submit-btn">Uložit jméno</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: SLOUČENÍ OSOBY DO JINÉ -->
+  <div class="modal-backdrop hidden" id="merge-person-modal" role="dialog" aria-modal="true" aria-labelledby="merge-person-title">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <div>
+          <span class="kicker">Sloučení dvou osob do jedné</span>
+          <h3 id="merge-person-title">Sloučit osobu</h3>
+        </div>
+        <button type="button" class="icon-btn" id="merge-person-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <form id="merge-person-form" class="dialog-body">
+        <div class="merge-preview" id="merge-preview"></div>
+        <label class="field-label">
+          <span>Vyberte druhou osobu, se kterou ji chcete sloučit</span>
+          <input type="text" id="merge-target-search" class="input-md" placeholder="Hledat osobu podle jména…" autocomplete="off" />
+        </label>
+        <div class="merge-target-list" id="merge-target-list"></div>
+        <label class="field-label">
+          <span>Výsledné jméno sloučené osoby</span>
+          <input type="text" id="merge-result-name" class="input-md" placeholder="např. Tomáš…" />
+        </label>
+        <div class="dialog-footer">
+          <button type="button" class="btn-ghost" id="merge-person-cancel">Zrušit</button>
+          <button type="submit" class="btn-primary" id="merge-person-submit" disabled>Sloučit do jedné osoby</button>
         </div>
       </form>
     </div>

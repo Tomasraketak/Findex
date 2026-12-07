@@ -32,7 +32,10 @@ class SearchQuery:
     media_type: str = "all"  # "all" | "photo" | "video"
     date_from: Optional[str] = None
     date_to: Optional[str] = None
+    time_from: Optional[str] = None  # "HH:MM" (denní doba od)
+    time_to: Optional[str] = None    # "HH:MM" (denní doba do; při time_from > time_to přes půlnoc)
     location: Optional[str] = None
+    camera: Optional[str] = None     # název zařízení / fotoaparátu nebo "__unknown__"
     objects: List[str] = field(default_factory=list)
     person_ids: List[int] = field(default_factory=list)
     custom_object_ids: List[int] = field(default_factory=list)
@@ -40,6 +43,23 @@ class SearchQuery:
     sort: str = "relevance"  # "relevance" | "newest" | "oldest" | "largest"
     limit: int = 60
     offset: int = 0
+
+
+def _normalize_hhmm(raw: Optional[str]) -> Optional[str]:
+    """Ověří a normalizuje čas dne do tvaru ``HH:MM`` (00:00–23:59), jinak vrátí ``None``."""
+    if not raw:
+        return None
+    parts = raw.strip().split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        hh = int(parts[0])
+        mm = int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return f"{hh:02d}:{mm:02d}"
 
 
 def group_video_timestamps(
@@ -173,6 +193,23 @@ class SearchEngine:
             clauses.append("substr(m.taken_at, 1, 10) <= ?")
             params.append(sq.date_to.strip()[:10])
 
+        t_from = _normalize_hhmm(sq.time_from)
+        t_to = _normalize_hhmm(sq.time_to)
+        if t_from and t_to:
+            if t_from <= t_to:
+                clauses.append("length(COALESCE(m.taken_at, '')) >= 16 AND substr(m.taken_at, 12, 5) >= ? AND substr(m.taken_at, 12, 5) <= ?")
+                params.extend([t_from, t_to])
+            else:
+                # Přes půlnoc (např. 22:00 – 04:59 pro noční fotky)
+                clauses.append("length(COALESCE(m.taken_at, '')) >= 16 AND (substr(m.taken_at, 12, 5) >= ? OR substr(m.taken_at, 12, 5) <= ?)")
+                params.extend([t_from, t_to])
+        elif t_from:
+            clauses.append("length(COALESCE(m.taken_at, '')) >= 16 AND substr(m.taken_at, 12, 5) >= ?")
+            params.append(t_from)
+        elif t_to:
+            clauses.append("length(COALESCE(m.taken_at, '')) >= 16 AND substr(m.taken_at, 12, 5) <= ?")
+            params.append(t_to)
+
         if sq.location:
             loc = sq.location.strip()
             if "," in loc:
@@ -186,6 +223,14 @@ class SearchEngine:
             else:
                 clauses.append("(LOWER(COALESCE(m.city, '')) LIKE LOWER(?) OR LOWER(COALESCE(m.country, '')) LIKE LOWER(?))")
                 params.extend([f"%{loc}%", f"%{loc}%"])
+
+        if sq.camera:
+            cam = sq.camera.strip()
+            if cam == "__unknown__":
+                clauses.append("COALESCE(m.camera_model, '') = ''")
+            else:
+                clauses.append("LOWER(COALESCE(m.camera_model, '')) = LOWER(?)")
+                params.append(cam)
 
         if sq.folder:
             fld = sq.folder.strip().replace("\\", "/").strip("/")
