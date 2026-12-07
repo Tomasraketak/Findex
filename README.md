@@ -81,6 +81,19 @@ findex check-env
    i v horní liště; okno můžete zavřít a indexaci kdykoli **Zastavit** — příště naváže tam, kde skončila.
 4. Po připojení nového disku nebo přidání fotek stačí znovu kliknout na **Indexovat** — zpracují se jen nové a změněné soubory.
 
+## 🎮 Indexace běží jen na procesoru? (GPU akcelerace)
+
+V okně **Indexovat** je panel, který ukazuje, na čem běží jednotlivé AI modely (popis scény, předměty, obličeje, text) — **GPU** nebo **CPU**.
+Když něco běží na CPU, Findex napíše proč. Nejčastější příčiny a jejich automatická oprava:
+
+* **PyTorch bez CUDA** (z PyPI se na Windows instaluje verze jen pro procesor) → přeinstaluje se verze pro CUDA 12.8 (RTX 50xx / Blackwell ji vyžaduje).
+* **CPU `onnxruntime` přepsal `onnxruntime-gpu`** (stáhne ho knihovna RapidOCR) → CPU balíček se odinstaluje a GPU verze se nainstaluje znovu.
+* **onnxruntime-gpu nenajde CUDA/cuDNN** → knihovny se doinstalují jako pip balíčky.
+
+Oprava proběhne **automaticky při dalším spuštění zástupcem Findex** (jednou; průběh je vidět v okně konzole, stahuje se cca 3 GB).
+Ručně ji spustíte dvojklikem na **`opravit_gpu.bat`** (nebo `.venv\Scripts\python.exe -m findex.gpu_repair`).
+OCR na GPU běží jako jediná sdílená instance, takže zbytečně nezabírá VRAM.
+
 ## 💻 Použití (CLI i Webové rozhraní)
 
 ### 1. Ověření prostředí

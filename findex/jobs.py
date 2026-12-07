@@ -90,6 +90,7 @@ class IndexJobManager:
             "current": "",
             "result": None,
             "error": None,
+            "accel": None,
         }
 
     # --- Veřejné API ---
@@ -102,6 +103,12 @@ class IndexJobManager:
     def status(self) -> Dict[str, Any]:
         with self._lock:
             st = dict(self._state)
+            indexer = self._indexer
+        if indexer is not None:
+            try:
+                st["accel"] = indexer.accel_report()
+            except Exception:
+                pass
         if st["running"] and st["started_at"]:
             st["elapsed_sec"] = round(time.time() - st["started_at"], 1)
         return st
@@ -216,6 +223,10 @@ class IndexJobManager:
                 d_res = find_duplicates(self.db, self.config)
                 result["duplicate_groups"] = int(d_res.get("group_count", 0))
 
+            try:
+                self._update(accel=indexer.accel_report())
+            except Exception:
+                pass
             final = "stopped" if result.get("interrupted") else "done"
             self._update(stage=final, stage_label=STAGE_LABELS[final], result=result, current="")
         except Exception as exc:  # noqa: BLE001 — chyba se musí zobrazit v UI, ne shodit server

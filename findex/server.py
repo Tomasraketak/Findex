@@ -267,6 +267,15 @@ def create_app(
         except JobBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.get("/api/hardware")
+    def api_hardware(refresh: bool = Query(default=False)) -> Dict[str, Any]:
+        """Je GPU skutečně využitá? (PyTorch CUDA + onnxruntime-gpu) a jak to případně opravit."""
+        if mock_ai:
+            return {"mock": True, "problems": [], "gpu_name": None}
+        from findex.gpu_runtime import cached_gpu_diagnosis
+
+        return cached_gpu_diagnosis(refresh=refresh)
+
     @app.post("/api/index/stop")
     def api_index_stop() -> Dict[str, Any]:
         return index_jobs.stop()

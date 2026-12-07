@@ -436,6 +436,18 @@
           <button type="button" class="btn-secondary" id="index-change-archive">Změnit…</button>
         </div>
 
+        <!-- Na čem indexace poběží (GPU / CPU) -->
+        <div class="accel-panel hidden" id="accel-panel" aria-live="polite">
+          <div class="accel-head">
+            <span class="accel-dot" id="accel-dot"></span>
+            <span class="accel-title" id="accel-title">Kontroluji grafickou kartu…</span>
+            <button type="button" class="btn-ghost btn-xs" id="accel-refresh" title="Zkontrolovat znovu"><svg class="icon"><use href="#i-refresh"/></svg></button>
+          </div>
+          <ul class="accel-models" id="accel-models"></ul>
+          <ul class="accel-problems" id="accel-problems"></ul>
+          <p class="accel-fix muted-xs hidden" id="accel-fix"></p>
+        </div>
+
         <!-- Připraveno ke spuštění -->
         <div id="index-idle">
           <p class="muted-sm">
