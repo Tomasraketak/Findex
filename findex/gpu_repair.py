@@ -3,18 +3,23 @@ Automatická oprava GPU akcelerace (NVIDIA / CUDA) ve virtuálním prostředí F
 
 Spuštění:  ``python -m findex.gpu_repair``  (nebo dvojklik na ``opravit_gpu.bat``)
 
-Typické příčiny, proč indexace běží jen na procesoru:
+Typické příčiny, proč indexace běží na procesoru nebo na Windows vyskakují chyby DLL:
 
 1. **PyTorch bez CUDA** — z PyPI se na Windows instaluje verze jen pro CPU
    (stane se to např. když ``pip install -r requirements.txt`` „povýší“ torch).
    → Přeinstaluje se PyTorch z indexu CUDA 12.8 (nutné pro RTX 50xx / Blackwell).
-2. **CPU ``onnxruntime`` přepsal ``onnxruntime-gpu``** — oba balíčky sdílí stejnou
-   složku ``onnxruntime``; RapidOCR si jako závislost stáhne CPU verzi a ta „vyhraje“.
-   → CPU balíček se odinstaluje a ``onnxruntime-gpu`` se nainstaluje znovu.
-3. **onnxruntime-gpu nenajde knihovny CUDA/cuDNN** → doinstalují se jako pip balíčky
-   (``onnxruntime-gpu[cuda,cudnn]``).
+2. **Duplicitní cuDNN 9 DLL (``torch\\lib`` vs. ``nvidia\\cudnn\\bin``)** — instalace
+   ``nvidia-cudnn-cu12`` / ``nvidia-cudnn-cu13`` vedle PyTorch na Windows míchá dvě různé
+   verze cuDNN 9 a způsobuje vyskakovací chyby *„Vstupní bod procedury nebyl nalezen“*.
+   → Konfliktní balíčky ``nvidia-cudnn-*`` se odstraní, protože ``torch\\lib`` už obsahuje
+   kompletní sadu CUDA + cuDNN 9.
+3. **CPU ``onnxruntime`` nebo nekompatibilní CUDA 13 verze ``onnxruntime-gpu >= 1.27``** —
+   RapidOCR/InsightFace jako závislost stáhnou CPU ``onnxruntime``, nebo pip nainstaluje
+   ``onnxruntime-gpu 1.27+`` (CUDA 13.0) vedle PyTorch CUDA 12.8.
+   → Odstraní se CPU balíček a nainstaluje se přesná verze ``onnxruntime-gpu`` odpovídající
+   CUDA verzi PyTorch (``>=1.21.0,<1.27.0`` pro CUDA 12.8).
 
-Každý krok se po provedení ověřuje v čerstvém procesu Pythonu.
+Každý krok se po provedení ověřuje v čerstvém procesu Pythonu s potlačenými Win32 DLL dialogy.
 """
 
 from __future__ import annotations
@@ -27,12 +32,38 @@ import sys
 import time
 from typing import Any, Dict, List, Optional
 
+from findex.gpu_runtime import (
+    configure_windows_dll_paths,
+    find_nvidia_cudnn_bin_dirs,
+    has_duplicate_cudnn_conflict,
+    ort_cuda_version_mismatch,
+    torch_has_bundled_cudnn,
+)
+
 # Zvýšit, když se změní logika opravy — spouštěč pak opravu jednou spustí znovu.
-REPAIR_VERSION = 1
+REPAIR_VERSION = 2
 TORCH_CUDA_INDEX = "https://download.pytorch.org/whl/cu128"
+ORT_GPU_CUDA12_SPEC = "onnxruntime-gpu>=1.21.0,<1.27.0"
+ORT_GPU_CUDA13_SPEC = "onnxruntime-gpu>=1.27.0"
+
+# NVIDIA runtime/cuDNN pip balíčky, které na Windows kolidují s DLL přibalenými v torch\lib
+_CONFLICTING_NVIDIA_PKGS = (
+    "nvidia-cudnn-cu13",
+    "nvidia-cudnn-cu12",
+    "nvidia-cuda-runtime",
+    "nvidia-cuda-runtime-cu12",
+    "nvidia-cuda-nvrtc",
+    "nvidia-cuda-nvrtc-cu12",
+    "nvidia-cufft",
+    "nvidia-cufft-cu12",
+    "nvidia-curand",
+    "nvidia-curand-cu12",
+)
 
 _PROBE_TORCH = r"""
 import json
+from findex.gpu_runtime import configure_windows_dll_paths
+configure_windows_dll_paths()
 out = {"ok": False, "cuda_build": None, "cuda": False, "arch_ok": None, "name": None, "error": None}
 try:
     import torch
@@ -54,7 +85,9 @@ print("@@PROBE@@" + json.dumps(out))
 """
 
 _PROBE_ORT = r"""
-import json
+import json, os
+from findex.gpu_runtime import configure_windows_dll_paths, find_torch_lib_dir
+configure_windows_dll_paths()
 out = {"ok": False, "providers": [], "session_providers": [], "version": None, "error": None}
 try:
     try:
@@ -67,7 +100,16 @@ try:
     out["version"] = ort.__version__
     if hasattr(ort, "preload_dlls"):
         try:
-            ort.preload_dlls()
+            tlib = find_torch_lib_dir()
+            if os.name == "nt" and tlib and any(tlib.glob("cudnn*64_9.dll")):
+                ort.preload_dlls(cuda=True, cudnn=True, msvc=True, directory=str(tlib))
+            else:
+                ort.preload_dlls()
+        except TypeError:
+            try:
+                ort.preload_dlls()
+            except Exception:
+                pass
         except Exception:
             pass
     out["providers"] = list(ort.get_available_providers())
@@ -109,6 +151,49 @@ def _say(msg: str) -> None:
             f.write(msg + "\n")
     except Exception:
         pass
+
+
+def ort_gpu_spec_for_torch(torch_cuda_build: Optional[str]) -> str:
+    """Vybere kompatibilní větev ``onnxruntime-gpu`` podle CUDA major verze PyTorch."""
+    if torch_cuda_build:
+        major_str = str(torch_cuda_build).strip().split(".")[0]
+        if major_str.isdigit() and int(major_str) >= 13:
+            return ORT_GPU_CUDA13_SPEC
+    return ORT_GPU_CUDA12_SPEC
+
+
+def clean_conflicting_nvidia_cudnn() -> bool:
+    """
+    Na Windows odstraní konfliktní duplicitní ``nvidia-cudnn-*`` (a doprovodné CUDA wheel
+    knihovny), pokud ``torch\\lib`` již obsahuje vlastní cuDNN 9 DLL.
+    Tím odstraní chyby *„Vstupní bod procedury ... cudnn_*64_9.dll nebyl nalezen“*.
+    """
+    if os.name != "nt":
+        return False
+    if not torch_has_bundled_cudnn():
+        return False
+
+    dists = set(_installed_dists())
+    to_remove = [p for p in _CONFLICTING_NVIDIA_PKGS if p in dists]
+    removed_any = False
+
+    if to_remove:
+        _say("   Odstraňuji konfliktní duplicitní NVIDIA/cuDNN balíčky (kolidují s torch\\lib): " + ", ".join(to_remove))
+        _pip(["uninstall", "-y"] + to_remove)
+        removed_any = True
+
+    # Odstranit i případné zbytkové DLL soubory v site-packages\nvidia\cudnn\bin
+    for nv_bin in find_nvidia_cudnn_bin_dirs():
+        if any(nv_bin.glob("cudnn*64_9.dll")):
+            nv_cudnn_root = nv_bin.parent
+            try:
+                shutil.rmtree(nv_cudnn_root)
+                _say(f"   Smazána duplicitní složka cuDNN: {nv_cudnn_root}")
+                removed_any = True
+            except Exception as exc:
+                _say(f"   [VAROVÁNÍ] Nepodařilo se smazat {nv_cudnn_root}: {exc}")
+
+    return removed_any
 
 
 def wait_for_pid_exit(pid: int, timeout: float = 120.0) -> bool:
@@ -165,6 +250,7 @@ def _probe(code: str, timeout: int = 180) -> Dict[str, Any]:
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            cwd=APP_DIR,
         )
     except Exception as exc:
         return {"ok": False, "error": repr(exc)}
@@ -237,7 +323,9 @@ def marker_path() -> str:
 
 
 def repair_needed() -> bool:
-    """Spouštěč volá opravu jen jednou (a znovu po změně REPAIR_VERSION)."""
+    """Spouštěč volá opravu jen jednou (a znovu po změně REPAIR_VERSION nebo při konfliktu cuDNN)."""
+    if has_duplicate_cudnn_conflict():
+        return True
     try:
         with open(marker_path(), "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -274,30 +362,50 @@ def fix_torch() -> Dict[str, Any]:
         _say("   [CHYBA] Instalace PyTorch s CUDA selhala (není k dispozici pro tuto verzi Pythonu?).")
         _say("           Pokud nic nepomůže: nainstalujte Python 3.12, smažte složku .venv a spusťte setup.bat.")
         _pip(["install", "torch", "torchvision"])  # aby aplikace aspoň běžela
+    clean_conflicting_nvidia_cudnn()
     st = _probe(_PROBE_TORCH)
     _say(f"   {'OK — GPU: ' + str(st.get('name')) if st.get('ok') else '[STÁLE CPU] ' + str(st.get('error') or '')}")
     return st
 
 
-def fix_onnxruntime() -> Dict[str, Any]:
+def fix_onnxruntime(torch_cuda_build: Optional[str] = None) -> Dict[str, Any]:
     _say("\n[2/2] ONNX Runtime (rozpoznávání obličejů InsightFace + čtení textu RapidOCR)")
+    clean_conflicting_nvidia_cudnn()
+
+    target_spec = ort_gpu_spec_for_torch(torch_cuda_build)
     dists = _installed_dists()
     st = _probe(_PROBE_ORT)
     cpu_conflict = "onnxruntime" in dists
-    if st.get("ok") and not cpu_conflict:
-        _say(f"   OK — onnxruntime-gpu {st.get('version')} běží na CUDA.")
+    cuda_mismatch = ort_cuda_version_mismatch(torch_cuda_build, st.get("version"))
+
+    if st.get("ok") and not cpu_conflict and not cuda_mismatch:
+        _say(f"   OK — onnxruntime-gpu {st.get('version')} běží na CUDA (sdílí knihovny z PyTorch).")
         return st
-    if cpu_conflict or "onnxruntime-gpu" not in dists:
-        _say("   Je nainstalovaný CPU balíček onnxruntime (přepisuje GPU verzi) → nahrazuji ho onnxruntime-gpu.")
+
+    if cpu_conflict or cuda_mismatch or "onnxruntime-gpu" not in dists or not st.get("ok"):
+        if cuda_mismatch:
+            _say(f"   {cuda_mismatch} → instaluji {target_spec}.")
+        elif cpu_conflict or "onnxruntime-gpu" not in dists:
+            _say(f"   Je nainstalovaný CPU balíček onnxruntime (přepisuje GPU verzi) → nahrazuji ho {target_spec}.")
+        else:
+            _say(f"   Přeinstalovávám {target_spec} pro sladění s PyTorch CUDA {torch_cuda_build or '12.8'}.")
+
         _pip(["uninstall", "-y", "onnxruntime", "onnxruntime-gpu"])
-        _pip(["install", "--force-reinstall", "onnxruntime-gpu>=1.20.0"])
+        _pip(["install", "--force-reinstall", target_spec])
+        clean_conflicting_nvidia_cudnn()
         st = _probe(_PROBE_ORT)
         if st.get("ok"):
             _say(f"   OK — onnxruntime-gpu {st.get('version')} běží na CUDA.")
             return st
-    _say("   onnxruntime-gpu nenašel knihovny CUDA/cuDNN → doinstalovávám je (nvidia-cudnn / cuda runtime).")
-    _pip(["install", "onnxruntime-gpu[cuda,cudnn]>=1.21.0"])
-    st = _probe(_PROBE_ORT)
+
+    # Pouze pokud torch\lib NEOBSAHUJE vlastní cuDNN 9 (např. Linux / atypický build),
+    # můžeme bezpečně doinstalovat [cuda,cudnn] se sladěnou CUDA verzí — nikdy ne vedle Windows torch\lib!
+    if not (os.name == "nt" and torch_has_bundled_cudnn()):
+        extras_spec = target_spec.replace("onnxruntime-gpu", "onnxruntime-gpu[cuda,cudnn]", 1)
+        _say(f"   onnxruntime-gpu nenašel knihovny CUDA/cuDNN → doinstalovávám {extras_spec}.")
+        _pip(["install", extras_spec])
+        st = _probe(_PROBE_ORT)
+
     _say(
         f"   {'OK — běží na CUDA.' if st.get('ok') else '[STÁLE CPU] obličeje a OCR poběží na procesoru. ' + str(st.get('error') or '')}"
     )
@@ -305,6 +413,7 @@ def fix_onnxruntime() -> Dict[str, Any]:
 
 
 def run_repair() -> int:
+    configure_windows_dll_paths()
     try:
         with open(LOG_PATH, "w", encoding="utf-8") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
@@ -324,8 +433,11 @@ def run_repair() -> int:
     if sys.version_info >= (3, 13):
         _say("[UPOZORNĚNÍ] Prostředí běží na Pythonu 3.13+, pro OCR doporučujeme Python 3.12 (viz README).")
 
+    # Nejdřív vyčistit případné staré duplicitní nvidia-cudnn-* DLL, aby ani úvodní probe neházel chyby
+    clean_conflicting_nvidia_cudnn()
+
     torch_st = fix_torch()
-    ort_st = fix_onnxruntime()
+    ort_st = fix_onnxruntime(torch_st.get("cuda_build"))
     torch_ok, ort_ok = bool(torch_st.get("ok")), bool(ort_st.get("ok"))
     _write_marker({"gpu": gpu, "torch_ok": torch_ok, "ort_ok": ort_ok})
 

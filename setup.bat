@@ -38,7 +38,7 @@ if errorlevel 1 (
     ".\.venv\Scripts\pip.exe" install --upgrade torch torchvision
 )
 
-".\.venv\Scripts\python.exe" -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 3)"
+".\.venv\Scripts\python.exe" -c "import sys; from findex.gpu_runtime import configure_windows_dll_paths; configure_windows_dll_paths(); import torch; sys.exit(0 if torch.cuda.is_available() else 3)"
 if errorlevel 3 (
     echo [UPOZORNENI] PyTorch nevidi NVIDIA GPU - zkousim preinstalovat CUDA 12.8 verzi...
     ".\.venv\Scripts\pip.exe" install --force-reinstall --no-deps torch torchvision --index-url https://download.pytorch.org/whl/cu128

@@ -2,23 +2,212 @@
 Zprovoznění GPU akcelerace za běhu a hlášení, na čem který model skutečně běží.
 
 ONNX Runtime (InsightFace, RapidOCR) na Windows potřebuje najít knihovny CUDA a cuDNN.
-Když je nenajde, *potichu* přejde na procesor. Nejspolehlivější zdroj těch knihoven je
-nainstalovaný PyTorch s CUDA — proto nejdřív importujeme torch (načte své DLL)
-a pak zavoláme ``onnxruntime.preload_dlls()`` (ORT >= 1.21).
+Nejspolehlivější zdroj je nainstalovaný PyTorch s CUDA (``torch\\lib``) — proto:
+1. Na Windows potlačíme blokující systémové dialogy (``SetErrorMode``) a upřednostníme
+   jedinou konzistentní sadu cuDNN 9 DLL (``torch\\lib``), aby se nikdy nemíchaly dvě různé
+   minor verze cuDNN 9 (``torch\\lib`` vs. ``nvidia\\cudnn\\bin`` → chyba „Vstupní bod
+   procedury nebyl nalezen“).
+2. Nejdřív importujeme ``torch`` a pak zavoláme ``onnxruntime.preload_dlls(directory=torch_lib)``
+   (ORT >= 1.21), takže ONNX Runtime sdílí přesně ty samé DLL jako PyTorch.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import site
+import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
+_dll_configured = False
+_dll_handles: List[Any] = []
 _prepared = False
 _prepare_lock = threading.Lock()
+
+
+def _site_packages_dirs() -> List[Path]:
+    dirs: List[Path] = []
+    seen: set[str] = set()
+    candidates: List[str] = []
+    try:
+        candidates.extend(site.getsitepackages())
+    except Exception:
+        pass
+    for p in sys.path:
+        if p and "site-packages" in p.lower():
+            candidates.append(p)
+    for raw in candidates:
+        try:
+            rp = Path(raw).resolve()
+        except Exception:
+            continue
+        key = str(rp).lower()
+        if key not in seen and rp.is_dir():
+            seen.add(key)
+            dirs.append(rp)
+    return dirs
+
+
+def find_torch_lib_dir() -> Optional[Path]:
+    """Najde ``site-packages/torch/lib`` bez importu PyTorch."""
+    for sp in _site_packages_dirs():
+        cand = sp / "torch" / "lib"
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def torch_has_bundled_cudnn() -> bool:
+    """True, pokud ``torch\\lib`` obsahuje vlastní cuDNN 9 DLL (standard u Windows PyTorch CUDA)."""
+    tlib = find_torch_lib_dir()
+    return bool(tlib and any(tlib.glob("cudnn*64_9.dll")))
+
+
+def find_nvidia_cudnn_bin_dirs() -> List[Path]:
+    """Najde případné ``site-packages/nvidia/cudnn/bin`` složky v aktuálním prostředí."""
+    found: List[Path] = []
+    for sp in _site_packages_dirs():
+        cand = sp / "nvidia" / "cudnn" / "bin"
+        if cand.is_dir():
+            found.append(cand)
+    return found
+
+
+def has_duplicate_cudnn_conflict() -> bool:
+    """
+    True na Windows, pokud ve stejném prostředí koexistují ``torch\\lib\\cudnn*_9.dll``
+    i ``nvidia\\cudnn\\bin\\cudnn*_9.dll`` (způsobuje chyby „Vstupní bod procedury nebyl nalezen“).
+    """
+    if os.name != "nt":
+        return False
+    if not torch_has_bundled_cudnn():
+        return False
+    return any(any(d.glob("cudnn*64_9.dll")) for d in find_nvidia_cudnn_bin_dirs())
+
+
+def suppress_windows_dll_popups() -> None:
+    """
+    Nastaví Win32 ``SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX)``,
+    aby případná nekompatibilní DLL nikdy nezablokovala aplikaci vyskakovacím dialogem.
+    """
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        old = k32.SetErrorMode(0)
+        k32.SetErrorMode(old | 0x0001 | 0x8000)
+    except Exception:
+        pass
+
+
+def configure_windows_dll_paths() -> None:
+    """
+    Jednorázově (před importem ``torch`` / ``onnxruntime``) potlačí Win32 DLL dialogy
+    a vyčistí procesní ``PATH`` od konfliktních ``nvidia\\cudnn\\bin`` cest, pokud
+    ``torch\\lib`` již obsahuje vlastní cuDNN 9 DLL.
+    """
+    global _dll_configured
+    if _dll_configured:
+        return
+    _dll_configured = True
+    if os.name != "nt":
+        return
+
+    suppress_windows_dll_popups()
+    os.environ.setdefault(
+        "PYTORCH_CUDA_ALLOC_CONF",
+        "max_split_size_mb:256,garbage_collection_threshold:0.8",
+    )
+
+    tlib = find_torch_lib_dir()
+    has_torch_cudnn = bool(tlib and any(tlib.glob("cudnn*64_9.dll")))
+
+    priority_dirs: List[str] = []
+    if tlib and tlib.is_dir():
+        priority_dirs.append(str(tlib))
+        if hasattr(os, "add_dll_directory"):
+            try:
+                _dll_handles.append(os.add_dll_directory(str(tlib)))
+            except Exception:
+                pass
+
+    if not has_torch_cudnn:
+        for sp in _site_packages_dirs():
+            nv_root = sp / "nvidia"
+            if not nv_root.is_dir():
+                continue
+            for sub in sorted(nv_root.iterdir()):
+                bdir = sub / "bin"
+                if bdir.is_dir():
+                    priority_dirs.append(str(bdir))
+                    if hasattr(os, "add_dll_directory"):
+                        try:
+                            _dll_handles.append(os.add_dll_directory(str(bdir)))
+                        except Exception:
+                            pass
+
+    venv_has_cudnn = has_torch_cudnn or bool(find_nvidia_cudnn_bin_dirs())
+    cur_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    priority_lower = {p.lower().rstrip("\\/") for p in priority_dirs}
+    filtered: List[str] = []
+    for part in cur_parts:
+        low = part.lower().rstrip("\\/")
+        if low in priority_lower:
+            continue
+        if has_torch_cudnn and ("\\nvidia\\cudnn\\" in low or low.endswith("\\nvidia\\cudnn\\bin")):
+            continue
+        if venv_has_cudnn and "\\nvidia\\cudnn\\" in low:
+            continue
+        filtered.append(part)
+
+    if priority_dirs:
+        os.environ["PATH"] = os.pathsep.join(priority_dirs + filtered)
+
+
+def _parse_major_minor(version: Optional[str]) -> Optional[Tuple[int, int]]:
+    if not version:
+        return None
+    nums: List[int] = []
+    for tok in str(version).split(".")[:2]:
+        digits = "".join(ch for ch in tok if ch.isdigit())
+        if not digits:
+            return None
+        nums.append(int(digits))
+    return (nums[0], nums[1]) if len(nums) == 2 else None
+
+
+def ort_cuda_version_mismatch(
+    torch_cuda_build: Optional[str],
+    ort_version: Optional[str],
+) -> Optional[str]:
+    """
+    Od verze ``onnxruntime-gpu 1.27`` je výchozí balíček na PyPI sestaven pro CUDA 13.0,
+    zatímco verze ``1.21–1.26`` jsou pro CUDA 12.8. Vrátí popis nesouladu nebo ``None``.
+    """
+    if not torch_cuda_build or not ort_version:
+        return None
+    tc = _parse_major_minor(torch_cuda_build)
+    om = _parse_major_minor(ort_version)
+    if not tc or not om:
+        return None
+    if tc[0] == 12 and om >= (1, 27):
+        return (
+            f"Nesoulad CUDA verzí: PyTorch používá CUDA {torch_cuda_build}, ale onnxruntime-gpu "
+            f"{ort_version} vyžaduje CUDA 13 (pro CUDA 12.8 patří onnxruntime-gpu 1.26.x)."
+        )
+    if tc[0] >= 13 and om < (1, 27):
+        return (
+            f"Nesoulad CUDA verzí: PyTorch používá CUDA {torch_cuda_build}, ale onnxruntime-gpu "
+            f"{ort_version} je pro CUDA 12."
+        )
+    return None
 
 
 def prepare_onnxruntime_gpu() -> None:
@@ -30,6 +219,7 @@ def prepare_onnxruntime_gpu() -> None:
         if _prepared:
             return
         _prepared = True
+        configure_windows_dll_paths()
         try:
             import torch  # noqa: F401 — načte CUDA/cuDNN DLL z balíčku torch
 
@@ -42,7 +232,15 @@ def prepare_onnxruntime_gpu() -> None:
 
             preload = getattr(ort, "preload_dlls", None)
             if callable(preload):
-                preload()
+                tlib = find_torch_lib_dir()
+                if os.name == "nt" and tlib and any(tlib.glob("cudnn*64_9.dll")):
+                    # Načíst výhradně z torch\lib — NIKDY neskenovat kolizní nvidia\cudnn\bin!
+                    try:
+                        preload(cuda=True, cudnn=True, msvc=True, directory=str(tlib))
+                    except TypeError:
+                        preload()
+                elif not has_duplicate_cudnn_conflict():
+                    preload()
         except Exception:
             logger.debug("onnxruntime.preload_dlls() selhalo", exc_info=True)
 
@@ -80,6 +278,7 @@ def gpu_diagnosis() -> Dict[str, Any]:
     Souhrn pro UI: vidí PyTorch GPU, funguje onnxruntime-gpu, a pokud ne — proč a jak to opravit.
     Načte torch/onnxruntime, proto výsledek volající ukládá do mezipaměti.
     """
+    configure_windows_dll_paths()
     out: Dict[str, Any] = {
         "gpu_name": None,
         "vram_total_gb": None,
@@ -90,6 +289,7 @@ def gpu_diagnosis() -> Dict[str, Any]:
         "ort_version": None,
         "ort_cuda": False,
         "ort_cpu_package_conflict": False,
+        "duplicate_cudnn_conflict": has_duplicate_cudnn_conflict(),
         "problems": [],
         "fix_hint": None,
     }
@@ -134,7 +334,17 @@ def gpu_diagnosis() -> Dict[str, Any]:
         out["ort_cuda"] = ort_cuda_available()
     except Exception:
         pass
-    if not out["ort_cuda"]:
+
+    if out["duplicate_cudnn_conflict"]:
+        out["problems"].append(
+            "V prostředí jsou dvě konfliktní verze knihovny cuDNN 9 (torch\\lib i nvidia\\cudnn\\bin) — "
+            "způsobuje Windows chyby „Vstupní bod procedury nebyl nalezen“."
+        )
+
+    mismatch_msg = ort_cuda_version_mismatch(out["torch_cuda_build"], out["ort_version"])
+    if mismatch_msg:
+        out["problems"].append(mismatch_msg)
+    elif not out["ort_cuda"]:
         if out["ort_cpu_package_conflict"] or "onnxruntime-gpu" not in dists:
             out["problems"].append(
                 "Místo onnxruntime-gpu je aktivní CPU balíček onnxruntime (stáhla ho knihovna RapidOCR) — "
@@ -190,7 +400,6 @@ def spawn_repair_and_restart(pid: int) -> None:
     a Findex znovu spustí.
     """
     import subprocess
-    import sys
 
     app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cmd = [sys.executable, "-m", "findex.gpu_repair", "--wait-pid", str(pid), "--relaunch"]
