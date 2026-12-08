@@ -3628,6 +3628,9 @@ kbd {
 }
 .map-stage { position: relative; min-height: 0; }
 #map-canvas { position: absolute; inset: 0; background: #11131d; }
+#map-canvas.map-base-dark .leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(92%) saturate(85%);
+}
 .map-toolbar {
   position: absolute;
   top: 14px;

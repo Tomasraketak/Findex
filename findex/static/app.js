@@ -3262,20 +3262,27 @@
     if (autostart === true) startIndexing($("#index-start"));
   }
 
-  // --- Mapa: kde vznikly fotky a videa ---
+  // --- Mapa: kde vznikly fotky a videa (100 % bez API klíčů) ---
   const BASEMAPS = {
-    dark: [
-      "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
-      { subdomains: "abcd", maxZoom: 20, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>' },
-    ],
-    streets: [
-      "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-      { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' },
-    ],
-    sat: [
-      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-      { maxZoom: 19, attribution: "Snímky &copy; Esri, Maxar, Earthstar Geographics" },
-    ],
+    dark: {
+      url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+      opts: { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' },
+      fallbackUrl: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+      fallbackOpts: { maxZoom: 19, attribution: "Mapa &copy; Esri, OpenStreetMap" },
+      darkFilter: true,
+    },
+    streets: {
+      url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+      opts: { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' },
+      fallbackUrl: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+      fallbackOpts: { maxZoom: 19, attribution: "Mapa &copy; Esri, OpenStreetMap" },
+      darkFilter: false,
+    },
+    sat: {
+      url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      opts: { maxZoom: 19, attribution: "Snímky &copy; Esri, Maxar, Earthstar Geographics" },
+      darkFilter: false,
+    },
   };
   const MAP_PAGE = 90;
   const mapUi = {
@@ -3317,7 +3324,7 @@
     return mapUi.loading;
   }
 
-  function setBasemap(name) {
+  function setBasemap(name, useFallback = false) {
     if (!BASEMAPS[name]) name = "dark";
     localStorage.setItem("findex-map-base", name);
     $("#map-base").value = name;
@@ -3325,17 +3332,30 @@
     mapUi.tilesOk = 0;
     mapUi.tilesBad = 0;
     $("#map-offline").classList.add("hidden");
-    const [url, opts] = BASEMAPS[name];
-    mapUi.base = L.tileLayer(url, opts);
-    mapUi.base.on("tileload", () => {
+    const cfg = BASEMAPS[name];
+    const canvas = $("#map-canvas");
+    if (canvas) canvas.classList.toggle("map-base-dark", Boolean(cfg.darkFilter));
+    const url = useFallback && cfg.fallbackUrl ? cfg.fallbackUrl : cfg.url;
+    const opts = useFallback && cfg.fallbackOpts ? cfg.fallbackOpts : cfg.opts;
+    const layer = L.tileLayer(url, opts);
+    mapUi.base = layer;
+    layer.on("tileload", () => {
+      if (mapUi.base !== layer) return;
       mapUi.tilesOk++;
       $("#map-offline").classList.add("hidden");
     });
-    mapUi.base.on("tileerror", () => {
+    layer.on("tileerror", () => {
+      if (mapUi.base !== layer) return;
       mapUi.tilesBad++;
-      if (mapUi.tilesBad >= 4 && mapUi.tilesOk === 0) $("#map-offline").classList.remove("hidden");
+      if (mapUi.tilesBad >= 4 && mapUi.tilesOk === 0) {
+        if (!useFallback && cfg.fallbackUrl) {
+          setBasemap(name, true);
+        } else {
+          $("#map-offline").classList.remove("hidden");
+        }
+      }
     });
-    mapUi.base.addTo(mapUi.map);
+    layer.addTo(mapUi.map);
   }
 
   function initMap() {
