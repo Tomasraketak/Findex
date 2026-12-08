@@ -31,8 +31,10 @@ from pydantic import BaseModel, Field
 from findex import __version__
 from findex.config import (
     FindexConfig,
+    clear_resolve_cache,
     resolve_archive_root,
     resolve_media_abs_path,
+    source_statuses,
 )
 from findex.db import FindexDB
 from findex.duplicates import (
@@ -51,6 +53,10 @@ from findex.search import SearchEngine, SearchQuery
 from findex.vectors import VectorStore
 
 logger = logging.getLogger(__name__)
+
+
+def _ids(raw: Optional[str]) -> List[int]:
+    return [int(x) for x in (raw or "").split(",") if x.strip().isdigit()]
 
 
 def _parse_bbox(raw: Optional[str]) -> Optional[tuple]:
@@ -84,6 +90,23 @@ class ArchiveConfigUpdate(BaseModel):
 class IndexStartRequest(BaseModel):
     reindex_errors: bool = False
     with_post: bool = True
+    source_ids: Optional[List[int]] = None
+
+
+class SourceCreate(BaseModel):
+    root: str
+    alias: str = ""
+    volume_label: str = ""
+    subpath: str = ""
+    marker_file: str = ""
+
+
+class SourceUpdate(BaseModel):
+    alias: Optional[str] = None
+    root: Optional[str] = None
+    volume_label: Optional[str] = None
+    subpath: Optional[str] = None
+    marker_file: Optional[str] = None
 
 
 class CustomExampleRequest(BaseModel):
@@ -178,6 +201,7 @@ def create_app(
     cfg.ensure_ssd_dirs()
 
     db = FindexDB(cfg.db_path)
+    db.set_source_aliases(cfg.get_sources())
     visual_store = VectorStore(cfg.visual_vectors_path)
     face_store = VectorStore(cfg.face_vectors_path, expected_dim=512, model_name=cfg.face_model)
     search_engine = SearchEngine(cfg, db, visual_store, mock_ai=mock_ai)
@@ -320,6 +344,7 @@ def create_app(
                 "vram": vram,
                 "vram_budget_gb": cfg.vram_budget_gb,
             },
+            "sources": _sources_payload(),
             "config": {
                 "archive_root": cfg.archive_root,
                 "archive_volume_label": cfg.archive_volume_label,
@@ -333,13 +358,129 @@ def create_app(
             },
         }
 
+    # --- Zdroje: víc složek / disků s vlastními názvy ---
+
+    def _sources_payload() -> List[Dict[str, Any]]:
+        counts = db.source_counts()
+        out = []
+        for src, st in source_statuses(cfg):
+            c = counts.get(int(src["id"]), {})
+            out.append(
+                {
+                    **src,
+                    "connected": st.connected,
+                    "resolved_path": st.resolved_path,
+                    "message": st.message,
+                    "files": c.get("files", 0),
+                    "photos": c.get("photos", 0),
+                    "videos": c.get("videos", 0),
+                    "size_human": c.get("size_human", "0 B"),
+                    "last_indexed_at": c.get("last_indexed_at"),
+                }
+            )
+        return out
+
+    def _sources_changed() -> None:
+        cfg.save()
+        clear_resolve_cache()
+        db.set_source_aliases(cfg.get_sources())
+
+    def _same_place(a: str, b: str) -> bool:
+        try:
+            return Path(a).resolve() == Path(b).resolve()
+        except OSError:
+            return a.strip().lower() == b.strip().lower()
+
+    @app.get("/api/sources")
+    def api_sources() -> Dict[str, Any]:
+        return {"sources": _sources_payload()}
+
+    @app.post("/api/sources")
+    def api_source_add(payload: SourceCreate) -> Dict[str, Any]:
+        root = payload.root.strip()
+        if not root:
+            raise HTTPException(status_code=400, detail="Vyberte složku nebo disk.")
+        if not Path(root).is_dir() and not payload.volume_label.strip():
+            raise HTTPException(status_code=400, detail=f"Složka „{root}“ neexistuje nebo není dostupná.")
+        alias = payload.alias.strip()
+        for src in cfg.get_sources():
+            if src["root"] and _same_place(src["root"], root):
+                raise HTTPException(status_code=409, detail=f"Tahle složka už je přidaná jako „{src['alias']}“.")
+            if alias and src["alias"].lower() == alias.lower():
+                raise HTTPException(status_code=409, detail=f"Název „{alias}“ už má jiný zdroj — zvolte jiný.")
+        src = cfg.add_source(
+            root, alias=alias, volume_label=payload.volume_label.strip(),
+            subpath=payload.subpath.strip(), marker_file=payload.marker_file.strip(),
+        )
+        _sources_changed()
+        return {"source": next(s for s in _sources_payload() if s["id"] == src["id"]), "sources": _sources_payload()}
+
+    @app.patch("/api/sources/{source_id}")
+    def api_source_update(source_id: int, payload: SourceUpdate) -> Dict[str, Any]:
+        cur = cfg.get_source(source_id)
+        if cur is None:
+            raise HTTPException(status_code=404, detail="Zdroj nebyl nalezen.")
+        changes = payload.model_dump(exclude_none=True) if hasattr(payload, "model_dump") else payload.dict(exclude_none=True)
+        changes = {k: str(v).strip() for k, v in changes.items()}
+        if "alias" in changes:
+            if not changes["alias"]:
+                raise HTTPException(status_code=400, detail="Název nesmí být prázdný.")
+            if any(s["alias"].lower() == changes["alias"].lower() and s["id"] != source_id for s in cfg.get_sources()):
+                raise HTTPException(status_code=409, detail=f"Název „{changes['alias']}“ už má jiný zdroj.")
+        cfg.update_source(source_id, **changes)
+        _sources_changed()
+        if changes.get("alias") and changes["alias"] != cur["alias"]:
+            # Alias je ve fulltextu — přepočítat na pozadí
+            threading.Thread(target=db.resync_fts_for_source, args=(source_id,), daemon=True).start()
+        return {"sources": _sources_payload()}
+
+    @app.delete("/api/sources/{source_id}")
+    def api_source_delete(source_id: int, purge: bool = Query(default=True)) -> Dict[str, Any]:
+        """Odebere zdroj. S ``purge`` smaže i jeho záznamy z indexu (originály na disku zůstávají vždy)."""
+        if cfg.get_source(source_id) is None:
+            raise HTTPException(status_code=404, detail="Zdroj nebyl nalezen.")
+        if index_jobs.is_running or custom_jobs.is_running:
+            raise HTTPException(status_code=409, detail="Právě běží indexace nebo hledání předmětů — počkejte na dokončení.")
+        ai_jobs.yield_gpu()
+        cfg.remove_source(source_id)
+        _sources_changed()
+        deleted = 0
+        if purge:
+            res = db.delete_source_media(source_id)
+            deleted = res["deleted"]
+            conn = db._get_conn()
+            for rel in res["thumbs"]:
+                used = conn.execute(
+                    "SELECT 1 FROM media_files WHERE thumb_rel_path = ? UNION ALL SELECT 1 FROM video_frames WHERE thumb_rel_path = ? LIMIT 1",
+                    (rel, rel),
+                ).fetchone()
+                if not used:
+                    try:
+                        (cfg.thumbs_dir / rel).unlink()
+                    except OSError:
+                        pass
+        return {"deleted_files": deleted, "sources": _sources_payload()}
+
     @app.post("/api/config/archive")
     def api_update_archive_config(payload: ArchiveConfigUpdate) -> Dict[str, Any]:
-        cfg.archive_root = payload.archive_root.strip()
-        cfg.archive_volume_label = payload.archive_volume_label.strip()
-        cfg.archive_marker_file = payload.archive_marker_file.strip()
-        cfg.archive_subpath = payload.archive_subpath.strip()
-        cfg.save()
+        """Starší rozhraní (jeden archiv): upraví první zdroj, nebo ho vytvoří."""
+        root = payload.archive_root.strip()
+        first = cfg.get_source(None)
+        if first is None:
+            if root:
+                cfg.add_source(
+                    root, volume_label=payload.archive_volume_label.strip(),
+                    subpath=payload.archive_subpath.strip(), marker_file=payload.archive_marker_file.strip(),
+                )
+        else:
+            new_alias = None
+            if root and not _same_place(first["root"] or "", root):
+                new_alias = Path(root.rstrip("/\\")).name or None
+            cfg.update_source(
+                first["id"], root=root, alias=new_alias, volume_label=payload.archive_volume_label.strip(),
+                subpath=payload.archive_subpath.strip(), marker_file=payload.archive_marker_file.strip(),
+            )
+        _sources_changed()
         archive = resolve_archive_root(cfg)
         return {
             "saved": True,
@@ -378,7 +519,9 @@ def create_app(
                 detail="Archiv není dostupný — připojte disk nebo vyberte složku v nastavení HDD.",
             )
         try:
-            return index_jobs.start(reindex_errors=payload.reindex_errors, with_post=payload.with_post)
+            return index_jobs.start(
+                reindex_errors=payload.reindex_errors, with_post=payload.with_post, source_ids=payload.source_ids or None
+            )
         except JobBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -548,6 +691,7 @@ def create_app(
         objects: Optional[str] = Query(default=None, description="Čárkou oddělené štítky předmětů (EN nebo CZ)"),
         person_ids: Optional[str] = Query(default=None, description="Čárkou oddělená ID osob"),
         custom_object_ids: Optional[str] = Query(default=None, description="Čárkou oddělená ID vlastních předmětů"),
+        source_ids: Optional[str] = Query(default=None, description="Čárkou oddělená ID zdrojů (disků/složek)"),
         folder: Optional[str] = Query(default=None),
         bbox: Optional[str] = Query(default=None, description="Oblast na mapě: jih,západ,sever,východ"),
         sort: str = Query(default="relevance"),
@@ -565,6 +709,7 @@ def create_app(
         sq = SearchQuery(
             q=q,
             custom_object_ids=co_list,
+            source_ids=_ids(source_ids),
             mode=mode,
             media_type=media_type,
             date_from=date_from or None,
@@ -597,6 +742,7 @@ def create_app(
         objects: Optional[str] = Query(default=None),
         person_ids: Optional[str] = Query(default=None),
         custom_object_ids: Optional[str] = Query(default=None),
+        source_ids: Optional[str] = Query(default=None),
         folder: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
         """Všechna místa, kde vznikly fotky/videa odpovídající filtrům galerie."""
@@ -613,6 +759,7 @@ def create_app(
             objects=[o.strip() for o in (objects or "").split(",") if o.strip()],
             person_ids=[int(x) for x in (person_ids or "").split(",") if x.strip().isdigit()],
             custom_object_ids=[int(x) for x in (custom_object_ids or "").split(",") if x.strip().isdigit()],
+            source_ids=_ids(source_ids),
             folder=folder or None,
         )
         return search_engine.map_points(sq)
@@ -622,7 +769,7 @@ def create_app(
         detail = db.get_media_detail(media_id)
         if not detail:
             raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
-        abs_path = resolve_media_abs_path(cfg, detail["rel_path"])
+        abs_path = resolve_media_abs_path(cfg, detail["rel_path"], detail.get("source_id"))
         detail["hdd_connected"] = abs_path is not None
         detail["abs_path"] = str(abs_path) if abs_path is not None else None
         detail.update(custom_engine.media_annotations(media_id))
@@ -670,7 +817,7 @@ def create_app(
         detail = db.get_media_detail(media_id)
         if not detail:
             raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
-        abs_path = resolve_media_abs_path(cfg, detail["rel_path"])
+        abs_path = resolve_media_abs_path(cfg, detail["rel_path"], detail.get("source_id"))
         if abs_path is None:
             raise HTTPException(
                 status_code=503,
@@ -684,7 +831,7 @@ def create_app(
         detail = db.get_media_detail(media_id)
         if not detail:
             raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
-        abs_path = resolve_media_abs_path(cfg, detail["rel_path"])
+        abs_path = resolve_media_abs_path(cfg, detail["rel_path"], detail.get("source_id"))
         if abs_path is None:
             raise HTTPException(status_code=503, detail="Externí HDD je odpojen — originál nelze otevřít.")
         try:
@@ -698,7 +845,7 @@ def create_app(
         detail = db.get_media_detail(media_id)
         if not detail:
             raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
-        abs_path = resolve_media_abs_path(cfg, detail["rel_path"])
+        abs_path = resolve_media_abs_path(cfg, detail["rel_path"], detail.get("source_id"))
         if abs_path is None:
             raise HTTPException(status_code=503, detail="Externí HDD je odpojen — složku nelze otevřít.")
         try:

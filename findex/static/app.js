@@ -23,6 +23,7 @@
       objects: [],
       person_ids: [],
       custom_object_ids: [],
+      source_ids: [],
       bbox: null,
       sort: "relevance",
       limit: 60,
@@ -165,13 +166,21 @@
       if (s.with_gps != null) $("#nav-map-count").textContent = s.with_gps;
       $("#nav-dups-count").textContent = s.duplicate_groups;
       updateGalleryOnboarding();
+      renderSidebarSources();
 
       const pill = $("#hdd-status-btn");
       const txt = $("#hdd-status-text");
-      if (data.archive.connected) {
+      const srcs = data.sources || [];
+      if (srcs.length > 1) {
+        const on = srcs.filter((x) => x.connected).length;
+        pill.classList.toggle("connected", on > 0);
+        pill.classList.toggle("disconnected", on === 0);
+        txt.textContent = `Zdroje: ${on} z ${srcs.length} připojeno`;
+        pill.title = srcs.map((x) => `${x.connected ? "●" : "○"} ${x.alias}`).join("\n");
+      } else if (data.archive.connected) {
         pill.classList.remove("disconnected");
         pill.classList.add("connected");
-        const shortPath = data.archive.volume_label || data.archive.resolved_path || "HDD";
+        const shortPath = (srcs[0] && srcs[0].alias) || data.archive.volume_label || data.archive.resolved_path || "HDD";
         txt.textContent = `HDD připojen (${shortPath})`;
         pill.title = data.archive.message;
       } else {
@@ -291,6 +300,8 @@
       }
       camSel.value = prevCam;
     }
+
+    renderSidebarSources();
 
     // Složky
     const fldSel = $("#filter-folder");
@@ -433,6 +444,13 @@
         runSearch(true);
       });
     }
+    for (const sid of state.search.source_ids) {
+      addChip(`Zdroj: ${sourceAlias(sid) || sid}`, () => {
+        state.search.source_ids = state.search.source_ids.filter((x) => x !== sid);
+        renderSidebarSources();
+        runSearch(true);
+      });
+    }
     if (state.search.bbox) {
       addChip("Oblast z mapy", () => {
         state.search.bbox = null;
@@ -491,6 +509,7 @@
     if (state.search.objects.length) params.set("objects", state.search.objects.join(","));
     if (state.search.person_ids.length) params.set("person_ids", state.search.person_ids.join(","));
     if (state.search.custom_object_ids.length) params.set("custom_object_ids", state.search.custom_object_ids.join(","));
+    if (state.search.source_ids.length) params.set("source_ids", state.search.source_ids.join(","));
     return params;
   }
 
@@ -586,7 +605,7 @@
           <div class="card-title" title="${escHtml(item.rel_path)}">${escHtml(item.filename)}</div>
           <div class="card-sub">
             <span>${escHtml(dateShort || "Bez data")}</span>
-            <span>${escHtml(item.location || item.folder || "")}</span>
+            <span title="${escHtml((item.source_alias ? item.source_alias + " / " : "") + item.folder)}">${escHtml(item.location || item.folder || item.source_alias || "")}</span>
           </div>
           ${tagsHtml ? `<div class="card-tags">${tagsHtml}</div>` : ""}
         </div>
@@ -677,7 +696,7 @@
     }
 
     $("#lb-filename").textContent = d.filename;
-    $("#lb-relpath").textContent = d.rel_path;
+    renderLightboxCrumbs(d);
 
     // Akční tlačítka podle stavu HDD
     const actionsWrap = $("#lb-actions");
@@ -2495,72 +2514,256 @@
 
   // --- Nastavení HDD modal ---
 
-  function openSettingsModal() {
-    const cfg = (state.status && state.status.config) || {};
-    $("#cfg-archive-root").value = cfg.archive_root || "";
-    $("#cfg-volume-label").value = cfg.archive_volume_label || "";
-    $("#cfg-subpath").value = cfg.archive_subpath || "";
-    $("#cfg-marker-file").value = cfg.archive_marker_file || "";
-    updatePickedPath();
-    const arch = (state.status && state.status.archive) || {};
-    $("#cfg-status-box").textContent = arch.message || "–";
-    $("#cfg-status-box").classList.toggle("ok", Boolean(arch.connected));
-    $("#settings-modal").classList.remove("hidden");
+  // --- Zdroje: složky a disky s vlastními názvy ---
+  const srcUi = { picked: null };
+
+  function sourcesList() {
+    return (state.status && state.status.sources) || [];
   }
 
-  function updatePickedPath() {
-    const root = $("#cfg-archive-root").value.trim();
-    const label = $("#cfg-volume-label").value.trim();
-    $("#cfg-picked-path").textContent = root
-      ? root + (label ? `  ·  svazek „${label}“` : "")
-      : "Zatím nevybráno — klikněte a vyberte složku nebo disk";
+  function sourceAlias(id) {
+    const s = sourcesList().find((x) => x.id === id);
+    return s ? s.alias : "";
   }
 
-  async function saveArchiveConfig() {
-    const res = await apiJson("/api/config/archive", {
-      method: "POST",
-      body: JSON.stringify({
-        archive_root: $("#cfg-archive-root").value,
-        archive_volume_label: $("#cfg-volume-label").value,
-        archive_subpath: $("#cfg-subpath").value,
-        archive_marker_file: $("#cfg-marker-file").value,
-      }),
-    });
-    $("#cfg-status-box").textContent = res.archive.message;
-    $("#cfg-status-box").classList.toggle("ok", Boolean(res.archive.connected));
-    await loadStatus();
-    showToast(res.archive.connected ? "Archiv nalezen a uložen" : "Nastavení uloženo (HDD momentálně odpojen)");
-    return res;
+  function fmtDateShort(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    return isNaN(d) ? "" : d.toLocaleDateString("cs-CZ", { day: "numeric", month: "numeric", year: "numeric" });
   }
 
-  async function pickArchiveFolder(btn) {
-    await withBusy(btn, async () => {
-      $("#cfg-picked-path").textContent = "Otevírám Průzkumník… (okno se může objevit za prohlížečem)";
-      try {
-        const res = await apiJson("/api/config/pick-folder", {
-          method: "POST",
-          body: JSON.stringify({ initial_dir: $("#cfg-archive-root").value }),
-        });
-        if (!res.selected) {
-          updatePickedPath();
-          return;
+  function sourceStatsText(src) {
+    if (!src.files) return "Zatím nezaindexováno";
+    const parts = [`${src.photos.toLocaleString("cs-CZ")} fotek`];
+    if (src.videos) parts.push(`${src.videos.toLocaleString("cs-CZ")} videí`);
+    parts.push(src.size_human);
+    if (src.last_indexed_at) parts.push(`naposledy ${fmtDateShort(src.last_indexed_at)}`);
+    return parts.join(" · ");
+  }
+
+  function renderSourceList() {
+    const ul = $("#src-list");
+    const list = sourcesList();
+    ul.innerHTML = "";
+    if (!list.length) {
+      ul.innerHTML = '<li class="src-empty">Zatím žádná složka — přidejte první níže.</li>';
+      return;
+    }
+    for (const src of list) {
+      const li = document.createElement("li");
+      li.className = `src-item${src.connected ? " online" : ""}`;
+      li.innerHTML = `
+        <span class="src-dot" title="${src.connected ? "Připojeno" : "Odpojeno"}"></span>
+        <div class="src-main">
+          <div class="src-name-row">
+            <strong class="src-alias">${escHtml(src.alias)}</strong>
+            <span class="src-state">${src.connected ? "připojeno" : "odpojeno"}</span>
+          </div>
+          <code class="src-path" title="${escHtml(src.resolved_path || src.root || "")}">${escHtml(src.resolved_path || src.root || (src.volume_label ? `svazek ${src.volume_label}` : "–"))}</code>
+          <div class="muted-xs">${escHtml(sourceStatsText(src))}</div>
+        </div>
+        <div class="src-actions">
+          <button type="button" class="btn-secondary btn-xs" data-act="index" ${src.connected ? "" : "disabled"} title="Zaindexovat nové a změněné soubory z tohoto zdroje">Indexovat</button>
+          <button type="button" class="btn-ghost btn-xs" data-act="rename">Přejmenovat</button>
+          <button type="button" class="btn-ghost btn-xs danger" data-act="remove">Odebrat</button>
+        </div>`;
+      li.querySelector('[data-act="index"]').onclick = () => {
+        $("#settings-modal").classList.add("hidden");
+        openIndexModal([src.id], true);
+      };
+      li.querySelector('[data-act="rename"]').onclick = () => renameSourceInline(li, src);
+      li.querySelector('[data-act="remove"]').onclick = (e) => removeSource(src, e.currentTarget);
+      ul.appendChild(li);
+    }
+  }
+
+  function renameSourceInline(li, src) {
+    const nameEl = li.querySelector(".src-alias");
+    const input = document.createElement("input");
+    input.className = "input-sm src-rename";
+    input.value = src.alias;
+    input.maxLength = 60;
+    nameEl.replaceWith(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const finish = async (save) => {
+      if (done) return;
+      done = true;
+      const val = input.value.trim();
+      if (save && val && val !== src.alias) {
+        try {
+          await apiJson(`/api/sources/${src.id}`, { method: "PATCH", body: JSON.stringify({ alias: val }) });
+          showToast(`Přejmenováno na „${val}“`);
+          await Promise.all([loadStatus(), loadFacets()]);
+          runSearch(true);
+        } catch (e) {
+          showToast(e.message, "err");
         }
-        $("#cfg-archive-root").value = res.path;
-        // Název svazku + podsložka: Findex disk najde i pod jiným písmenem jednotky.
-        $("#cfg-volume-label").value = res.volume_label || "";
-        $("#cfg-subpath").value = res.subpath || "";
-        updatePickedPath();
-        const saved = await saveArchiveConfig();
-        if (saved.archive.connected && state.status && !state.status.stats.total_files) {
-          $("#settings-modal").classList.add("hidden");
-          openIndexModal();
-        }
-      } catch (err) {
-        updatePickedPath();
-        $("#cfg-advanced").open = true;
-        showToast(`${err.message} — zadejte cestu ručně v Pokročilém nastavení.`, "err");
+      }
+      renderSourceList();
+    };
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") finish(true);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        finish(false);
       }
     });
+    input.addEventListener("blur", () => finish(true));
+  }
+
+  async function removeSource(src, btn) {
+    const msg =
+      `Odebrat „${src.alias}“?\n\n` +
+      (src.files
+        ? `Z indexu se smaže ${src.files.toLocaleString("cs-CZ")} souborů (popisy, obličeje, předměty). ` +
+          "Fotky a videa na disku zůstanou netknuté — kdykoli je můžete přidat znovu."
+        : "Fotky a videa na disku zůstanou netknuté.");
+    if (!window.confirm(msg)) return;
+    await withBusy(btn, async () => {
+      try {
+        const res = await apiJson(`/api/sources/${src.id}?purge=true`, { method: "DELETE" });
+        state.search.source_ids = state.search.source_ids.filter((x) => x !== src.id);
+        showToast(res.deleted_files ? `Odebráno — ${res.deleted_files} souborů smazáno z indexu` : "Odebráno");
+        await Promise.all([loadStatus(), loadFacets()]);
+        renderSourceList();
+        runSearch(true);
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+  }
+
+  function openSettingsModal() {
+    renderSourceList();
+    closeNewSource();
+    $("#settings-modal").classList.remove("hidden");
+    loadStatus().then(renderSourceList);
+  }
+
+  function closeNewSource() {
+    srcUi.picked = null;
+    $("#src-new").classList.add("hidden");
+    $("#btn-pick-folder").classList.remove("hidden");
+  }
+
+  async function pickSourceFolder(btn) {
+    await withBusy(btn, async () => {
+      $("#src-pick-hint").textContent = "Otevírám Průzkumník… (okno se může objevit za prohlížečem)";
+      try {
+        const res = await apiJson("/api/config/pick-folder", { method: "POST", body: JSON.stringify({ initial_dir: "" }) });
+        if (!res.selected) return;
+        srcUi.picked = res;
+        const name = res.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || res.volume_label || "";
+        $("#src-new-path").textContent = res.path + (res.volume_label ? `  ·  svazek „${res.volume_label}“` : "");
+        $("#src-new-alias").value = name.replace(/:$/, "") || res.volume_label || "";
+        $("#btn-pick-folder").classList.add("hidden");
+        $("#src-new").classList.remove("hidden");
+        $("#src-new-alias").focus();
+        $("#src-new-alias").select();
+      } catch (err) {
+        $("#cfg-advanced").open = true;
+        showToast(`${err.message} — zadejte cestu ručně.`, "err");
+      } finally {
+        $("#src-pick-hint").textContent = "Otevře Průzkumník — vyberte složku s fotkami a videi";
+      }
+    });
+  }
+
+  async function addSource(payload, btn, thenIndex = true) {
+    await withBusy(btn, async () => {
+      try {
+        const res = await apiJson("/api/sources", { method: "POST", body: JSON.stringify(payload) });
+        showToast(`Přidáno: „${res.source.alias}“`);
+        closeNewSource();
+        $("#src-manual").reset();
+        $("#cfg-advanced").open = false;
+        await loadStatus();
+        renderSourceList();
+        if (thenIndex && res.source.connected) {
+          $("#settings-modal").classList.add("hidden");
+          openIndexModal([res.source.id], true);
+        }
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+  }
+
+  function renderSidebarSources() {
+    const list = sourcesList();
+    const facetCounts = new Map(((state.facets && state.facets.sources) || []).map((f) => [f.id, f.count]));
+    $("#filter-sources-group").classList.toggle("hidden", list.length < 2);
+    const wrap = $("#filter-sources");
+    wrap.innerHTML = "";
+    for (const src of list) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const on = state.search.source_ids.includes(src.id);
+      btn.className = `src-chip${on ? " active" : ""}${src.connected ? "" : " offline"}`;
+      btn.title = src.connected ? src.resolved_path || "" : "Odpojeno — hledá se v uloženém indexu";
+      btn.innerHTML = `<span class="src-chip-dot"></span>${escHtml(src.alias)}<span class="chip-count">${(facetCounts.get(src.id) || 0).toLocaleString("cs-CZ")}</span>`;
+      btn.onclick = () => {
+        const ids = state.search.source_ids;
+        state.search.source_ids = on ? ids.filter((x) => x !== src.id) : [...ids, src.id];
+        renderSidebarSources();
+        runSearch(true);
+      };
+      wrap.appendChild(btn);
+    }
+  }
+
+  function filterByPath(sourceId, folder) {
+    closeLightbox();
+    state.search.source_ids = sourceId ? [sourceId] : [];
+    state.search.folder = folder || "";
+    $("#filter-folder").value = folder || "";
+    if (folder && $("#filter-folder").value !== folder) {
+      // Složka mimo seznam (nad limitem) — přidat dočasně
+      const opt = document.createElement("option");
+      opt.value = folder;
+      opt.textContent = folder;
+      $("#filter-folder").appendChild(opt);
+      $("#filter-folder").value = folder;
+    }
+    switchTab("gallery");
+    renderSidebarSources();
+    runSearch(true);
+  }
+
+  function renderLightboxCrumbs(d) {
+    const nav = $("#lb-crumbs");
+    nav.innerHTML = "";
+    const add = (label, title, onClick) => {
+      const el = document.createElement(onClick ? "button" : "span");
+      el.className = onClick ? "crumb" : "crumb crumb-file";
+      el.textContent = label;
+      if (title) el.title = title;
+      if (onClick) {
+        el.type = "button";
+        el.onclick = onClick;
+      }
+      nav.appendChild(el);
+    };
+    const sep = () => {
+      const el = document.createElement("span");
+      el.className = "crumb-sep";
+      el.textContent = "/";
+      nav.appendChild(el);
+    };
+    const alias = d.source_alias || sourceAlias(d.source_id);
+    if (alias) {
+      add(alias, "Jen tento zdroj", () => filterByPath(d.source_id, ""));
+      sep();
+    }
+    const parts = (d.folder || "").split("/").filter(Boolean);
+    parts.forEach((part, i) => {
+      const path = parts.slice(0, i + 1).join("/");
+      add(part, `Zobrazit vše ve složce ${path}`, () => filterByPath(d.source_id, path));
+      sep();
+    });
+    add(d.filename, d.rel_path, null);
   }
 
   // --- Indexace z webového UI ---
@@ -2832,17 +3035,37 @@
     }
   }
 
-  function openIndexModal() {
-    const arch = (state.status && state.status.archive) || {};
-    const cfg = (state.status && state.status.config) || {};
-    $("#index-archive-path").textContent = arch.connected
-      ? arch.resolved_path
-      : (cfg.archive_root ? `${cfg.archive_root} (nepřipojeno)` : "Zatím nevybráno");
+  function renderIndexSources(preselect) {
+    const ul = $("#index-src-list");
+    const list = sourcesList();
+    ul.innerHTML = "";
+    if (!list.length) {
+      ul.innerHTML = '<li class="src-empty">Zatím žádná složka — klikněte na „Spravovat složky a disky…“.</li>';
+      return;
+    }
+    for (const src of list) {
+      const li = document.createElement("li");
+      const checked = src.connected && (!preselect || preselect.includes(src.id));
+      li.className = `index-src${src.connected ? "" : " offline"}`;
+      li.innerHTML = `
+        <label class="checkbox-label">
+          <input type="checkbox" value="${src.id}" ${checked ? "checked" : ""} ${src.connected ? "" : "disabled"} />
+          <span><strong>${escHtml(src.alias)}</strong>
+            <span class="muted-xs">${src.connected ? escHtml(src.resolved_path || "") : "odpojeno — připojte disk"}</span></span>
+        </label>
+        <span class="muted-xs index-src-count">${src.files ? `${src.files.toLocaleString("cs-CZ")} v indexu` : "nové"}</span>`;
+      ul.appendChild(li);
+    }
+  }
+
+  function openIndexModal(preselect = null, autostart = false) {
+    renderIndexSources(Array.isArray(preselect) ? preselect : null);
     $("#index-start").disabled = false;
     $("#index-modal").classList.remove("hidden");
     pollIndexStatus();
     loadHardware();
     pollAiStatus();
+    if (autostart === true) startIndexing($("#index-start"));
   }
 
   // --- Mapa: kde vznikly fotky a videa ---
@@ -3003,7 +3226,7 @@
     const q = state.search;
     return Boolean(
       q.q || q.media_type !== "all" || q.date_from || q.date_to || q.time_from || q.time_to || q.location ||
-        q.camera || q.folder || q.objects.length || q.person_ids.length || q.custom_object_ids.length
+        q.camera || q.folder || q.objects.length || q.person_ids.length || q.custom_object_ids.length || q.source_ids.length
     );
   }
 
@@ -3192,11 +3415,14 @@
   }
 
   async function startIndexing(btn) {
-    const arch = (state.status && state.status.archive) || {};
-    if (!arch.connected) {
-      showToast("Archiv není dostupný — nejdřív vyberte disk nebo složku.", "err");
-      $("#index-modal").classList.add("hidden");
-      openSettingsModal();
+    const ids = [...document.querySelectorAll("#index-src-list input:checked")].map((x) => Number(x.value));
+    if (!ids.length) {
+      const anyOnline = sourcesList().some((x) => x.connected);
+      showToast(anyOnline ? "Zaškrtněte, co se má indexovat." : "Žádná složka ani disk není připojený — přidejte nebo připojte nějaký.", "err");
+      if (!anyOnline) {
+        $("#index-modal").classList.add("hidden");
+        openSettingsModal();
+      }
       return;
     }
     await withBusy(btn, async () => {
@@ -3207,6 +3433,7 @@
           body: JSON.stringify({
             with_post: $("#index-opt-post").checked,
             reindex_errors: $("#index-opt-retry").checked,
+            source_ids: ids,
           }),
         });
         renderIndexStatus(st);
@@ -3352,6 +3579,7 @@
       state.search.objects = [];
       state.search.person_ids = [];
       state.search.custom_object_ids = [];
+      state.search.source_ids = [];
       state.search.bbox = null;
       $("#search-input").value = "";
       $("#btn-clear-search").classList.add("hidden");
@@ -3547,7 +3775,33 @@
     const closeSettings = () => $("#settings-modal").classList.add("hidden");
     $("#settings-close").addEventListener("click", closeSettings);
     $("#settings-cancel").addEventListener("click", closeSettings);
-    $("#btn-pick-folder").addEventListener("click", (e) => pickArchiveFolder(e.currentTarget));
+    $("#btn-pick-folder").addEventListener("click", (e) => pickSourceFolder(e.currentTarget));
+    $("#src-new-cancel").addEventListener("click", closeNewSource);
+    $("#src-new").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const p = srcUi.picked;
+      if (!p) return;
+      addSource(
+        { root: p.path, alias: $("#src-new-alias").value.trim(), volume_label: p.volume_label || "", subpath: p.subpath || "" },
+        $("#src-new-save")
+      );
+    });
+    $("#src-manual").addEventListener("submit", (e) => {
+      e.preventDefault();
+      addSource(
+        {
+          root: $("#src-manual-root").value.trim(),
+          alias: $("#src-manual-alias").value.trim(),
+          volume_label: $("#src-manual-label").value.trim(),
+          subpath: $("#src-manual-subpath").value.trim(),
+        },
+        e.submitter
+      );
+    });
+    $("#settings-index").addEventListener("click", () => {
+      $("#settings-modal").classList.add("hidden");
+      openIndexModal();
+    });
 
     // Indexace
     const closeIndexModal = () => $("#index-modal").classList.add("hidden");
@@ -3586,16 +3840,6 @@
         showToast(e.message, "err");
       }
     });
-    $("#cfg-archive-root").addEventListener("input", updatePickedPath);
-    $("#cfg-volume-label").addEventListener("input", updatePickedPath);
-    $("#settings-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        await saveArchiveConfig();
-      } catch (err) {
-        showToast(err.message, "err");
-      }
-    });
   }
 
   async function init() {
@@ -3606,7 +3850,7 @@
     pollIndexStatus(); // indexace mohla běžet už před otevřením stránky
     // První spuštění: archiv ještě není nastavený a nic není zaindexováno → rovnou nabídnout výběr složky.
     const st = state.status;
-    if (st && !st.config.archive_root && !st.config.archive_volume_label && !st.stats.total_files) {
+    if (st && !(st.sources || []).length && !st.stats.total_files) {
       openSettingsModal();
     }
     await runSearch(true);

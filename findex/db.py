@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS index_meta (
 
 CREATE TABLE IF NOT EXISTS media_files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    rel_path TEXT UNIQUE NOT NULL,
+    source_id INTEGER NOT NULL DEFAULT 1,
+    rel_path TEXT NOT NULL,
     folder TEXT NOT NULL DEFAULT '',
     filename TEXT NOT NULL,
     media_type TEXT NOT NULL CHECK(media_type IN ('photo', 'video')),
@@ -71,7 +72,8 @@ CREATE TABLE IF NOT EXISTS media_files (
     embedding_idx INTEGER,
     indexed_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'ok',
-    error_msg TEXT
+    error_msg TEXT,
+    UNIQUE(source_id, rel_path)
 );
 
 CREATE INDEX IF NOT EXISTS idx_media_type ON media_files(media_type);
@@ -292,6 +294,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
     objects_text,
     persons_text,
     ai_text,
+    path_words,
     tokenize='unicode61 remove_diacritics 2'
 );
 """
@@ -301,7 +304,7 @@ def utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def build_safe_fts_query(raw_query: str, columns: Optional[Sequence[str]] = None) -> str:
+def build_safe_fts_query(raw_query: str, columns: Optional[Sequence[str]] = None, stem: bool = True) -> str:
     """
     Bezpečně převede uživatelský text na FTS5 dotaz s prefixovým vyhledáváním,
     který nikdy nespadne na speciálních znacích (uvozovky, lomítka, pomlčky, dvojtečky).
@@ -316,6 +319,8 @@ def build_safe_fts_query(raw_query: str, columns: Optional[Sequence[str]] = None
         safe_tok = tok.replace('"', "")
         if not safe_tok:
             continue
+        if stem:
+            safe_tok = czech_stem(safe_tok)
         term = f'"{safe_tok}"*' if len(safe_tok) >= 2 else f'"{safe_tok}"'
         if columns:
             col_expr = " OR ".join(f"{col}:{term}" for col in columns)
@@ -323,6 +328,50 @@ def build_safe_fts_query(raw_query: str, columns: Optional[Sequence[str]] = None
         else:
             expr_parts.append(term)
     return " AND ".join(expr_parts)
+
+
+def _split_word(seg: str) -> str:
+    """camelCase a čísla přilepená ke slovům → mezery (Unicode, i s diakritikou)."""
+    out: List[str] = []
+    prev = ""
+    for ch in seg:
+        if prev and (
+            (prev.islower() and ch.isupper())
+            or (prev.isalpha() and ch.isdigit())
+            or (prev.isdigit() and ch.isalpha())
+        ):
+            out.append(" ")
+        out.append(ch)
+        prev = ch
+    return "".join(out)
+
+
+def path_words(alias: str, folder: str, filename: str) -> str:
+    """
+    Slova z cesty pro hledání: ``Rakety/Daidalos/Motor/Zážeh_1/IMG_0042.jpg`` →
+    „Rakety Daidalos Motor Zážeh 1 IMG 0042“ (+ alias zdroje). Rozdělí lomítka, podtržítka,
+    pomlčky, tečky, camelCase („StatickyTest“) i čísla přilepená ke slovům („zazeh2“).
+    """
+    stem = filename.rsplit(".", 1)[0] if "." in filename else filename
+    parts: List[str] = []
+    for chunk in (alias, folder.replace("\\", "/"), stem):
+        for seg in re.split(r"[/\\_\-.,;+()\[\]{}]+", chunk or ""):
+            seg = seg.strip()
+            if not seg:
+                continue
+            seg = _split_word(seg)
+            parts.append(seg)
+    return " ".join(parts)
+
+
+def czech_stem(token: str) -> str:
+    """Hrubé ořezání české koncovky pro prefixové hledání: raketa/rakety/raketou → raket*."""
+    t = token
+    if len(t) >= 5 and t[-1].lower() in "aeiouyáéíóúůýě":
+        t = t[:-1]
+        if len(t) >= 6 and t[-1].lower() in "aeiouyáéíóúůýě":  # „-ou“, „-ie“, …
+            t = t[:-1]
+    return t
 
 
 def format_bytes_human(num_bytes: int) -> str:
@@ -354,6 +403,8 @@ class FindexDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._write_lock = threading.RLock()
+        # Aliasy zdrojů (z configu) — jdou do fulltextu, aby šlo hledat i podle názvu disku
+        self.source_aliases: Dict[int, str] = {}
         self._init_schema()
 
     def _get_conn(self) -> sqlite3.Connection:
@@ -396,8 +447,40 @@ class FindexDB:
     def _columns(conn: sqlite3.Connection, table: str) -> List[str]:
         return [str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
 
+    def _rebuild_media_files_with_source(self, conn: sqlite3.Connection) -> None:
+        """
+        Starší databáze měla ``rel_path UNIQUE`` (jeden archiv). Pro víc zdrojů musí být unikátní
+        dvojice (zdroj, cesta) — SQLite neumí změnit omezení, tabulka se proto bezpečně přestaví.
+        Id souborů zůstávají, takže všechny navázané tabulky (snímky, obličeje, předměty…) sedí dál.
+        """
+        m = re.search(r"CREATE TABLE IF NOT EXISTS media_files \((.*?)\n\);", SCHEMA_SQL, flags=re.S)
+        assert m is not None
+        old_cols = self._columns(conn, "media_files")
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("BEGIN")
+            conn.execute("DROP TABLE IF EXISTS media_files__new")
+            conn.execute(f"CREATE TABLE media_files__new ({m.group(1)}\n)")
+            new_cols = set(self._columns(conn, "media_files__new"))
+            cols = ", ".join(c for c in old_cols if c in new_cols)
+            conn.execute(f"INSERT INTO media_files__new ({cols}, source_id) SELECT {cols}, 1 FROM media_files")
+            conn.execute("DROP TABLE media_files")
+            conn.execute("ALTER TABLE media_files__new RENAME TO media_files")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+        conn.executescript(SCHEMA_SQL)  # znovu indexy nad media_files
+        conn.commit()
+
     def _migrate(self, conn: sqlite3.Connection) -> None:
         """Doplní sloupce, které přibyly v novějších verzích (databáze uživatele se nemaže)."""
+        if "source_id" not in self._columns(conn, "media_files"):
+            self._rebuild_media_files_with_source(conn)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_media_source ON media_files(source_id, folder)")
         added = {
             "custom_object_examples": [("vec_dim", "INTEGER")],
             "custom_objects": [("learn_json", "TEXT")],
@@ -408,8 +491,8 @@ class FindexDB:
                 if name not in have:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
         conn.commit()
-        if "ai_text" not in self._columns(conn, "media_fts"):
-            # Fulltext dostal sloupec pro AI popisy a přepisy řeči — vytvořit znovu a naplnit
+        if "path_words" not in self._columns(conn, "media_fts"):
+            # Fulltext dostal nové sloupce (AI popisy, slova z cesty) — vytvořit znovu a naplnit
             conn.execute("DROP TABLE IF EXISTS media_fts")
             conn.executescript(SCHEMA_SQL)
             conn.commit()
@@ -444,15 +527,71 @@ class FindexDB:
 
     # --- Inkrementální indexace ---
 
-    def get_indexed_signature_map(self) -> Dict[str, Tuple[int, int, float, str]]:
-        """Vrátí mapu ``rel_path -> (id, file_size, mtime, status)`` pro rychlé přeskočení nezměněných souborů."""
+    def get_indexed_signature_map(self, source_id: int = 1) -> Dict[str, Tuple[int, int, float, str]]:
+        """Vrátí mapu ``rel_path -> (id, file_size, mtime, status)`` jednoho zdroje pro přeskočení nezměněných souborů."""
         rows = self._get_conn().execute(
-            "SELECT id, rel_path, file_size, mtime, status FROM media_files"
+            "SELECT id, rel_path, file_size, mtime, status FROM media_files WHERE source_id = ?", (int(source_id),)
         ).fetchall()
         return {
             str(r["rel_path"]): (int(r["id"]), int(r["file_size"]), float(r["mtime"]), str(r["status"]))
             for r in rows
         }
+
+    def relink_media(self, media_id: int, rel_path: str, folder: str, filename: str, mtime: float) -> None:
+        """Soubor se jen přesunul / přejmenoval — přepsat cestu, AI výsledky zůstávají (žádná nová indexace)."""
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE media_files SET rel_path = ?, folder = ?, filename = ?, mtime = ? WHERE id = ?",
+                (rel_path, folder, filename, float(mtime), int(media_id)),
+            )
+            self.sync_fts_for_media_ids([int(media_id)], conn=conn)
+
+    def set_source_aliases(self, sources: Iterable[Dict[str, Any]]) -> None:
+        self.source_aliases = {int(s["id"]): str(s.get("alias") or "") for s in sources}
+
+    def resync_fts_for_source(self, source_id: int) -> int:
+        """Po přejmenování zdroje (alias je ve fulltextu)."""
+        ids = [int(r[0]) for r in self._get_conn().execute(
+            "SELECT id FROM media_files WHERE source_id = ? AND status = 'ok'", (int(source_id),)
+        )]
+        for i in range(0, len(ids), 500):
+            self.sync_fts_for_media_ids(ids[i : i + 500])
+        return len(ids)
+
+    def source_counts(self) -> Dict[int, Dict[str, Any]]:
+        out: Dict[int, Dict[str, Any]] = {}
+        for r in self._get_conn().execute(
+            """
+            SELECT source_id, COUNT(*) AS n,
+                   SUM(CASE WHEN media_type = 'photo' THEN 1 ELSE 0 END) AS photos,
+                   SUM(CASE WHEN media_type = 'video' THEN 1 ELSE 0 END) AS videos,
+                   COALESCE(SUM(file_size), 0) AS bytes, MAX(indexed_at) AS last
+            FROM media_files WHERE status = 'ok' GROUP BY source_id
+            """
+        ):
+            out[int(r["source_id"])] = {
+                "files": int(r["n"]), "photos": int(r["photos"] or 0), "videos": int(r["videos"] or 0),
+                "size_human": format_bytes_human(int(r["bytes"] or 0)), "last_indexed_at": r["last"],
+            }
+        return out
+
+    def delete_source_media(self, source_id: int) -> Dict[str, Any]:
+        """Smaže z indexu všechno ze zdroje (originály na disku se nikdy nemažou). Vrátí náhledy k úklidu."""
+        conn = self._get_conn()
+        ids = [int(r["id"]) for r in conn.execute("SELECT id FROM media_files WHERE source_id = ?", (int(source_id),))]
+        thumbs: List[str] = []
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            ph = ",".join("?" for _ in chunk)
+            thumbs += [str(r[0]) for r in conn.execute(f"SELECT thumb_rel_path FROM media_files WHERE id IN ({ph}) AND thumb_rel_path IS NOT NULL", chunk)]
+            thumbs += [str(r[0]) for r in conn.execute(f"SELECT thumb_rel_path FROM video_frames WHERE media_id IN ({ph}) AND thumb_rel_path IS NOT NULL", chunk)]
+        with self.transaction() as tx:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                tx.execute(f"DELETE FROM media_fts WHERE media_id IN ({ph})", chunk)
+                tx.execute(f"DELETE FROM media_files WHERE id IN ({ph})", chunk)
+        return {"deleted": len(ids), "thumbs": sorted(set(thumbs))}
 
     def upsert_media(self, record: Dict[str, Any], conn: Optional[sqlite3.Connection] = None) -> int:
         """
@@ -466,8 +605,9 @@ class FindexDB:
 
         assert conn is not None
         rel_path = str(record["rel_path"])
+        source_id = int(record.get("source_id") or 1)
         existing = conn.execute(
-            "SELECT id FROM media_files WHERE rel_path = ?", (rel_path,)
+            "SELECT id FROM media_files WHERE source_id = ? AND rel_path = ?", (source_id, rel_path)
         ).fetchone()
 
         now_iso = record.get("indexed_at") or utc_now_iso()
@@ -533,16 +673,16 @@ class FindexDB:
                 width, height, duration_sec, fps, taken_at, taken_at_source,
                 camera_make, camera_model, gps_lat, gps_lon, city, admin1,
                 country_code, country, ocr_text, exif_json, thumb_rel_path,
-                content_hash, embedding_idx, indexed_at, status, error_msg
+                content_hash, embedding_idx, indexed_at, status, error_msg, source_id
             ) VALUES (
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?
             )
             """,
-            params,
+            params + (source_id,),
         )
         return int(cur.lastrowid)
 
@@ -678,7 +818,7 @@ class FindexDB:
             conn.execute("DELETE FROM media_fts WHERE media_id = ?", (mid,))
             row = conn.execute(
                 """
-                SELECT id, filename, rel_path, folder, city, country, camera_model, ocr_text, status
+                SELECT id, source_id, filename, rel_path, folder, city, country, camera_model, ocr_text, status
                 FROM media_files WHERE id = ?
                 """,
                 (mid,),
@@ -739,8 +879,8 @@ class FindexDB:
                 """
                 INSERT INTO media_fts (
                     media_id, filename, rel_path, folder, city, country,
-                    camera_model, ocr_text, objects_text, persons_text, ai_text
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    camera_model, ocr_text, objects_text, persons_text, ai_text, path_words
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mid,
@@ -754,6 +894,11 @@ class FindexDB:
                     " ".join(objects_tokens),
                     persons_text,
                     ai_text,
+                    path_words(
+                        self.source_aliases.get(int(row["source_id"] or 1), ""),
+                        str(row["folder"] or ""),
+                        str(row["filename"] or ""),
+                    ),
                 ),
             )
 
@@ -1105,8 +1250,14 @@ class FindexDB:
                 WHERE status = 'ok' AND folder != ''
                 GROUP BY folder
                 ORDER BY folder ASC
-                LIMIT 300
+                LIMIT 500
                 """
+            ).fetchall()
+        ]
+        sources = [
+            {"id": int(r["source_id"]), "alias": self.source_aliases.get(int(r["source_id"]), ""), "count": int(r["cnt"])}
+            for r in conn.execute(
+                "SELECT source_id, COUNT(*) AS cnt FROM media_files WHERE status = 'ok' GROUP BY source_id ORDER BY source_id"
             ).fetchall()
         ]
 
@@ -1129,6 +1280,7 @@ class FindexDB:
             "unknown_camera_count": unknown_camera_count,
             "years": years,
             "folders": folders,
+            "sources": sources,
             "date_min": date_row["min_date"] if date_row else None,
             "date_max": date_row["max_date"] if date_row else None,
         }
@@ -1311,6 +1463,9 @@ class FindexDB:
         return {
             "id": int(row["id"]),
             "rel_path": str(row["rel_path"]),
+            "source_id": int(row["source_id"] or 1),
+            "source_alias": self.source_aliases.get(int(row["source_id"] or 1), ""),
+            "folder": str(row["folder"] or ""),
             "folder": str(row["folder"]),
             "filename": str(row["filename"]),
             "media_type": str(row["media_type"]),

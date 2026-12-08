@@ -26,7 +26,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
@@ -37,6 +37,7 @@ from findex.config import (
     PHOTO_EXTENSIONS,
     VIDEO_EXTENSIONS,
     resolve_archive_root,
+    source_statuses,
 )
 from findex.db import FindexDB, utc_now_iso
 from findex.env_check import get_gpu_vram_info
@@ -97,6 +98,24 @@ class ScanCandidate:
     media_type: str  # "photo" | "video"
     file_size: int
     mtime: float
+    source_id: int = 1
+
+    @property
+    def key(self) -> str:
+        """Jednoznačný klíč napříč zdroji (pro názvy náhledů a výřezů na SSD)."""
+        return self.rel_path if self.source_id == 1 else f"s{self.source_id}/{self.rel_path}"
+
+
+def same_file_signature(prev_size: int, prev_mtime: float, size: int, mtime: float) -> bool:
+    """
+    Nezměněný soubor? Velikost musí sedět přesně, čas změny s tolerancí: FAT/exFAT disky mají
+    2s rozlišení a ukládají místní čas, takže po změně letního času se posune o celou hodinu.
+    Bez tolerance by se po přepnutí času celý disk indexoval znovu.
+    """
+    if int(prev_size) != int(size):
+        return False
+    diff = abs(float(prev_mtime) - float(mtime))
+    return diff < 2.01 or abs(diff - 3600.0) < 2.01 or abs(diff - 7200.0) < 2.01
 
 
 @dataclass
@@ -137,6 +156,8 @@ class ArchiveIndexer:
         self.faces = FaceEngine(config, mock_ai=mock_ai)
         self.stop_event = threading.Event()
         self._error_log_lock = threading.Lock()
+        self.relinked = 0
+        self.db.set_source_aliases(config.get_sources())
 
     def accel_report(self) -> Dict[str, str]:
         """Na čem jednotlivé modely skutečně běží ("cuda" / "cpu" / "off" / "mock")."""
@@ -180,13 +201,16 @@ class ArchiveIndexer:
         archive_root: Path,
         limit: Optional[int] = None,
         reindex_errors: bool = False,
+        source_id: int = 1,
     ) -> Tuple[List[ScanCandidate], List[ScanCandidate], int]:
         """
         Prochází kořen externího archivu striktně read-only v seřazeném pořadí přes ``os.scandir``
         (na Windows využívá cachovaná metadata ``WIN32_FIND_DATA`` bez dodatečných ``stat()``/``resolve()``
         volání na USB HDD) a porovnává ``(rel_path, file_size, mtime)`` proti SQLite.
         """
-        existing = self.db.get_indexed_signature_map()
+        existing = self.db.get_indexed_signature_map(source_id)
+        seen: set = set()
+        self.relinked = getattr(self, "relinked", 0)
         photos: List[ScanCandidate] = []
         videos: List[ScanCandidate] = []
         skipped = 0
@@ -252,10 +276,11 @@ class ArchiveIndexer:
                 file_size = int(st.st_size)
                 mtime = round(float(st.st_mtime), 3)
 
+                seen.add(rel_p)
                 prev = existing.get(rel_p)
                 if prev is not None:
                     _, prev_size, prev_mtime, prev_status = prev
-                    same_sig = (prev_size == file_size and abs(prev_mtime - mtime) < 0.01)
+                    same_sig = same_file_signature(prev_size, prev_mtime, file_size, mtime)
                     if same_sig and (prev_status == "ok" or not reindex_errors):
                         skipped += 1
                         continue
@@ -268,6 +293,7 @@ class ArchiveIndexer:
                     media_type=mtype,
                     file_size=file_size,
                     mtime=mtime,
+                    source_id=int(source_id),
                 )
                 if mtype == "photo":
                     photos.append(cand)
@@ -281,7 +307,53 @@ class ArchiveIndexer:
             subdirs.sort(key=lambda item: item[1], reverse=True)
             stack.extend(subdirs)
 
+        if not self.stop_event.is_set():
+            photos, videos, n = self._relink_moved(existing, seen, photos, videos)
+            skipped += n
         return photos, videos, skipped
+
+    def _relink_moved(
+        self,
+        existing: Dict[str, Tuple[int, int, float, str]],
+        seen: set,
+        photos: List[ScanCandidate],
+        videos: List[ScanCandidate],
+    ) -> Tuple[List[ScanCandidate], List[ScanCandidate], int]:
+        """
+        Přesunuté / přejmenované soubory (i celé složky) nepotřebují znovu AI: soubor, který zmizel
+        ze staré cesty, a „nový“ soubor se stejným jménem, velikostí a časem je tentýž soubor.
+        Jen se mu přepíše cesta — popisy, obličeje, předměty i vektory zůstanou.
+        """
+        gone: Dict[Tuple[str, int], List[Tuple[int, float, str]]] = {}
+        for rel, (mid, size, mtime, status) in existing.items():
+            if rel not in seen and status == "ok":
+                name = rel.rsplit("/", 1)[-1].lower()
+                gone.setdefault((name, int(size)), []).append((mid, float(mtime), rel))
+        if not gone:
+            return photos, videos, 0
+        relinked = 0
+
+        def keep(c: ScanCandidate) -> bool:
+            nonlocal relinked
+            if c.rel_path in existing:
+                return True  # změněný soubor na stejném místě → indexovat
+            pool = gone.get((c.filename.lower(), int(c.file_size)))
+            if not pool:
+                return True
+            for i, (mid, mtime, _old) in enumerate(pool):
+                if same_file_signature(c.file_size, mtime, c.file_size, c.mtime):
+                    pool.pop(i)
+                    self.db.relink_media(mid, c.rel_path, c.folder, c.filename, c.mtime)
+                    relinked += 1
+                    return False
+            return True
+
+        photos = [c for c in photos if keep(c)]
+        videos = [c for c in videos if keep(c)]
+        self.relinked += relinked
+        if relinked:
+            logger.info("Přesunuté soubory: %d přepojeno bez nové indexace", relinked)
+        return photos, videos, relinked
 
     def _prepare_photo_cpu(self, cand: ScanCandidate, raw_bytes: bytes) -> PreparedPhoto:
         """CPU fáze (Ryzen 7 9700X): hash, rychlé DCT/HEIF dekódování, EXIF, geocoding, WebP náhled, RapidOCR."""
@@ -299,7 +371,7 @@ class ArchiveIndexer:
             thumb_rel = save_webp_thumbnail(
                 rgb_img,
                 thumbs_dir=self.config.thumbs_dir,
-                key_seed=f"photo:{cand.rel_path}:{cand.file_size}:{cand.mtime}",
+                key_seed=f"photo:{cand.key}:{cand.file_size}:{cand.mtime}",
                 max_size=self.config.thumb_max_size,
                 quality=self.config.thumb_quality,
             )
@@ -351,7 +423,7 @@ class ArchiveIndexer:
                 try:
                     batch_faces[idx] = self.faces.detect_faces(
                         p.rgb_image,
-                        crop_key_prefix=f"photo:{p.candidate.rel_path}",
+                        crop_key_prefix=f"photo:{p.candidate.key}",
                         save_crops=True,
                     )
                 except Exception as exc:
@@ -382,6 +454,7 @@ class ArchiveIndexer:
         with self.db.transaction() as conn:
             for p, e_idx, dets, faces in zip(ok_items, emb_indices, batch_dets, batch_faces):
                 rec = {
+                    "source_id": p.candidate.source_id,
                     "rel_path": p.candidate.rel_path,
                     "folder": p.candidate.folder,
                     "filename": p.candidate.filename,
@@ -402,6 +475,7 @@ class ArchiveIndexer:
 
             for p in err_items:
                 rec = {
+                    "source_id": p.candidate.source_id,
                     "rel_path": p.candidate.rel_path,
                     "folder": p.candidate.folder,
                     "filename": p.candidate.filename,
@@ -662,7 +736,7 @@ class ArchiveIndexer:
                         thumb_rel = save_webp_thumbnail(
                             im,
                             thumbs_dir=self.config.thumbs_dir,
-                            key_seed=f"vframe:{cand.rel_path}:{ts:.3f}:{cand.mtime}",
+                            key_seed=f"vframe:{cand.key}:{ts:.3f}:{cand.mtime}",
                             max_size=self.config.thumb_max_size,
                             quality=self.config.thumb_quality,
                         )
@@ -693,7 +767,7 @@ class ArchiveIndexer:
                         try:
                             detected_f = self.faces.detect_faces(
                                 im,
-                                crop_key_prefix=f"vface:{cand.rel_path}:{ts:.3f}",
+                                crop_key_prefix=f"vface:{cand.key}:{ts:.3f}",
                                 save_crops=True,
                             )
                             if detected_f:
@@ -810,6 +884,7 @@ class ArchiveIndexer:
 
             with self.db.transaction() as conn:
                 rec = {
+                    "source_id": cand.source_id,
                     "rel_path": cand.rel_path,
                     "folder": cand.folder,
                     "filename": cand.filename,
@@ -863,6 +938,7 @@ class ArchiveIndexer:
             with self.db.transaction() as conn:
                 self.db.upsert_media(
                     {
+                        "source_id": cand.source_id,
                         "rel_path": cand.rel_path,
                         "folder": cand.folder,
                         "filename": cand.filename,
@@ -883,19 +959,39 @@ class ArchiveIndexer:
         reindex_errors: bool = False,
         show_progress: bool = True,
         install_signal_handlers: bool = True,
+        source_ids: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
-        """Spustí kompletní inkrementální indexaci archivu (fotky + videa na 1 FPS)."""
+        """
+        Spustí inkrementální indexaci (fotky + videa na 1 FPS) všech připojených zdrojů,
+        nebo jen ``source_ids``. Nezměněné soubory se přeskočí, přesunuté přepojí.
+        """
         t0 = time.perf_counter()
 
+        targets: List[Tuple[int, Path, str]] = []
+        offline: List[str] = []
         if archive_override:
             root = Path(archive_override).resolve()
             if not root.is_dir():
                 raise FileNotFoundError(f"Složka archivu neexistuje: {root}")
+            # Patří složka k některému zdroji? Jinak se bere jako zdroj č. 1 (staré chování CLI)
+            sid = 1
+            for src, st in source_statuses(self.config):
+                if st.connected and st.resolved_path and Path(st.resolved_path).resolve() == root:
+                    sid = int(src["id"])
+            targets.append((sid, root, ""))
         else:
-            status = resolve_archive_root(self.config)
-            if not status.connected or not status.resolved_path:
-                raise RuntimeError(status.message)
-            root = Path(status.resolved_path)
+            wanted = {int(i) for i in source_ids} if source_ids else None
+            for src, st in source_statuses(self.config):
+                if wanted is not None and int(src["id"]) not in wanted:
+                    continue
+                if st.connected and st.resolved_path:
+                    targets.append((int(src["id"]), Path(st.resolved_path), src["alias"]))
+                else:
+                    offline.append(src["alias"])
+            if not targets:
+                raise RuntimeError(resolve_archive_root(self.config).message)
+        root = targets[0][1]
+        self.relinked = 0
 
         prev_sigint = None
         if install_signal_handlers and threading.current_thread() is threading.main_thread():
@@ -906,9 +1002,23 @@ class ArchiveIndexer:
             prev_sigint = signal.signal(signal.SIGINT, _handle_sigint)
 
         try:
-            photos, videos, skipped = self.discover_pending_files(
-                root, limit=limit, reindex_errors=reindex_errors
-            )
+            photos: List[ScanCandidate] = []
+            videos: List[ScanCandidate] = []
+            skipped = 0
+            for sid, src_root, alias in targets:
+                if self.stop_event.is_set():
+                    break
+                left = None if limit is None else max(0, limit - len(photos) - len(videos))
+                if left == 0:
+                    break
+                if alias:
+                    self._emit({"stage": "scanning", "scanned": 0, "current": alias})
+                p_, v_, sk = self.discover_pending_files(
+                    src_root, limit=left, reindex_errors=reindex_errors, source_id=sid
+                )
+                photos += p_
+                videos += v_
+                skipped += sk
 
             self._emit({
                 "stage": "discovered",
@@ -977,6 +1087,9 @@ class ArchiveIndexer:
             elapsed = round(time.perf_counter() - t0, 2)
             return {
                 "archive_root": str(root),
+                "sources_indexed": [alias for _, _, alias in targets],
+                "sources_offline": offline,
+                "relinked": int(self.relinked),
                 "skipped_unchanged": skipped,
                 "photos_indexed": photo_res["indexed"],
                 "photos_errors": photo_res["errors"],

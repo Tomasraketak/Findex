@@ -14,6 +14,7 @@ po indexaci (dá se zastavit a příště naváže) a pro otevřenou fotku i hne
 from __future__ import annotations
 
 import json
+import re
 import logging
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -27,6 +28,21 @@ from findex.hf_models import ModelUnavailableError
 logger = logging.getLogger(__name__)
 
 SCENE_FRAMES_FOR_SUMMARY = 6
+
+
+_GENERIC_FOLDER = re.compile(
+    r"^(dcim|\d{3}[a-z_]*|\d{3}apple|camera|fotoapar[aá]t|pictures|obr[aá]zky|photos|fotky|videos?|vide[ai]|"
+    r"screenshots?|sn[ií]mky obrazovky|whatsapp.*|download[s]?|stažené soubory|export|import|backup|z[aá]loha|"
+    r"\d{4}([-_.]\d{2}){0,2}|new folder|nov[aá] složka)$",
+    re.I,
+)
+
+
+def folder_context(folder: Any) -> str:
+    """Smysluplné části cesty pro AI popis — bez obecných složek typu DCIM/100APPLE/2024."""
+    parts = [p.strip() for p in str(folder or "").replace("\\", "/").split("/") if p.strip()]
+    useful = [p for p in parts if not _GENERIC_FOLDER.match(p)]
+    return " / ".join(useful[-4:])
 
 
 def pick_evenly(items: Sequence[Any], n: int) -> List[Any]:
@@ -144,7 +160,7 @@ class AiTextEngine:
     # --- Načtení obrazu ---
 
     def _photo_image(self, row: Any) -> Optional[Image.Image]:
-        abs_path = resolve_media_abs_path(self.config, str(row["rel_path"]))
+        abs_path = resolve_media_abs_path(self.config, str(row["rel_path"]), row["source_id"])
         if abs_path is not None:
             try:
                 from findex.metadata import open_image_from_bytes
@@ -171,7 +187,7 @@ class AiTextEngine:
             return None
 
     def _scene_image(self, row: Any, frame: Any) -> Optional[Image.Image]:
-        abs_path = resolve_media_abs_path(self.config, str(row["rel_path"]))
+        abs_path = resolve_media_abs_path(self.config, str(row["rel_path"]), row["source_id"])
         if abs_path is not None:
             from findex.custom_objects import extract_video_frame
 
@@ -221,7 +237,7 @@ class AiTextEngine:
             self._upsert(int(row["id"]), caption_error="Obrázek nejde načíst (odpojený disk a chybí náhled).")
             return
         try:
-            text = self.captioner.describe_photo(img)
+            text = self.captioner.describe_photo(img, context=folder_context(row["folder"]))
         except ModelUnavailableError:
             raise
         except Exception as exc:
@@ -231,7 +247,7 @@ class AiTextEngine:
         self._upsert(int(row["id"]), caption=text, caption_model=self.caption_model_name, caption_at=utc_now_iso(), caption_error=None)
 
     def _transcribe(self, row: Any) -> str:
-        abs_path = resolve_media_abs_path(self.config, str(row["rel_path"]))
+        abs_path = resolve_media_abs_path(self.config, str(row["rel_path"]), row["source_id"])
         if abs_path is None:
             return ""  # přepis potřebuje originál — zkusí se příště, až bude disk připojený
         try:
@@ -278,7 +294,7 @@ class AiTextEngine:
             if images or transcript:
                 frames_for_summary = pick_evenly(images, SCENE_FRAMES_FOR_SUMMARY)
                 if frames_for_summary:
-                    summary = self.captioner.describe_video(frames_for_summary, transcript)
+                    summary = self.captioner.describe_video(frames_for_summary, transcript, context=folder_context(row["folder"]))
         except ModelUnavailableError:
             raise
         except Exception as exc:

@@ -58,7 +58,7 @@ def find_duplicates(
     rows = conn.execute(
         """
         SELECT
-            id, rel_path, folder, filename, file_size, width, height,
+            id, source_id, rel_path, folder, filename, file_size, width, height,
             taken_at, taken_at_source, camera_model, content_hash
         FROM media_files
         WHERE media_type = 'photo'
@@ -90,7 +90,7 @@ def find_duplicates(
             for item in items:
                 if item.get("content_hash"):
                     continue
-                abs_path = resolve_media_abs_path(config, item["rel_path"])
+                abs_path = resolve_media_abs_path(config, item["rel_path"], item.get("source_id"))
                 if abs_path is not None:
                     try:
                         h = compute_partial_hash_from_file(abs_path, chunk_kb=chunk_kb)

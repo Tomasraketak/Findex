@@ -167,6 +167,10 @@ PROMPTS = {
             "Piš věcně, nic si nevymýšlej a nezačínej slovy „Video“."
         ),
         "speech": " Ve videu zazní: „{text}“.",
+        "context": (
+            " Soubor je uložený ve složce „{path}“ — název může napovědět, o jakou věc nebo projekt jde "
+            "(použij ho pro pojmenování), ale popisuj jen to, co na obraze opravdu vidíš."
+        ),
     },
     "en": {
         "photo": (
@@ -179,6 +183,10 @@ PROMPTS = {
             "Summarize in 2-4 sentences what the video is about, where it takes place and what happens."
         ),
         "speech": " Speech in the video: \"{text}\".",
+        "context": (
+            " The file is stored in the folder \"{path}\" — the name may hint what object or project this is "
+            "(use it for naming), but only describe what is actually visible."
+        ),
     },
 }
 
@@ -268,17 +276,22 @@ class VisionCaptioner:
             text = self._processor.batch_decode(new_tokens, skip_special_tokens=True)[0]
         return clean_caption(text)
 
-    def describe_photo(self, img: Image.Image) -> str:
-        return self._generate([_fit(img, 896)], PROMPTS[self.lang]["photo"], 180)
+    def _context(self, context: str) -> str:
+        context = re.sub(r"\s+", " ", context or "").strip()
+        return PROMPTS[self.lang]["context"].format(path=context[:160]) if context else ""
+
+    def describe_photo(self, img: Image.Image, context: str = "") -> str:
+        return self._generate([_fit(img, 896)], PROMPTS[self.lang]["photo"] + self._context(context), 180)
 
     def describe_scene(self, img: Image.Image) -> str:
         return self._generate([_fit(img, 640)], PROMPTS[self.lang]["scene"], 70)
 
-    def describe_video(self, frames: Sequence[Image.Image], speech: str = "") -> str:
+    def describe_video(self, frames: Sequence[Image.Image], speech: str = "", context: str = "") -> str:
         p = PROMPTS[self.lang]
         speech = re.sub(r"\s+", " ", speech or "").strip()
         sp = p["speech"].format(text=speech[:700]) if speech else ""
-        return self._generate([_fit(f, 448) for f in frames[:6]], p["video"].format(speech=sp), 220)
+        prompt = p["video"].format(speech=sp) + self._context(context)
+        return self._generate([_fit(f, 448) for f in frames[:6]], prompt, 220)
 
 
 class MockCaptioner:
@@ -302,13 +315,13 @@ class MockCaptioner:
     def unload(self) -> None:
         pass
 
-    def describe_photo(self, img: Image.Image) -> str:
+    def describe_photo(self, img: Image.Image, context: str = "") -> str:
         return f"Obrázek, ve kterém převládá {self._color(img)} barva."
 
     def describe_scene(self, img: Image.Image) -> str:
         return f"Scéna s převahou barvy: {self._color(img)}."
 
-    def describe_video(self, frames: Sequence[Image.Image], speech: str = "") -> str:
+    def describe_video(self, frames: Sequence[Image.Image], speech: str = "", context: str = "") -> str:
         cols = ", ".join(dict.fromkeys(self._color(f) for f in frames))
         return f"Video se scénami v barvách: {cols}." + (f" Mluví se v něm: {speech[:80]}" if speech else "")
 

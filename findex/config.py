@@ -13,6 +13,7 @@ import ctypes
 import json
 import os
 import string
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -49,6 +50,9 @@ class FindexConfig:
     archive_volume_label: str = ""
     archive_marker_file: str = ""
     archive_subpath: str = ""
+    # Víc složek / disků najednou: [{"id", "alias", "root", "volume_label", "subpath", "marker_file"}].
+    # Prázdné = starý jednozdrojový config (archive_root výše se bere jako zdroj č. 1).
+    sources: List[Dict[str, Any]] = field(default_factory=list)
 
     # Lokální úložiště na interním SSD (SQLite, float16 embeddingy, WebP náhledy, modely)
     data_dir: str = "./data"
@@ -113,6 +117,9 @@ class FindexConfig:
     host: str = "127.0.0.1"
     port: int = 8765
 
+    # Nejvyšší id odebraného zdroje (aby se id nepoužilo znovu)
+    retired_source_max: int = 0
+
     # Pomocná interní cesta, odkud byl config načten (neukládá se do JSON)
     _config_path: Optional[str] = field(default=None, repr=False, compare=False)
 
@@ -175,6 +182,66 @@ class FindexConfig:
             self.models_cache_path,
         ):
             directory.mkdir(parents=True, exist_ok=True)
+
+    # --- Zdroje (složky / disky) ---
+
+    def get_sources(self) -> List[Dict[str, Any]]:
+        """Seznam zdrojů. Starý config s jediným ``archive_root`` se tváří jako zdroj č. 1."""
+        if self.sources:
+            return [_normalize_source(s) for s in self.sources if isinstance(s, dict)]
+        if (self.archive_root or self.archive_volume_label or self.archive_marker_file).strip():
+            return [
+                _normalize_source(
+                    {
+                        "id": 1,
+                        "alias": "",
+                        "root": self.archive_root,
+                        "volume_label": self.archive_volume_label,
+                        "subpath": self.archive_subpath,
+                        "marker_file": self.archive_marker_file,
+                    }
+                )
+            ]
+        return []
+
+    def get_source(self, source_id: Optional[int]) -> Optional[Dict[str, Any]]:
+        srcs = self.get_sources()
+        if source_id is None:
+            return srcs[0] if srcs else None
+        return next((s for s in srcs if s["id"] == int(source_id)), None)
+
+    def _materialize_sources(self) -> List[Dict[str, Any]]:
+        if not self.sources:
+            self.sources = self.get_sources()
+            # Starý jednozdrojový záznam se od teď vede v seznamu zdrojů
+            self.archive_root = self.archive_volume_label = self.archive_marker_file = self.archive_subpath = ""
+        return self.sources
+
+    def add_source(
+        self, root: str, alias: str = "", volume_label: str = "", subpath: str = "", marker_file: str = ""
+    ) -> Dict[str, Any]:
+        srcs = self._materialize_sources()
+        new_id = max([int(s.get("id") or 0) for s in srcs] + [int(self.retired_source_max or 0)]) + 1
+        src = _normalize_source(
+            {"id": new_id, "alias": alias, "root": root, "volume_label": volume_label, "subpath": subpath, "marker_file": marker_file}
+        )
+        srcs.append(src)
+        return src
+
+    def update_source(self, source_id: int, **changes: Any) -> Dict[str, Any]:
+        srcs = self._materialize_sources()
+        for i, s in enumerate(srcs):
+            if int(s.get("id") or 0) == int(source_id):
+                merged = {**s, **{k: v for k, v in changes.items() if v is not None}}
+                srcs[i] = _normalize_source(merged)
+                return srcs[i]
+        raise KeyError(source_id)
+
+    def remove_source(self, source_id: int) -> None:
+        srcs = self._materialize_sources()
+        self.sources = [s for s in srcs if int(s.get("id") or 0) != int(source_id)]
+        # Id se nikdy nepoužije znovu (v DB mohou zůstat staré soubory, dokud se nesmažou)
+        self.retired_source_max = max(int(self.retired_source_max or 0), int(source_id))
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -341,16 +408,16 @@ def _candidate_matches_marker(root: Path, marker_file: str) -> bool:
         return False
 
 
-def resolve_archive_root(config: FindexConfig) -> ArchiveStatus:
+def _resolve_root_uncached(configured_root: str, target_label: str, marker_file: str, subpath: str) -> ArchiveStatus:
     """
     Určí, zda je externí disk s archivem připojen, a vrátí jeho aktuální kořenovou cestu.
     Odolné vůči změně písmene disku ve Windows (podle názvu svazku nebo značkovacího souboru).
     Nikdy nic nevytváří ani nezapisuje na externí disk.
     """
-    configured_root = (config.archive_root or "").strip()
-    target_label = (config.archive_volume_label or "").strip()
-    marker_file = (config.archive_marker_file or "").strip()
-    subpath = (config.archive_subpath or "").strip().lstrip("/\\")
+    configured_root = (configured_root or "").strip()
+    target_label = (target_label or "").strip()
+    marker_file = (marker_file or "").strip()
+    subpath = (subpath or "").strip().lstrip("/\\")
 
     # 1. Zkontrolovat přímo nakonfigurovanou cestu
     if configured_root:
@@ -426,10 +493,94 @@ def resolve_archive_root(config: FindexConfig) -> ArchiveStatus:
         message=f"Externí HDD odpojen ({hint}) — plné offline vyhledávání z SSD je aktivní.",
     )
 
+_RESOLVE_CACHE: Dict[Tuple[str, str, str, str], Tuple[float, ArchiveStatus]] = {}
+_RESOLVE_TTL_SEC = 1.5
 
-def resolve_media_abs_path(config: FindexConfig, rel_path: str) -> Optional[Path]:
-    """Bezpečně sestaví absolutní cestu na připojeném HDD (s ochranou proti path traversal)."""
-    status = resolve_archive_root(config)
+
+def _normalize_source(raw: Dict[str, Any]) -> Dict[str, Any]:
+    root = str(raw.get("root") or "").strip()
+    alias = str(raw.get("alias") or "").strip()
+    if not alias:
+        alias = Path(root.rstrip("/\\")).name if root else ""
+        alias = alias or str(raw.get("volume_label") or "").strip() or f"Zdroj {int(raw.get('id') or 1)}"
+    return {
+        "id": int(raw.get("id") or 1),
+        "alias": alias[:60],
+        "root": root,
+        "volume_label": str(raw.get("volume_label") or "").strip(),
+        "subpath": str(raw.get("subpath") or "").strip(),
+        "marker_file": str(raw.get("marker_file") or "").strip(),
+    }
+
+
+def resolve_source_root(source: Dict[str, Any]) -> ArchiveStatus:
+    """Je zdroj (složka / disk) připojený a kde právě je? Krátce kešováno — volá se pro každý soubor."""
+    key = (
+        str(source.get("root") or ""),
+        str(source.get("volume_label") or ""),
+        str(source.get("marker_file") or ""),
+        str(source.get("subpath") or ""),
+    )
+    now = time.monotonic()
+    hit = _RESOLVE_CACHE.get(key)
+    if hit is not None and now - hit[0] < _RESOLVE_TTL_SEC:
+        return hit[1]
+    status = _resolve_root_uncached(*key)
+    if len(_RESOLVE_CACHE) > 64:
+        _RESOLVE_CACHE.clear()
+    _RESOLVE_CACHE[key] = (now, status)
+    return status
+
+
+def clear_resolve_cache() -> None:
+    _RESOLVE_CACHE.clear()
+
+
+def source_statuses(config: FindexConfig) -> List[Tuple[Dict[str, Any], ArchiveStatus]]:
+    return [(src, resolve_source_root(src)) for src in config.get_sources()]
+
+
+def resolve_archive_root(config: FindexConfig) -> ArchiveStatus:
+    """
+    Souhrnný stav všech zdrojů (zpětná kompatibilita): připojeno, je-li připojen aspoň jeden.
+    ``resolved_path`` je cesta prvního připojeného zdroje.
+    """
+    pairs = source_statuses(config)
+    if not pairs:
+        return ArchiveStatus(
+            connected=False,
+            resolved_path=None,
+            method="disconnected",
+            message="Zatím není vybraná žádná složka ani disk s fotkami.",
+        )
+    if len(pairs) == 1:
+        return pairs[0][1]
+    online = [(src, st) for src, st in pairs if st.connected]
+    if online:
+        src, st = online[0]
+        names = ", ".join(s["alias"] for s, _ in online)
+        return ArchiveStatus(
+            connected=True,
+            resolved_path=st.resolved_path,
+            method="sources",
+            volume_label=st.volume_label,
+            configured_root=src["root"],
+            message=f"Připojeno {len(online)} z {len(pairs)} zdrojů ({names})",
+        )
+    return ArchiveStatus(
+        connected=False,
+        resolved_path=None,
+        method="disconnected",
+        message=f"Žádný z {len(pairs)} zdrojů není připojený — offline vyhledávání z SSD funguje dál.",
+    )
+
+
+def resolve_media_abs_path(config: FindexConfig, rel_path: str, source_id: Optional[int] = None) -> Optional[Path]:
+    """Bezpečně sestaví absolutní cestu na připojeném zdroji (s ochranou proti path traversal)."""
+    src = config.get_source(source_id)
+    if src is None:
+        return None
+    status = resolve_source_root(src)
     if not status.connected or not status.resolved_path:
         return None
     root = Path(status.resolved_path).resolve()

@@ -78,11 +78,22 @@ findex check-env
 ## 🖱️ Nejjednodušší použití — vše ve webovém rozhraní
 
 1. Spusťte Findex zástupcem na Ploše (otevře se v prohlížeči na `http://127.0.0.1:8765`).
-2. Klikněte na odznak HDD v horní liště → **Vybrat složku v Průzkumníku…** a vyberte disk nebo složku s fotkami.
-   Název svazku se uloží sám, takže nevadí, když disk příště dostane jiné písmeno.
+2. Klikněte na odznak HDD v horní liště → **Přidat složku nebo disk…**, vyberte složku s fotkami a pojmenujte ji
+   (např. „Rakety“, „Mobil“, „Starý disk“). Název svazku se uloží sám, takže nevadí, když disk příště dostane jiné písmeno.
 3. Klikněte na **Indexovat** → **Spustit indexaci**. Průběh, zbývající čas a aktuální soubor vidíte v okně
    i v horní liště; okno můžete zavřít a indexaci kdykoli **Zastavit** — příště naváže tam, kde skončila.
 4. Po připojení nového disku nebo přidání fotek stačí znovu kliknout na **Indexovat** — zpracují se jen nové a změněné soubory.
+
+## 📁 Více složek a disků
+
+- Zdrojů může být libovolně mnoho — každý má vlastní **název (alias)**. Spravují se kliknutím na odznak v horní liště.
+- V galerii se pak dá filtrovat podle zdroje (štítky **Zdroj** vlevo); v okně **Indexovat** zaškrtnete, které zdroje zpracovat.
+- **Index je trvalý** (databáze na SSD vedle `config.json`). Po vypnutí programu nebo restartu počítače se nic neindexuje
+  znovu — jen nové a změněné soubory. Přesunuté či přejmenované soubory se jen přepojí, posun času o hodinu
+  (letní čas, disky FAT/exFAT) se nepovažuje za změnu. Odpojený disk zůstává v indexu a dá se dál prohledávat.
+- **Cesta k souboru pomáhá hledat:** do fulltextu jde alias zdroje, všechny názvy složek i název souboru, takže
+  `daidalos zážeh` najde fotky z `rakety/daidalos/motor/zážeh 1/` (bez diakritiky i v jiném pádu, třeba „motoru“).
+  Složky se předávají i AI popisům jako nápověda. V detailu fotky je cesta klikací — kliknutím na složku zobrazíte vše v ní.
 
 ## 🎮 Indexace běží jen na procesoru? (GPU akcelerace)
 

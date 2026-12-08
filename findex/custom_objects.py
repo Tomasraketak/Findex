@@ -487,7 +487,7 @@ class CustomObjectEngine:
     ) -> Tuple[Optional[Image.Image], bool]:
         """Obrázek fotky / snímek videa: originál z HDD, jinak WebP náhled ze SSD."""
         if prefer_original:
-            abs_path = resolve_media_abs_path(self.config, str(media_row["rel_path"]))
+            abs_path = resolve_media_abs_path(self.config, str(media_row["rel_path"]), media_row["source_id"])
             if abs_path is not None:
                 try:
                     if media_row["media_type"] == "photo":
