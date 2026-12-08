@@ -166,6 +166,77 @@ def cmd_export_txt(args: argparse.Namespace) -> int:
         db.close()
 
 
+def _port_busy(host: str, port: int) -> bool:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex((host if host not in ("0.0.0.0", "") else "127.0.0.1", port)) == 0
+
+
+def _http_json(url: str, method: str = "GET", timeout: float = 3.0) -> Optional[dict]:
+    import json
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(url, method=method, data=b"" if method == "POST" else None)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except (urllib.error.URLError, ValueError, OSError):
+        return None
+
+
+def _windows_pids_on_port(port: int) -> List[int]:
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=10,
+            creationflags=0x08000000,
+        ).stdout
+    except Exception:
+        return []
+    pids = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].endswith(f":{port}"):
+            try:
+                pids.add(int(parts[4]))
+            except ValueError:
+                pass
+    return sorted(pids)
+
+
+def _replace_running_instance(host: str, port: int, url: str) -> str:
+    """
+    Když na portu už běží Findex (např. starší verze, jejíž okno zůstalo otevřené na pozadí),
+    ukončí ho, aby se spustila aktuální verze. Vrací "free", "same" (běží stejná verze) nebo "foreign".
+    """
+    if not _port_busy(host, port):
+        return "free"
+    from findex.server import build_id
+
+    status = _http_json(f"{url}/api/status")
+    if not status or "stats" not in status:
+        return "foreign"
+    current = build_id()
+    if status.get("build") == current:
+        return "same"
+    print(f"[Findex] Na pozadí běží starší verze ({status.get('build') or status.get('version')}) — ukončuji ji…")
+    if _http_json(f"{url}/api/shutdown", method="POST") is None and sys.platform == "win32":
+        # Starší verze ještě neumí /api/shutdown → ukončit proces, který drží port
+        import subprocess
+
+        for pid in _windows_pids_on_port(port):
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=0x08000000)
+    for _ in range(40):
+        if not _port_busy(host, port):
+            return "free"
+        time.sleep(0.25)
+    return "foreign"
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
     from findex.server import create_app
@@ -174,6 +245,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
     host = args.host or cfg.host
     port = int(args.port or cfg.port)
     url = f"http://{host}:{port}"
+
+    state = _replace_running_instance(host, port, url)
+    if state == "same":
+        print(f"[Findex] Findex už běží na {url} — jen otevírám prohlížeč.")
+        if args.open_browser:
+            webbrowser.open(url)
+        return 0
+    if state == "foreign":
+        print(
+            f"[CHYBA] Port {port} je obsazený a nepodařilo se ho uvolnit. "
+            "Zavřete staré okno Findexu (nebo restartujte počítač) a spusťte Findex znovu."
+        )
+        return 1
 
     app = create_app(cfg, mock_ai=bool(args.mock_ai))
 
