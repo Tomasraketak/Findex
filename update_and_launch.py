@@ -81,6 +81,27 @@ def ensure_gpu_acceleration(py_exec: str, force: bool = False) -> None:
         _log(f"Oprava GPU selhala: {exc}")
 
 
+def _force_sync(git_exe: str, app_dir: str, branch: str) -> bool:
+    """
+    Záchrana, když běžný ``git pull`` selže (rozpracované slučování, změněný log nebo ikona…).
+    Místní úpravy sledovaných souborů se uloží do ``git stash`` (nic se neztratí) a instalace
+    se přepne přesně na ``origin/<branch>``. Data (index, náhledy, config.json) jsou v .gitignore
+    a git na ně nesahá.
+    """
+    for cmd in (["merge", "--abort"], ["rebase", "--abort"]):
+        _run_hidden([git_exe] + cmd, cwd=app_dir, timeout=10)
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    stash = _run_hidden([git_exe, "stash", "push", "-m", f"findex-auto-update {ts}"], cwd=app_dir, timeout=20)
+    if stash.returncode != 0:
+        _log(f"git stash selhal (pokračuji): {stash.stderr.strip()[:200]}")
+    reset = _run_hidden([git_exe, "reset", "--hard", f"origin/{branch}"], cwd=app_dir, timeout=30)
+    if reset.returncode != 0:
+        _log(f"git reset selhal: {reset.stderr.strip()[:300]}")
+        return False
+    _log(f"Aktualizace vynucena (místní změny uloženy v git stash „findex-auto-update {ts}“)")
+    return True
+
+
 def check_and_apply_git_update(app_dir: str = APP_DIR, branch: str = "main") -> Tuple[bool, str]:
     global _DEPS_REINSTALLED
     if not os.path.isdir(os.path.join(app_dir, ".git")):
@@ -111,7 +132,8 @@ def check_and_apply_git_update(app_dir: str = APP_DIR, branch: str = "main") -> 
             )
         if pull_res.returncode != 0:
             _log(f"Git pull selhal: {pull_res.stderr.strip()[:300]}")
-            return False, "Aktualizaci nelze automaticky sloučit — spouštím lokální verzi."
+            if not _force_sync(git_exe, app_dir, branch):
+                return False, "Aktualizaci nelze automaticky sloučit — spouštím lokální verzi (viz auto_update.log)."
 
         req_after = _file_sha256(req_path)
         if req_after and req_after != req_before:
