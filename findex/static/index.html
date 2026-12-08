@@ -154,6 +154,11 @@
           </select>
         </div>
 
+        <div class="filter-group hidden" id="filter-sources-group">
+          <label class="filter-label">Zdroj (disk / složka)</label>
+          <div class="src-chips" id="filter-sources"></div>
+        </div>
+
         <div class="filter-group">
           <label class="filter-label" for="filter-folder">Složka v archivu</label>
           <select id="filter-folder" class="select-sm">
@@ -513,9 +518,7 @@
       <aside class="lb-sidebar">
         <div class="lb-header">
           <h3 id="lb-filename">–</h3>
-          <div class="lb-relpath-row">
-            <code id="lb-relpath">–</code>
-          </div>
+          <nav class="lb-crumbs" id="lb-crumbs" aria-label="Cesta k souboru"></nav>
           <div class="lb-actions" id="lb-actions"></div>
         </div>
 
@@ -614,59 +617,77 @@
   </div>
 
   <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-    <div class="dialog-card">
+    <div class="dialog-card dialog-wide">
       <div class="dialog-header">
         <div>
-          <span class="kicker">Přísně read-only</span>
-          <h3 id="settings-title">Nastavení externího HDD</h3>
+          <span class="kicker">Jen čtení · index zůstává uložený na SSD</span>
+          <h3 id="settings-title">Složky a disky s fotkami</h3>
         </div>
         <button type="button" class="icon-btn" id="settings-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
       </div>
-      <form id="settings-form" class="dialog-body">
+      <div class="dialog-body">
         <p class="muted-sm">
-          Vyberte složku nebo celý disk, kde máte fotky a videa. Findex z něj bude jen číst.
+          Přidejte libovolný počet složek nebo disků a pojmenujte je (třeba „Mobil“, „Rakety“, „Starý disk“).
+          Co už je zaindexované, si Findex pamatuje i po vypnutí počítače — příště zpracuje jen nové a změněné soubory.
+          Odpojený disk se dá dál prohledávat.
         </p>
 
-        <button type="button" class="pick-folder-btn" id="btn-pick-folder">
-          <span class="pick-folder-icon"><svg class="icon"><use href="#i-folder"/></svg></span>
-          <span class="pick-folder-text">
-            <strong>Vybrat složku v Průzkumníku…</strong>
-            <span id="cfg-picked-path">Zatím nevybráno</span>
-          </span>
-        </button>
+        <ul class="src-list" id="src-list" aria-live="polite"></ul>
 
-        <details class="advanced-box" id="cfg-advanced">
-          <summary>Pokročilé nastavení (ruční zadání cesty)</summary>
-          <div class="advanced-fields">
+        <div class="src-add" id="src-add">
+          <button type="button" class="pick-folder-btn" id="btn-pick-folder">
+            <span class="pick-folder-icon"><svg class="icon"><use href="#i-folder"/></svg></span>
+            <span class="pick-folder-text">
+              <strong>Přidat složku nebo disk…</strong>
+              <span id="src-pick-hint">Otevře Průzkumník — vyberte složku s fotkami a videi</span>
+            </span>
+          </button>
+
+          <form class="src-new hidden" id="src-new">
+            <div class="src-new-path" id="src-new-path">–</div>
             <label class="field-label">
-              <span>Cesta ke kořeni archivu</span>
-              <input type="text" id="cfg-archive-root" class="input-md" placeholder="např. E:\Fotky" />
+              <span>Název (alias) — podle něj pak budete filtrovat</span>
+              <input type="text" id="src-new-alias" class="input-md" maxlength="60" placeholder="např. Rakety" required />
             </label>
+            <div class="src-new-actions">
+              <button type="button" class="btn-ghost" id="src-new-cancel">Zrušit</button>
+              <button type="submit" class="btn-primary" id="src-new-save">Přidat a zaindexovat</button>
+            </div>
+          </form>
 
-            <label class="field-label">
-              <span>Název svazku HDD — vyplní se sám, díky němu nevadí změna písmene disku</span>
-              <input type="text" id="cfg-volume-label" class="input-md" placeholder="např. ARCHIV_HDD" />
-            </label>
-
-            <label class="field-label">
-              <span>Podsložka na svazku</span>
-              <input type="text" id="cfg-subpath" class="input-md" placeholder="např. Fotky" />
-            </label>
-
-            <label class="field-label">
-              <span>Značkovací soubor na disku (volitelné, jen ke čtení)</span>
-              <input type="text" id="cfg-marker-file" class="input-md" placeholder="např. .findex-archive" />
-            </label>
-          </div>
-        </details>
-
-        <div class="status-box" id="cfg-status-box" aria-live="polite"></div>
+          <details class="advanced-box" id="cfg-advanced">
+            <summary>Zadat cestu ručně</summary>
+            <form class="advanced-fields" id="src-manual">
+              <label class="field-label">
+                <span>Cesta ke složce nebo disku</span>
+                <input type="text" id="src-manual-root" class="input-md" placeholder="např. E:\Fotky" required />
+              </label>
+              <label class="field-label">
+                <span>Název (alias)</span>
+                <input type="text" id="src-manual-alias" class="input-md" maxlength="60" placeholder="např. Starý disk" />
+              </label>
+              <label class="field-label">
+                <span>Název svazku disku (volitelné) — Findex disk najde i pod jiným písmenem</span>
+                <input type="text" id="src-manual-label" class="input-md" placeholder="např. ARCHIV_HDD" />
+              </label>
+              <label class="field-label">
+                <span>Podsložka na svazku (volitelné)</span>
+                <input type="text" id="src-manual-subpath" class="input-md" placeholder="např. Fotky" />
+              </label>
+              <div class="src-new-actions">
+                <button type="submit" class="btn-secondary">Přidat</button>
+              </div>
+            </form>
+          </details>
+        </div>
 
         <div class="dialog-footer">
           <button type="button" class="btn-ghost" id="settings-cancel">Zavřít</button>
-          <button type="submit" class="btn-primary">Uložit &amp; ověřit HDD</button>
+          <button type="button" class="btn-primary" id="settings-index">
+            <svg class="icon"><use href="#i-scan"/></svg>Indexovat nové soubory
+          </button>
         </div>
-      </form>
+      </div>
     </div>
   </div>
 
@@ -681,13 +702,12 @@
         <button type="button" class="icon-btn" id="index-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
       </div>
       <div class="dialog-body">
-        <div class="index-archive-row">
-          <span class="pick-folder-icon"><svg class="icon"><use href="#i-folder"/></svg></span>
-          <div class="index-archive-text">
-            <span class="muted-xs">Archiv</span>
-            <span id="index-archive-path">–</span>
+        <div class="index-sources">
+          <div class="index-sources-head">
+            <span class="muted-xs">Co indexovat</span>
+            <button type="button" class="btn-link" id="index-change-archive">Spravovat složky a disky…</button>
           </div>
-          <button type="button" class="btn-secondary" id="index-change-archive">Změnit…</button>
+          <ul class="index-src-list" id="index-src-list"></ul>
         </div>
 
         <!-- Na čem indexace poběží (GPU / CPU) -->

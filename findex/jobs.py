@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from findex.config import FindexConfig
 from findex.db import FindexDB
@@ -115,7 +115,9 @@ class IndexJobManager:
             st["elapsed_sec"] = round(time.time() - st["started_at"], 1)
         return st
 
-    def start(self, reindex_errors: bool = False, with_post: bool = True) -> Dict[str, Any]:
+    def start(
+        self, reindex_errors: bool = False, with_post: bool = True, source_ids: Optional[List[int]] = None
+    ) -> Dict[str, Any]:
         reason = self.blocker() if self.blocker is not None else None
         if reason:
             raise JobBusyError(reason)
@@ -132,7 +134,7 @@ class IndexJobManager:
             self._stop_requested = False
             self._thread = threading.Thread(
                 target=self._run,
-                args=(reindex_errors, with_post),
+                args=(reindex_errors, with_post, source_ids),
                 name="findex-web-index",
                 daemon=True,
             )
@@ -197,7 +199,7 @@ class IndexJobManager:
                 upd["stage_label"] = STAGE_LABELS[stage]
             self._state.update(upd)
 
-    def _run(self, reindex_errors: bool, with_post: bool) -> None:
+    def _run(self, reindex_errors: bool, with_post: bool, source_ids: Optional[List[int]] = None) -> None:
         result: Dict[str, Any] = {}
         try:
             indexer = ArchiveIndexer(
@@ -214,6 +216,7 @@ class IndexJobManager:
                     indexer.stop_event.set()
             self._update(stage="scanning", stage_label=STAGE_LABELS["scanning"])
             result = indexer.run(
+                source_ids=source_ids,
                 reindex_errors=reindex_errors,
                 show_progress=False,
                 install_signal_handlers=False,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -45,6 +46,7 @@ class SearchQuery:
     objects: List[str] = field(default_factory=list)
     person_ids: List[int] = field(default_factory=list)
     custom_object_ids: List[int] = field(default_factory=list)
+    source_ids: List[int] = field(default_factory=list)
     folder: Optional[str] = None
     bbox: Optional[Tuple[float, float, float, float]] = None  # (jih, západ, sever, východ) — oblast na mapě
     sort: str = "relevance"  # "relevance" | "newest" | "oldest" | "largest"
@@ -239,6 +241,11 @@ class SearchEngine:
                 clauses.append("LOWER(COALESCE(m.camera_model, '')) = LOWER(?)")
                 params.append(cam)
 
+        clean_sids = sorted({int(x) for x in sq.source_ids})
+        if clean_sids:
+            clauses.append(f"m.source_id IN ({','.join('?' for _ in clean_sids)})")
+            params.extend(clean_sids)
+
         if sq.bbox:
             south, west, north, east = (float(v) for v in sq.bbox)
             clauses.append("m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL AND m.gps_lat BETWEEN ? AND ?")
@@ -424,6 +431,46 @@ class SearchEngine:
         points.sort(key=lambda p: p[4] or "", reverse=True)
         return {"points": points, "total": total_gps, "without_gps": max(0, len(ids) - total_gps),
                 "fields": ["id", "lat", "lon", "type", "date", "thumb"]}
+
+    def _path_boost(
+        self,
+        conn: Any,
+        query_text: str,
+        cand_set: set,
+        scores: Dict[int, float],
+        match_reasons: Dict[int, set],
+    ) -> None:
+        """
+        Názvy složek často říkají přesně to, co hledáte. Všechna slova dotazu v cestě → silná shoda;
+        část slov v cestě (zbytek najde AI v obraze) → bonus k vizuálnímu skóre.
+        """
+        tokens = [t for t in re.findall(r"\w+", query_text or "", flags=re.UNICODE) if t.strip("_")][:8]
+        if not tokens:
+            return
+        hits_per_mid: Dict[int, int] = defaultdict(int)
+        for tok in tokens:
+            fq = build_safe_fts_query(tok, columns=["path_words"])
+            if not fq:
+                continue
+            try:
+                rows = conn.execute("SELECT media_id FROM media_fts WHERE media_fts MATCH ? LIMIT 20000", (fq,)).fetchall()
+            except Exception as exc:
+                logger.debug("FTS path (%s)", exc)
+                continue
+            for r in rows:
+                mid = int(r["media_id"])
+                if mid in cand_set:
+                    hits_per_mid[mid] += 1
+        n = len(tokens)
+        for mid, k in hits_per_mid.items():
+            frac = k / n
+            if frac >= 1.0:
+                scores[mid] = max(scores.get(mid, 0.0), 0.9)
+                match_reasons[mid].add("Složka")
+            elif mid in scores and frac >= 0.34:
+                # Např. „zážeh kouř“: „zážeh“ je ve složce, kouř najde AI v obraze
+                scores[mid] = min(1.0, scores[mid] + 0.12 * frac)
+                match_reasons[mid].add("Složka")
 
     def _ai_text_hits(
         self,
@@ -735,6 +782,10 @@ class SearchEngine:
                                     scores[mid] = max(scores.get(mid, 0.0), vis_score)
                                 match_reasons[mid].add("Vizuální AI")
 
+            # --- 4. Cesta k souboru („rakety/daidalos/motor/zážeh 1“) ---
+            if mode == "all":
+                self._path_boost(conn, query_text, cand_set, scores, match_reasons)
+
             # Přidat i filtrační video hity, pokud video už bylo nalezeno dotazem
             for mid, hits in filter_video_hits.items():
                 if mid in scores and not video_hits.get(mid):
@@ -760,7 +811,7 @@ class SearchEngine:
             for r in conn.execute(
                 f"""
                 SELECT
-                    id, rel_path, folder, filename, media_type, file_size,
+                    id, source_id, rel_path, folder, filename, media_type, file_size,
                     width, height, duration_sec, taken_at, camera_model,
                     city, country, ocr_text, thumb_rel_path
                 FROM media_files
@@ -850,6 +901,8 @@ class SearchEngine:
                 {
                     "id": mid,
                     "rel_path": str(r["rel_path"]),
+                    "source_id": int(r["source_id"] or 1),
+                    "source_alias": self.db.source_aliases.get(int(r["source_id"] or 1), ""),
                     "folder": str(r["folder"]),
                     "filename": str(r["filename"]),
                     "media_type": str(r["media_type"]),
