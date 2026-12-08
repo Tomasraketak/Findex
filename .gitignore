@@ -25,3 +25,8 @@ auto_update.log
 .DS_Store
 Thumbs.db
 gpu_repair.log
+
+# Váhy modelů stažené do složky aplikace (např. yolo11m.pt)
+*.pt
+*.pth
+*.onnx
