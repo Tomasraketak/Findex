@@ -78,6 +78,41 @@ def _parse_bbox(raw: Optional[str]) -> Optional[tuple]:
     return (s, w, n, e)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+REPO_DIR = Path(__file__).resolve().parent.parent
+
+
+def build_id() -> str:
+    """Krátký hash aktuálního commitu (bez spouštění gitu), jinak čas změny statických souborů."""
+    try:
+        head = (REPO_DIR / ".git" / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref:"):
+            ref = head.split(" ", 1)[1].strip()
+            ref_file = REPO_DIR / ".git" / ref
+            if ref_file.is_file():
+                return ref_file.read_text(encoding="utf-8").strip()[:7]
+            packed = REPO_DIR / ".git" / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    if line.endswith(" " + ref):
+                        return line[:7]
+        elif len(head) >= 7:
+            return head[:7]
+    except OSError:
+        pass
+    try:
+        newest = max(f.stat().st_mtime for f in STATIC_DIR.iterdir() if f.is_file())
+        return f"m{int(newest)}"
+    except (OSError, ValueError):
+        return "dev"
+
+
+class _NoCacheStatic(StaticFiles):
+    """Prohlížeč si statické soubory vždy ověří (ETag), takže po aktualizaci nikdy nezůstane stará verze."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
 
 class ArchiveConfigUpdate(BaseModel):
@@ -290,14 +325,38 @@ def create_app(
             raise HTTPException(status_code=409, detail="Právě běží indexace — počkejte na její dokončení.")
 
     if STATIC_DIR.is_dir():
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+        app.mount("/static", _NoCacheStatic(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/", include_in_schema=False)
-    def serve_index() -> FileResponse:
+    def serve_index() -> Response:
         index_html = STATIC_DIR / "index.html"
         if not index_html.is_file():
             raise HTTPException(status_code=404, detail="UI soubory (static/index.html) chybí.")
-        return FileResponse(str(index_html), media_type="text/html; charset=utf-8")
+        # Verze v adresách app.js / styles.css — po aktualizaci se vždy načtou nové
+        ver = build_id()
+        html = index_html.read_text(encoding="utf-8")
+        html = html.replace('/static/styles.css"', f'/static/styles.css?v={ver}"')
+        html = html.replace('/static/app.js"', f'/static/app.js?v={ver}"')
+        return Response(
+            content=html,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+
+    @app.post("/api/shutdown", include_in_schema=False)
+    def api_shutdown() -> Dict[str, Any]:
+        """Ukončí server — volá ho nově spuštěný Findex, když na portu ještě běží starší instance."""
+        from findex import gpu_runtime
+
+        def _stop_jobs() -> None:
+            for job in (ai_jobs, custom_jobs, index_jobs):
+                try:
+                    job.shutdown()
+                except Exception:
+                    pass
+
+        gpu_runtime.exit_process_soon(before_exit=_stop_jobs, delay=0.3)
+        return {"ok": True, "build": build_id()}
 
     @app.get("/thumbs/{rel_path:path}", include_in_schema=False)
     def serve_thumbnail(rel_path: str) -> FileResponse:
@@ -331,6 +390,7 @@ def create_app(
         vram = get_gpu_vram_info()
         return {
             "version": __version__,
+            "build": build_id(),
             "archive": archive.to_dict(),
             "stats": stats,
             "vectors": {

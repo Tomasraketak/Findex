@@ -161,6 +161,9 @@
       const data = await apiJson("/api/status");
       state.status = data;
       const s = data.stats;
+      $("#header-stats").title = `Findex ${data.version || ""} · verze ${data.build || "?"}`;
+      const verEl = $("#settings-build");
+      if (verEl) verEl.textContent = `Verze programu: ${data.build || "?"}`;
       $("#header-stats").textContent = `${s.photos.toLocaleString("cs-CZ")} fotek · ${s.videos.toLocaleString("cs-CZ")} videí · ${s.total_size_human}`;
       $("#nav-people-count").textContent = s.persons;
       if (s.with_gps != null) $("#nav-map-count").textContent = s.with_gps;
