@@ -28,7 +28,10 @@ Veškerá indexovaná data (SQLite + FTS5 databáze, normalizované `float16` em
 3. **Detekce předmětů a objektů:** `YOLO11m` (`ultralytics`) na GPU s kompletním 80-třídním slovníkem COCO **EN → CZ** (`pes`, `kočka`, `kolo`, `auto`, `loď`, `mobil`, `notebook`…).
 4. **Rozpoznávání a shlukování osob:** `insightface` (`buffalo_l` na `onnxruntime-gpu`, 512D embeddingy + 160px WebP výřezy) a paměťově úsporný dvoufázový kosinový DBSCAN (zachovává pojmenované osoby, umožňuje v UI přejmenování, sloučení dvou shluků i skrytí šumu).
 5. **OCR & EXIF / offline lokace:** `rapidocr-onnxruntime` → SQLite FTS5 (`remove_diacritics 2`), `Pillow` + `pillow-heif`, `ffprobe`, offline `reverse_geocoder`.
-6. **Read-only detekce duplicitních fotek:** Identická velikost + klíčová EXIF metadata (`DateTimeOriginal`, rozlišení, fotoaparát) + volitelný částečný BLAKE2b hash (první + poslední 64 KB) s jasným rozlišením *„100% binární kopie (velikost + metadata + hash)“* vs. *„Shoda velikosti a metadat“* a exportem do `.csv` / `.txt`.
+6. **Popisy fotek a videí (česky):** `Qwen/Qwen3-VL-2B-Instruct` popíše, co je na fotce, co se děje v jednotlivých scénách videa, a napíše celkové shrnutí videa. Popisy jdou vyhledávat.
+7. **Přepis mluveného slova:** `openai/whisper-large-v3-turbo` s časy jednotlivých vět (filtr halucinací na tichu a hudbě). Hledání v řeči skočí přímo na správné místo videa.
+8. **Vlastní předměty:** SigLIP 2 + `facebook/dinov2-base` (rozezná konkrétní kus, ne jen druh věci) a klasifikátor, který se učí z každého Ano/Ne.
+9. **Read-only detekce duplicitních fotek:** Identická velikost + klíčová EXIF metadata (`DateTimeOriginal`, rozlišení, fotoaparát) + volitelný částečný BLAKE2b hash (první + poslední 64 KB) s jasným rozlišením *„100% binární kopie (velikost + metadata + hash)“* vs. *„Shoda velikosti a metadat“* a exportem do `.csv` / `.txt`.
 
 ---
 
@@ -108,6 +111,21 @@ Každé **Ano / Ne** se Findex učí (potvrzený výřez přidá jako další p�
 Posuvník **Citlivost** volí mezi „méně omylů“ a „najde víc“; **Hledat důkladně** projde úplně všechny fotky, nejen předvybrané.
 Po každé indexaci se nové fotky prohledají automaticky. Čím víc příkladů (různé úhly, vzdálenosti, světlo), tím přesnější hledání.
 
+**Jak se Findex učí:** z každého označení si vytvoří i otočené, zrcadlené, tmavší a zmenšené varianty. Po prvním odmítnutém omylu
+si natrénuje vlastní klasifikátor, který se naučí, čím se předmět liší od podobných věcí, a hranice nastaví podle toho,
+jak dobře zatím rozlišuje (ukazuje to v procentech). Tlačítko **Rychlá kontrola** ukazuje jen místa, kde si není jistý —
+odpovídejte klávesami **A** (ano) / **N** (ne) / **mezerník** (nevím) / **Z** (zpět). Po každých 5 odpovědích hledá znovu.
+
+## 📝 Popisy, přepis řeči a mapa
+
+- **Popisy:** po indexaci Findex na pozadí popíše každou fotku a video (nejnovější první). V detailu fotky je nahoře
+  „Co je na fotce“, u videa celkové shrnutí, co se děje v jednotlivých časech a **přepis řeči** — kliknutím na řádek
+  video skočí na dané místo. Průběh a pozastavení jsou v okně **Indexovat**. Když GPU potřebuje indexace nebo hledání předmětů,
+  popisy počkají. Modely se stáhnou při prvním použití (≈ 4,5 GB popisy + 1,6 GB Whisper + 0,35 GB DINOv2) — potřeba internet.
+- **Mapa:** záložka **Mapa** ukáže tečky (shluky) nebo heatmapu míst, kde jste fotili a natáčeli (z GPS v EXIF).
+  Přibližte si místo — vpravo jsou fotky z výřezu, **Zobrazit v galerii** je otevře s filtry. Filtry galerie
+  (osoba, předmět, datum…) platí i na mapě. Podklad mapy (tmavá / OSM / satelit) potřebuje internet, tečky fungují i offline.
+
 ## 💻 Použití (CLI i Webové rozhraní)
 
 ### 1. Ověření prostředí
@@ -163,10 +181,13 @@ Findex/
 │   ├── faces.py             # InsightFace (buffalo_l, onnxruntime-gpu) + chunked kosinový DBSCAN
 │   ├── duplicates.py        # Read-only detekce duplicitních fotek + export CSV/TXT
 │   ├── indexer.py           # HDD-friendly producer-consumer indexer s tqdm progress barem
+│   ├── object_learning.py   # Učení vlastních předmětů: augmentace, klasifikátor, křížová validace, prahy
+│   ├── hf_models.py         # DINOv2, Qwen3-VL (popisy), Whisper (přepis řeči)
+│   ├── ai_text.py           # Popisy fotek/scén/videí a přepisy řeči na pozadí
 │   ├── search.py            # Hybridní vyhledávač + seskupování 1FPS video úseků (00:14 – 00:22)
 │   ├── server.py            # FastAPI server (100% lokální, read-only originály & OS akce)
 │   ├── cli.py               # CLI příkazy `findex`
-│   └── static/              # Tmavé responzivní UI (index.html, styles.css, app.js — bez Node.js/CDN)
+│   └── static/              # Tmavé responzivní UI (index.html, styles.css, app.js, vendor/leaflet — bez Node.js/CDN)
 └── tests/
     └── smoke_test.py        # Automatický end-to-end smoke test celé pipeline + FastAPI
 ```

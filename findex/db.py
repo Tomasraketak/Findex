@@ -254,6 +254,32 @@ CREATE TABLE IF NOT EXISTS region_vectors (
 
 CREATE INDEX IF NOT EXISTS idx_regvec_unit ON region_vectors(unit_key);
 
+CREATE TABLE IF NOT EXISTS media_ai_text (
+    media_id INTEGER PRIMARY KEY REFERENCES media_files(id) ON DELETE CASCADE,
+    caption TEXT NOT NULL DEFAULT '',
+    caption_model TEXT,
+    caption_at TEXT,
+    caption_error TEXT,
+    transcript TEXT NOT NULL DEFAULT '',
+    transcript_json TEXT NOT NULL DEFAULT '[]',
+    transcript_model TEXT,
+    transcript_at TEXT,
+    transcript_error TEXT,
+    has_audio INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS frame_captions (
+    frame_id INTEGER PRIMARY KEY REFERENCES video_frames(id) ON DELETE CASCADE,
+    media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    timestamp_sec REAL NOT NULL,
+    end_timestamp_sec REAL,
+    caption TEXT NOT NULL,
+    model TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_fcap_media ON frame_captions(media_id, timestamp_sec);
+CREATE INDEX IF NOT EXISTS idx_media_gps ON media_files(gps_lat, gps_lon);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
     media_id UNINDEXED,
     filename,
@@ -265,6 +291,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
     ocr_text,
     objects_text,
     persons_text,
+    ai_text,
     tokenize='unicode61 remove_diacritics 2'
 );
 """
@@ -363,6 +390,30 @@ class FindexDB:
                 (str(SCHEMA_VERSION),),
             )
             conn.commit()
+            self._migrate(conn)
+
+    @staticmethod
+    def _columns(conn: sqlite3.Connection, table: str) -> List[str]:
+        return [str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """Doplní sloupce, které přibyly v novějších verzích (databáze uživatele se nemaže)."""
+        added = {
+            "custom_object_examples": [("vec_dim", "INTEGER")],
+            "custom_objects": [("learn_json", "TEXT")],
+        }
+        for table, cols in added.items():
+            have = self._columns(conn, table)
+            for name, decl in cols:
+                if name not in have:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        conn.commit()
+        if "ai_text" not in self._columns(conn, "media_fts"):
+            # Fulltext dostal sloupec pro AI popisy a přepisy řeči — vytvořit znovu a naplnit
+            conn.execute("DROP TABLE IF EXISTS media_fts")
+            conn.executescript(SCHEMA_SQL)
+            conn.commit()
+            self.rebuild_all_fts()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -460,6 +511,7 @@ class FindexDB:
             conn.execute("DELETE FROM video_frames WHERE media_id = ?", (media_id,))
             conn.execute("DELETE FROM detections WHERE media_id = ?", (media_id,))
             conn.execute("DELETE FROM faces WHERE media_id = ?", (media_id,))
+            conn.execute("DELETE FROM media_ai_text WHERE media_id = ?", (media_id,))
             conn.execute(
                 """
                 UPDATE media_files SET
@@ -674,12 +726,21 @@ class FindexDB:
             ocr_parts = [str(row["ocr_text"] or "")] + [str(fr["ocr_text"]) for fr in frame_ocr_rows]
             combined_ocr = " ".join(p.strip() for p in ocr_parts if p and p.strip())
 
+            ai_parts: List[str] = []
+            ai_row = conn.execute("SELECT caption, transcript FROM media_ai_text WHERE media_id = ?", (mid,)).fetchone()
+            if ai_row is not None:
+                ai_parts += [str(ai_row["caption"] or ""), str(ai_row["transcript"] or "")]
+            ai_parts += [
+                str(fc["caption"]) for fc in conn.execute("SELECT caption FROM frame_captions WHERE media_id = ?", (mid,)).fetchall()
+            ]
+            ai_text = " ".join(p.strip() for p in ai_parts if p and p.strip())
+
             conn.execute(
                 """
                 INSERT INTO media_fts (
                     media_id, filename, rel_path, folder, city, country,
-                    camera_model, ocr_text, objects_text, persons_text
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    camera_model, ocr_text, objects_text, persons_text, ai_text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mid,
@@ -692,6 +753,7 @@ class FindexDB:
                     combined_ocr,
                     " ".join(objects_tokens),
                     persons_text,
+                    ai_text,
                 ),
             )
 
@@ -905,7 +967,13 @@ class FindexDB:
             """
         ).fetchone()
 
+        geo_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM media_files WHERE status = 'ok' AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL AND NOT (gps_lat = 0 AND gps_lon = 0)"
+            ).fetchone()[0]
+        )
         return {
+            "with_gps": geo_count,
             "total_files": int(media_row["total_files"] or 0),
             "photos": int(media_row["photos"] or 0),
             "videos": int(media_row["videos"] or 0),

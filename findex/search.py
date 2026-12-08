@@ -8,6 +8,7 @@ Hybridní offline vyhledávač Findex:
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from collections import defaultdict
@@ -21,6 +22,11 @@ from findex.config import FindexConfig
 from findex.db import ACTIVE_MATCH_SQL, FindexDB, build_safe_fts_query, format_bytes_human, format_time_mmss
 from findex.vectors import VectorStore
 from findex.vision import VisionPipeline
+
+
+def _fold(text: str) -> str:
+    """Malá písmena bez diakritiky — „Raketa“ najde i „raketu“ částečně, „řeka“ i „reka“."""
+    return strip_diacritics(str(text or "")).lower()
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +46,7 @@ class SearchQuery:
     person_ids: List[int] = field(default_factory=list)
     custom_object_ids: List[int] = field(default_factory=list)
     folder: Optional[str] = None
+    bbox: Optional[Tuple[float, float, float, float]] = None  # (jih, západ, sever, východ) — oblast na mapě
     sort: str = "relevance"  # "relevance" | "newest" | "oldest" | "largest"
     limit: int = 60
     offset: int = 0
@@ -232,6 +239,17 @@ class SearchEngine:
                 clauses.append("LOWER(COALESCE(m.camera_model, '')) = LOWER(?)")
                 params.append(cam)
 
+        if sq.bbox:
+            south, west, north, east = (float(v) for v in sq.bbox)
+            clauses.append("m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL AND m.gps_lat BETWEEN ? AND ?")
+            params.extend([min(south, north), max(south, north)])
+            if west <= east:
+                clauses.append("m.gps_lon BETWEEN ? AND ?")
+                params.extend([west, east])
+            else:  # oblast přes 180. poledník
+                clauses.append("(m.gps_lon >= ? OR m.gps_lon <= ?)")
+                params.extend([west, east])
+
         if sq.folder:
             fld = sq.folder.strip().replace("\\", "/").strip("/")
             fld_like = fld.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -376,6 +394,100 @@ class SearchEngine:
             if _person_name_matches(strip_diacritics(str(r["name"])).split(), q_words)
         ]
 
+    def map_points(self, sq: SearchQuery, max_points: int = 50000) -> Dict[str, Any]:
+        """Fotky a videa s GPS pro mapu — se stejnými filtry jako galerie (bez stránkování)."""
+        conn = self.db._get_conn()
+        if (sq.q or "").strip():
+            big = SearchQuery(**{**sq.__dict__, "limit": 5000, "offset": 0, "sort": "relevance"})
+            ids = [int(it["id"]) for it in self.search(big)["items"]]
+        else:
+            ids, _ = self._filter_candidate_media_ids(sq)
+        points: List[List[Any]] = []
+        total_gps = 0
+        for i in range(0, len(ids), 900):
+            chunk = ids[i : i + 900]
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"""
+                SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path
+                FROM media_files WHERE id IN ({ph}) AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL
+                  AND NOT (gps_lat = 0 AND gps_lon = 0)
+                """,
+                chunk,
+            ):
+                total_gps += 1
+                if len(points) < max_points:
+                    points.append(
+                        [int(r["id"]), round(float(r["gps_lat"]), 6), round(float(r["gps_lon"]), 6),
+                         "v" if r["media_type"] == "video" else "p", (r["taken_at"] or "")[:10], r["thumb_rel_path"]]
+                    )
+        points.sort(key=lambda p: p[4] or "", reverse=True)
+        return {"points": points, "total": total_gps, "without_gps": max(0, len(ids) - total_gps),
+                "fields": ["id", "lat", "lon", "type", "date", "thumb"]}
+
+    def _ai_text_hits(
+        self,
+        conn: Any,
+        query_text: str,
+        cand_set: set,
+        scores: Dict[int, float],
+        match_reasons: Dict[int, set],
+        video_hits: Dict[int, List[Dict[str, Any]]],
+    ) -> None:
+        """Shody v AI popisu (důvod „AI popis“) a v čase videa: popis scény / mluvené slovo."""
+        tokens = [t for t in _fold(query_text).split() if len(t) >= 2]
+        if not tokens:
+            return
+        try:
+            fts_q = build_safe_fts_query(query_text, columns=["ai_text"])
+            if fts_q:
+                for fr in conn.execute("SELECT media_id FROM media_fts WHERE media_fts MATCH ? LIMIT 2000", (fts_q,)):
+                    mid = int(fr["media_id"])
+                    if mid in cand_set:
+                        match_reasons[mid].add("AI popis")
+        except Exception as exc:
+            logger.debug("FTS ai_text (%s)", exc)
+
+        def hit(text: str) -> bool:
+            f = _fold(text)
+            return all(t in f for t in tokens)
+
+        try:
+            rows = conn.execute(
+                """
+                SELECT fc.media_id, fc.timestamp_sec, fc.caption, vf.thumb_rel_path
+                FROM frame_captions fc LEFT JOIN video_frames vf ON vf.id = fc.frame_id
+                """
+            ).fetchall()
+            for r in rows:
+                mid = int(r["media_id"])
+                if mid in cand_set and hit(r["caption"] or ""):
+                    scores[mid] = max(scores.get(mid, 0.0), 0.8)
+                    match_reasons[mid].add("AI popis")
+                    video_hits[mid].append(
+                        {"timestamp_sec": float(r["timestamp_sec"]), "thumb_rel_path": r["thumb_rel_path"], "score": 0.8}
+                    )
+            rows = conn.execute(
+                "SELECT media_id, transcript_json FROM media_ai_text WHERE transcript IS NOT NULL AND transcript != ''"
+            ).fetchall()
+            for r in rows:
+                mid = int(r["media_id"])
+                if mid not in cand_set:
+                    continue
+                try:
+                    segs = json.loads(r["transcript_json"] or "[]")
+                except Exception:
+                    continue
+                for sg in segs:
+                    if hit(str(sg.get("text") or "")):
+                        scores[mid] = max(scores.get(mid, 0.0), 0.86)
+                        match_reasons[mid].add("Řeč ve videu")
+                        video_hits[mid].append(
+                            {"timestamp_sec": float(sg.get("start") or 0.0), "thumb_rel_path": None, "score": 0.86}
+                        )
+        except Exception as exc:
+            logger.debug("AI text hits (%s)", exc)
+
     def search(self, sq: SearchQuery) -> Dict[str, Any]:
         """Provede hybridní, vizuální nebo OCR vyhledávání a vrátí stránkované výsledky pro UI/CLI."""
         conn = self.db._get_conn()
@@ -460,6 +572,10 @@ class SearchEngine:
                                     "score": 0.85,
                                 }
                             )
+
+            # --- 1b. AI popisy, popisy scén a přepis řeči (s časy ve videu) ---
+            if mode == "all":
+                self._ai_text_hits(conn, query_text, cand_set, scores, match_reasons, video_hits)
 
             # --- 2. Přesná shoda na COCO objekty (CZ/EN) a jména osob v režimu `all` ---
             if mode == "all":

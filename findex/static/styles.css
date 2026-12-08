@@ -3353,3 +3353,398 @@ input[type="checkbox"] {
   color: var(--color-accent) !important;
 }
 
+
+/* --- Učení vlastních předmětů: stav + Rychlá kontrola --- */
+
+.co-learn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid rgba(245, 165, 28, 0.35);
+  background: linear-gradient(90deg, rgba(245, 165, 28, 0.1), rgba(245, 165, 28, 0.02));
+}
+
+.co-learn.quiet {
+  border-color: var(--color-line);
+  background: var(--color-surface);
+}
+
+.co-learn-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.co-learn-text strong {
+  font-size: 14px;
+}
+
+kbd {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--color-line-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--color-muted);
+  font: 600 11px/1.5 var(--font-mono, ui-monospace, monospace);
+}
+
+.co-quick-card {
+  display: flex;
+  flex-direction: column;
+  width: min(1180px, 96vw);
+  max-height: 94vh;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-bg-raised);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.co-quick-head {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 18px 20px 12px;
+}
+
+.co-quick-head > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.co-quick-head h3 {
+  margin: 4px 0 0;
+  font-size: 20px;
+}
+
+.co-quick-stage {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 360px;
+  gap: 16px;
+  min-height: 0;
+  padding: 0 20px;
+}
+
+.co-quick-full {
+  position: relative;
+  height: min(62vh, 620px);
+  border-radius: var(--radius-md, 10px);
+  background: #0f1019;
+  overflow: hidden;
+}
+
+.co-quick-full img {
+  position: absolute;
+  max-width: none;
+}
+
+.co-quick-full .match-box {
+  position: absolute;
+  border: 2px solid var(--color-accent);
+  border-radius: 4px;
+  box-shadow: 0 0 0 9999px rgba(10, 11, 18, 0.35), 0 0 18px rgba(245, 165, 28, 0.55);
+  pointer-events: none;
+}
+
+.co-quick-zoom {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.co-quick-zoom canvas {
+  width: 360px;
+  height: 360px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--color-line-strong);
+  background: #0f1019;
+}
+
+.co-quick-state {
+  position: absolute;
+  inset: 0 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  border-radius: var(--radius-md, 10px);
+  background: rgba(22, 24, 38, 0.92);
+  text-align: center;
+  font-size: 15px;
+}
+
+.co-quick-actions {
+  display: grid;
+  grid-template-columns: 1fr auto auto 1fr;
+  gap: 10px;
+  padding: 16px 20px 6px;
+}
+
+.co-quick-actions .btn-yes,
+.co-quick-actions .btn-no {
+  justify-content: center;
+  min-height: 48px;
+  font-size: 15px;
+}
+
+.co-quick-hint {
+  margin: 0;
+  padding: 0 20px 16px;
+  text-align: center;
+}
+
+.co-quick-card.flash-yes .co-quick-full {
+  box-shadow: inset 0 0 0 3px var(--color-positive);
+}
+
+.co-quick-card.flash-no .co-quick-full {
+  box-shadow: inset 0 0 0 3px var(--color-danger);
+}
+
+@media (max-width: 900px) {
+  .co-quick-stage {
+    grid-template-columns: 1fr;
+  }
+  .co-quick-zoom {
+    display: none;
+  }
+  .co-learn {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+/* ---------- AI popis, děj videa, přepis řeči (lightbox) ---------- */
+.lb-ai-caption {
+  margin: 0;
+  font-size: 15px;
+  line-height: 23px;
+  color: var(--color-text);
+}
+.lb-ai-caption:empty { display: none; }
+.lb-ai-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13.5px;
+  color: var(--color-muted);
+}
+.lb-ai-empty.hidden, .lb-ai-block.hidden, .lb-ai-note.hidden { display: none; }
+.lb-ai-block { margin-top: 16px; }
+.lb-ai-block h5 {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-muted);
+}
+.lb-ai-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.lb-ai-list li {
+  display: grid;
+  grid-template-columns: 52px 1fr;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+  line-height: 19px;
+  color: var(--color-muted);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.lb-ai-list li:hover { background: var(--color-surface); color: var(--color-text); }
+.lb-ai-list li.now { background: var(--accent-tint); color: var(--color-text); }
+.lb-ai-list li.now .lb-ai-time { color: var(--color-accent); }
+.lb-ai-time {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--color-subtle);
+  padding-top: 1px;
+}
+.lb-ai-transcript { max-height: 320px; overflow-y: auto; }
+.lb-ai-note {
+  margin: 12px 0 0;
+  font-size: 12.5px;
+  color: var(--color-subtle);
+}
+.lb-ai.loading .lb-ai-caption { opacity: 0.5; }
+
+/* ---------- Mapa ---------- */
+#view-map.active { animation: none; }
+.map-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  height: calc(100vh - var(--topbar-h));
+  height: calc(100dvh - var(--topbar-h));
+}
+.map-stage { position: relative; min-height: 0; }
+#map-canvas { position: absolute; inset: 0; background: #11131d; }
+.map-toolbar {
+  position: absolute;
+  top: 14px;
+  left: 56px;
+  z-index: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-line);
+  background: rgba(28, 30, 43, 0.92);
+  backdrop-filter: blur(6px);
+  box-shadow: var(--shadow);
+}
+.map-toolbar .segmented { grid-template-columns: repeat(3, auto); }
+.map-toolbar .seg-btn { padding: 0 10px; }
+.map-toolbar .select-sm { width: auto; }
+.map-offline, .map-empty {
+  position: absolute;
+  z-index: 500;
+  left: 50%;
+  transform: translateX(-50%);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-line);
+  background: rgba(28, 30, 43, 0.94);
+  color: var(--color-muted);
+}
+.map-offline { bottom: 18px; padding: 8px 14px; font-size: 13px; }
+.map-empty {
+  top: 40%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: 360px;
+  padding: 22px 26px;
+  text-align: center;
+  font-size: 13.5px;
+}
+.map-empty .icon { width: 26px; height: 26px; color: var(--color-accent); }
+.map-empty strong { color: var(--color-text); font-size: 15px; }
+.map-offline.hidden, .map-empty.hidden { display: none; }
+
+.map-side {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 1px solid var(--color-line);
+  background: var(--color-bg-raised);
+}
+.map-side-head { padding: 20px 20px 14px; border-bottom: 1px solid var(--color-line); }
+.map-side-head h2 { margin: 4px 0 2px; font-size: 22px; font-weight: 600; }
+.map-side-actions { display: flex; gap: 8px; margin-top: 12px; }
+.map-grid {
+  flex: 1;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  align-content: start;
+  gap: 6px;
+  padding: 12px;
+}
+.map-thumb {
+  position: relative;
+  aspect-ratio: 1;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  cursor: pointer;
+}
+.map-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.map-thumb:hover, .map-thumb.hl { border-color: var(--color-accent); box-shadow: var(--accent-glow); }
+.map-thumb .map-thumb-badge {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  background: rgba(10, 11, 18, 0.75);
+  color: #fff;
+  font-size: 10.5px;
+}
+#map-more { margin: 0 12px 12px; }
+#map-more.hidden { display: none; }
+
+/* Značky a shluky */
+.fx-pin {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--color-accent);
+  border: 2px solid #1b1d29;
+  box-shadow: 0 0 0 1px rgba(245, 165, 28, 0.6), 0 2px 6px rgba(0, 0, 0, 0.5);
+}
+.fx-pin.video { background: #7cc4ff; box-shadow: 0 0 0 1px rgba(124, 196, 255, 0.6), 0 2px 6px rgba(0, 0, 0, 0.5); }
+.fx-pin.focus { width: 20px; height: 20px; background: #fff; }
+.fx-cluster {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(245, 165, 28, 0.9);
+  color: #1a1306;
+  font-weight: 700;
+  font-size: 12.5px;
+  border: 3px solid rgba(245, 165, 28, 0.32);
+  background-clip: padding-box;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+}
+.fx-cluster.big { font-size: 13.5px; }
+.fx-popup .leaflet-popup-content-wrapper,
+.fx-popup .leaflet-popup-tip { background: var(--color-bg-raised); color: var(--color-text); }
+.fx-popup .leaflet-popup-content { margin: 8px; font-size: 12.5px; }
+.fx-popup img { display: block; width: 180px; height: 120px; object-fit: cover; border-radius: 6px; cursor: pointer; }
+.fx-popup .fx-popup-meta { margin-top: 6px; color: var(--color-muted); }
+.leaflet-container { font-family: var(--font-sans); }
+.leaflet-control-attribution { background: rgba(22, 24, 38, 0.75) !important; color: var(--color-subtle) !important; }
+.leaflet-control-attribution a { color: var(--color-muted) !important; }
+.leaflet-bar a { background: var(--color-bg-raised); color: var(--color-text); border-color: var(--color-line); }
+.leaflet-bar a:hover { background: var(--color-surface-hover); }
+
+@media (max-width: 960px) {
+  .map-layout { grid-template-columns: 1fr; grid-template-rows: 60vh auto; height: auto; }
+  .map-stage { height: 60vh; }
+  .map-toolbar { left: 12px; top: auto; bottom: 12px; flex-wrap: wrap; }
+  .map-grid { grid-template-columns: repeat(4, 1fr); max-height: none; }
+}
+
+/* Pět záložek: nezalamovat, na užších monitorech zkrátit */
+.nav-tab { white-space: nowrap; }
+@media (max-width: 1600px) {
+  .nav-tab small { display: none; }
+}
+@media (min-width: 721px) and (max-width: 1600px) {
+  .hdd-pill { max-width: 190px; }
+}
+@media (max-width: 720px) {
+  .nav-tab .nav-badge { display: none; }
+  .nav-tab { padding: 0 7px; }
+  .main-nav { gap: 0; }
+  .map-offline { top: 12px; bottom: auto; width: calc(100% - 84px); left: auto; right: 12px; transform: none; }
+}
+@media (max-width: 1360px) {
+  .nav-tab:not(.active) > span:not(.nav-badge) { display: none; }
+  .nav-tab { padding: 0 10px; }
+}
+
+/* Leaflet má vlastní .leaflet-marker-icon { display:block } — zvýšit specifičnost */
+.leaflet-marker-icon.fx-cluster { display: flex; }
+.map-thumb { height: 0; padding-bottom: 100%; aspect-ratio: auto; }
+.map-thumb img { position: absolute; inset: 0; }

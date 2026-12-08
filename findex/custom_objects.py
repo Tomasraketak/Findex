@@ -15,11 +15,16 @@ Jak to funguje (offline, nad už existujícími modely):
    kolem YOLO detekcí a každý výřez se porovná s příklady. Vektory výřezů se ukládají do
    mezipaměti, takže každé další hledání (i jiného předmětu) je výrazně rychlejší
    a přepočet po potvrzení/odmítnutí trvá jen pár sekund.
-3. **Samokalibrující se prahy** — rozložení podobností všech výřezů je převážně „pozadí“;
-   z jeho mediánu a robustního rozptylu (MAD) se pro každý předmět zvlášť odvodí práh pro
-   jisté shody (hledatelné hned) a nižší práh pro „návrhy ke kontrole“. Citlivost jde
+3. **Dva druhy příznaků** — SigLIP 2 pozná, *co* to je („raketa“), DINOv2 pozná *ten konkrétní kus*
+   (tvar, barvy, potisk). Vektor výřezu je jejich vážené spojení.
+4. **Učení z odpovědí** — každý předmět má vlastní naučený klasifikátor (logistická regrese):
+   pozitiva = označení + potvrzené nálezy (i s augmentacemi), negativa = odmítnuté nálezy
+   a náhodné výřezy archivu. Skóre = podobnost k nejbližšímu příkladu + klasifikátor; čím víc
+   odpovědí, tím víc se klasifikátoru věří (viz ``object_learning``).
+5. **Samokalibrující se prahy** — z rozložení skóre pozadí (medián + MAD) a, jakmile jsou
+   odpovědi, z křížově validovaných skóre potvrzených a odmítnutých míst. Citlivost jde
    doladit posuvníkem.
-4. **Oprava YOLO štítků** — detekce, které model chybně pojmenoval (např. „ovladač“) a
+6. **Oprava YOLO štítků** — detekce, které model chybně pojmenoval (např. „ovladač“) a
    překrývají se s nalezeným předmětem, se skryjí z vyhledávání podle štítku.
 """
 
@@ -44,6 +49,18 @@ from findex.config import FindexConfig, resolve_media_abs_path
 from findex.db import ACTIVE_MATCH_SQL, FindexDB, utc_now_iso
 from findex.env_check import CREATE_NO_WINDOW, find_ffmpeg_executable
 from findex.metadata import open_image_from_bytes
+from findex.object_learning import (
+    Group,
+    Probe,
+    auc,
+    augment_positive_crops,
+    calibrate_thresholds,
+    classifier_weight,
+    cross_validated_scores,
+    fuse_scores,
+    knn_scores,
+    train_probe,
+)
 from findex.vectors import VectorStore, l2_normalize
 
 logger = logging.getLogger(__name__)
@@ -177,6 +194,12 @@ def crop_for_encoding(img: Image.Image, box: Tuple[int, int, int, int]) -> Image
 # statistického prahu, když je rozložení pozadí neobvyklé (např. archiv samých podobných fotek).
 SIGLIP_FLOOR_AUTO = 0.62
 SIGLIP_FLOOR_REVIEW = 0.5
+# SigLIP 2 + DINOv2: DINOv2 dává nesouvisejícím výřezům nižší podobnost (~0.1–0.4) než SigLIP
+HYBRID_FLOOR_AUTO = 0.55
+HYBRID_FLOOR_REVIEW = 0.4
+# Váhy (kvadráty) částí spojeného vektoru: kosinová podobnost = 0.45·SigLIP + 0.55·DINOv2
+HYBRID_WEIGHTS = (0.45, 0.55)
+BACKGROUND_SAMPLE = 3000
 
 
 def compute_thresholds(
@@ -202,7 +225,8 @@ def compute_thresholds(
     if loo is not None and loo > t_review:
         # Různé pohledy na tentýž předmět si jsou podobné aspoň takto — shody na této
         # úrovni už jsou spolehlivé, i když vycházejí pod statistickým prahem.
-        t_auto = max(t_review + 0.005, min(t_auto, float(loo) - 0.01))
+        # (jen napůl: podobné, ale jiné věci mohou ležet hned pod tím — ty patří ke kontrole)
+        t_auto = max(t_review + 0.005, min(t_auto, 0.5 * (t_auto + float(loo) - 0.01)))
     shift = 0.04 * sens  # citlivost posouvá i absolutní hranice
     t_review = max(t_review, floor_review - shift) if floor_review else t_review
     t_auto = max(t_auto, floor_auto - shift, t_review + 0.005) if floor_auto else t_auto
@@ -213,11 +237,36 @@ def score_regions(region_vecs: np.ndarray, pos: np.ndarray, neg: Optional[np.nda
     """Podobnost výřezů k předmětu: nejbližší pozitivní příklad, penalizace za blízkost k negativním."""
     if region_vecs.shape[0] == 0:
         return np.zeros((0,), dtype=np.float32)
-    sp = (region_vecs @ pos.T).max(axis=1)
-    if neg is not None and neg.shape[0] > 0:
-        sn = (region_vecs @ neg.T).max(axis=1)
-        sp = sp - 1.5 * np.maximum(0.0, sn - sp + 0.02)
-    return sp.astype(np.float32)
+    return knn_scores(region_vecs, pos, neg)
+
+
+@dataclass
+class ObjectModel:
+    """Vše, co se o předmětu ví při jednom hledání."""
+
+    oid: int
+    pos: np.ndarray
+    neg: Optional[np.ndarray]
+    seen: List[str]
+    loo: Optional[float]
+    groups: List[Group]
+    probe: Optional[Probe] = None
+    beta: float = 0.0
+    cv_pos: Optional[List[float]] = None
+    cv_neg: Optional[List[float]] = None
+
+    @property
+    def n_pos_groups(self) -> int:
+        return sum(1 for g in self.groups if g.label == 1)
+
+    @property
+    def n_neg_groups(self) -> int:
+        return sum(1 for g in self.groups if g.label == 0)
+
+    def score(self, V: np.ndarray) -> np.ndarray:
+        k = knn_scores(V, self.pos, self.neg)
+        p = self.probe.predict(V) if self.probe is not None else None
+        return fuse_scores(k, p, self.beta)
 
 
 def _robust_stats(scores: np.ndarray) -> Tuple[float, float]:
@@ -245,6 +294,14 @@ class Unit:
     timestamp_sec: Optional[float]
     end_timestamp_sec: Optional[float]
     media_sig: str
+
+
+def _json_or_none(raw: Any) -> Optional[Dict[str, Any]]:
+    try:
+        val = json.loads(raw) if raw else None
+        return val if isinstance(val, dict) else None
+    except Exception:
+        return None
 
 
 def unit_key(media_id: int, frame_id: Optional[int]) -> str:
@@ -305,11 +362,47 @@ class CustomObjectEngine:
         self._vision: Any = None
         self._vision_lock = threading.Lock()
         self._lock = threading.RLock()
-        self.floor_auto = 0.0 if self.mock_ai else SIGLIP_FLOOR_AUTO
-        self.floor_review = 0.0 if self.mock_ai else SIGLIP_FLOOR_REVIEW
+        # DINOv2 (konkrétní kus) — jen se skutečnými modely; když nejde načíst, jede se jen se SigLIP 2
+        self.use_instance = (not self.mock_ai) and bool(getattr(config, "custom_instance_model", ""))
+        self._instance: Any = None
+        self._instance_failed = False
+        self.instance_error: Optional[str] = None
+        self._siglip_dim: Optional[int] = None
+
+    @property
+    def hybrid(self) -> bool:
+        return self.use_instance and not self._instance_failed
+
+    @property
+    def floor_auto(self) -> float:
+        return 0.0 if self.mock_ai else (HYBRID_FLOOR_AUTO if self.hybrid else SIGLIP_FLOOR_AUTO)
+
+    @property
+    def floor_review(self) -> float:
+        return 0.0 if self.mock_ai else (HYBRID_FLOOR_REVIEW if self.hybrid else SIGLIP_FLOOR_REVIEW)
+
+    @property
+    def features_label(self) -> str:
+        if self.mock_ai:
+            return "testovací model"
+        return "SigLIP 2 + DINOv2" if self.hybrid else "SigLIP 2"
 
     def thresholds(self, med: float, mad: float, loo: Optional[float], sens: int) -> Tuple[float, float]:
         return compute_thresholds(med, mad, loo, sens, self.floor_auto, self.floor_review)
+
+    def thresholds_learned(
+        self, med: float, mad: float, loo: Optional[float], sens: int, learn: Optional[Dict[str, Any]]
+    ) -> Tuple[float, float]:
+        """Prahy z rozložení pozadí, doladěné podle křížově validovaných odpovědí uživatele."""
+        t_auto, t_rev = self.thresholds(med, mad, loo, sens)
+        if learn and learn.get("cv_pos") and learn.get("cv_neg"):
+            t_auto, t_rev, _ = calibrate_thresholds(t_auto, t_rev, learn["cv_pos"], learn["cv_neg"], sens)
+            # absolutní hranice platí i po kalibraci
+            shift = 0.04 * max(SENSITIVITY_MIN, min(SENSITIVITY_MAX, int(sens)))
+            if self.floor_review:
+                t_rev = max(t_rev, self.floor_review - shift)
+                t_auto = max(t_auto, t_rev + 0.005)
+        return round(t_auto, 4), round(t_rev, 4)
 
     # --- Model ---
 
@@ -324,17 +417,53 @@ class CustomObjectEngine:
 
     @property
     def model_name(self) -> str:
-        return "mock-vision-64d" if self.mock_ai else self.config.siglip_model
+        base = "mock-vision-64d" if self.mock_ai else self.config.siglip_model
+        return f"{base}+{self.config.custom_instance_model}" if self.hybrid else base
+
+    def init_features(self) -> None:
+        """Načte DINOv2; když to nejde (offline bez cache, stará knihovna), přepne se jen na SigLIP 2."""
+        if not self.use_instance or self._instance_failed or (self._instance is not None and self._instance.is_loaded):
+            return
+        try:
+            from findex.hf_models import InstanceEncoder
+
+            if self._instance is None:
+                self._instance = InstanceEncoder(self.config)
+            self._instance.load()
+        except Exception as exc:
+            logger.warning("DINOv2 pro vlastní předměty nejde načíst — hledám jen se SigLIP 2 (%s)", exc)
+            self._instance_failed = True
+            self.instance_error = str(exc)[:300]
 
     def encode(self, crops: Sequence[Image.Image]) -> np.ndarray:
         if not crops:
             return np.zeros((0, 0), dtype=np.float32)
+        self.init_features()
         vecs = self._get_vision().encode_images(list(crops))
         if vecs is None:
             raise CustomObjectError("Vizuální AI model (SigLIP 2) je vypnutý — vlastní předměty nejde hledat.")
-        return l2_normalize(np.asarray(vecs, dtype=np.float32))
+        sig = l2_normalize(np.asarray(vecs, dtype=np.float32))
+        self._siglip_dim = int(sig.shape[1])
+        if not self.hybrid:
+            return sig
+        inst = l2_normalize(np.asarray(self._instance.encode_images(list(crops)), dtype=np.float32))
+        ws, wi = HYBRID_WEIGHTS
+        return np.hstack([sig * math.sqrt(ws), inst * math.sqrt(wi)]).astype(np.float32)
+
+    def siglip_part(self, mat: np.ndarray, dim: int) -> np.ndarray:
+        """Z (možná spojených) vektorů vrátí jen část SigLIP 2 — pro porovnání s vektory celých fotek."""
+        if mat.shape[1] == dim:
+            return mat
+        if mat.shape[1] < dim:
+            return np.zeros((mat.shape[0], dim), dtype=np.float32)
+        return l2_normalize(mat[:, :dim].astype(np.float32))
 
     def release_vram(self) -> None:
+        if self._instance is not None:
+            try:
+                self._instance.unload()
+            except Exception:
+                pass
         if self._vision is not None:
             try:
                 self._vision.release_vram()
@@ -445,7 +574,9 @@ class CustomObjectEngine:
                 raise CustomObjectError("Předmět nebyl nalezen.")
             tx.execute("UPDATE custom_objects SET sensitivity = ? WHERE id = ?", (sens, int(object_id)))
             if row["bg_median"] is not None:
-                t_auto, t_rev = self.thresholds(row["bg_median"], row["bg_mad"], row["loo_score"], sens)
+                t_auto, t_rev = self.thresholds_learned(
+                    row["bg_median"], row["bg_mad"], row["loo_score"], sens, _json_or_none(row["learn_json"])
+                )
                 tx.execute(
                     "UPDATE custom_objects SET thr_auto = ?, thr_review = ? WHERE id = ?",
                     (t_auto, t_rev, int(object_id)),
@@ -465,7 +596,7 @@ class CustomObjectEngine:
         row = conn.execute(
             """
             SELECT id, timestamp_sec, end_timestamp_sec, thumb_rel_path FROM video_frames
-            WHERE media_id = ? AND scene_rep_frame_id IS NULL AND timestamp_sec <= ?
+            WHERE media_id = ? AND (scene_rep_frame_id IS NULL OR scene_rep_frame_id = id) AND timestamp_sec <= ?
             ORDER BY timestamp_sec DESC LIMIT 1
             """,
             (int(media_row["id"]), ts + 0.5),
@@ -474,7 +605,7 @@ class CustomObjectEngine:
             row = conn.execute(
                 """
                 SELECT id, timestamp_sec, end_timestamp_sec, thumb_rel_path FROM video_frames
-                WHERE media_id = ? AND scene_rep_frame_id IS NULL ORDER BY timestamp_sec ASC LIMIT 1
+                WHERE media_id = ? AND (scene_rep_frame_id IS NULL OR scene_rep_frame_id = id) ORDER BY timestamp_sec ASC LIMIT 1
                 """,
                 (int(media_row["id"]),),
             ).fetchone()
@@ -508,9 +639,10 @@ class CustomObjectEngine:
         w, h = img.size
         pads = NEGATIVE_PADS if negative else POSITIVE_PADS
         crops = [crop_for_encoding(img, square_box_px(bbox, w, h, p)) for p in pads]
+        crops.append(crop_for_encoding(img, exact_box_px(bbox, w, h)))
         if not negative:
-            crops.append(ImageOps.mirror(crops[1]))
-            crops.append(crop_for_encoding(img, exact_box_px(bbox, w, h)))
+            # víc pohledů z jednoho označení: zrcadlení, pootočení, jiné světlo, menší předmět
+            crops.extend(augment_positive_crops(crops[1]))
         return self.encode(crops)
 
     def _save_example_crop(self, object_id: int, example_id: int, img: Image.Image, bbox: Sequence[float]) -> str:
@@ -574,14 +706,14 @@ class CustomObjectEngine:
                 """
                 INSERT INTO custom_object_examples(
                     object_id, media_id, frame_id, timestamp_sec, bbox_json, is_negative, source,
-                    seen_as, model_name, vectors, created_at, aspect
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    seen_as, model_name, vectors, created_at, aspect, vec_dim
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(object_id), int(media_id), frame_id, frame_ts, json.dumps(bbox_n),
                     1 if negative else 0, source, " ".join(seen), self.model_name,
                     vecs.astype(np.float32).tobytes(), utc_now_iso(),
-                    round(bbox_aspect(bbox_n, img.size[0], img.size[1]), 4),
+                    round(bbox_aspect(bbox_n, img.size[0], img.size[1]), 4), int(vecs.shape[1]),
                 ),
             )
             ex_id = int(cur.lastrowid)
@@ -652,43 +784,84 @@ class CustomObjectEngine:
             tx.execute("UPDATE custom_objects SET needs_scan = 1 WHERE id = ?", (oid,))
         return self.get_object(oid)
 
-    def _load_example_matrix(self, object_id: int) -> Tuple[np.ndarray, Optional[np.ndarray], List[str], Optional[float]]:
-        """Pozitivní a negativní vektory předmětu (+ štítky YOLO, + skóre „leave-one-out“)."""
+    def _load_examples(self, object_id: int) -> Tuple[List[Group], List[str]]:
+        """Příklady předmětu po skupinách (jedno označení / jedna odpověď = jedna skupina vektorů)."""
         conn = self.db._get_conn()
         rows = conn.execute(
-            "SELECT id, is_negative, seen_as, model_name, vectors FROM custom_object_examples WHERE object_id = ?",
+            """
+            SELECT id, media_id, frame_id, is_negative, seen_as, model_name, vectors, vec_dim
+            FROM custom_object_examples WHERE object_id = ? ORDER BY id
+            """,
             (int(object_id),),
         ).fetchall()
-        pos_groups: List[np.ndarray] = []
-        neg_list: List[np.ndarray] = []
+        groups: List[Group] = []
         seen: List[str] = []
         for r in rows:
             if str(r["model_name"]) != self.model_name or r["vectors"] is None:
                 continue  # příklad z jiného modelu — přepočítá se v reembed_examples()
             arr = np.frombuffer(r["vectors"], dtype=np.float32)
-            n_vec = len(NEGATIVE_PADS) if r["is_negative"] else len(POSITIVE_PADS) + 2
-            if arr.size == 0 or arr.size % n_vec:
+            if arr.size == 0:
                 continue
-            arr = arr.reshape(n_vec, -1)
-            if r["is_negative"]:
-                neg_list.append(arr)
-            else:
-                pos_groups.append(arr)
+            if r["vec_dim"]:
+                dim = int(r["vec_dim"])
+            else:  # starší záznamy: pevný počet vektorů na příklad
+                n_old = len(NEGATIVE_PADS) if r["is_negative"] else len(POSITIVE_PADS) + 2
+                if arr.size % n_old:
+                    continue
+                dim = arr.size // n_old
+            if dim <= 0 or arr.size % dim:
+                continue
+            unit = unit_key(int(r["media_id"]), r["frame_id"]) if r["media_id"] is not None else f"x{r['id']}"
+            groups.append(Group(unit=unit, label=0 if r["is_negative"] else 1, vecs=arr.reshape(-1, dim)))
+            if not r["is_negative"]:
                 for lab in str(r["seen_as"] or "").split():
                     if lab not in seen:
                         seen.append(lab)
-        if not pos_groups:
-            return np.zeros((0, 0), dtype=np.float32), None, seen, None
-        pos = np.vstack(pos_groups)
-        neg = np.vstack(neg_list) if neg_list else None
-        loo: Optional[float] = None
-        if len(pos_groups) >= 2:
-            vals = []
-            for i, g in enumerate(pos_groups):
-                others = np.vstack([x for j, x in enumerate(pos_groups) if j != i])
-                vals.append(float((g @ others.T).max()))
-            loo = float(np.median(vals))
-        return pos, neg, seen, loo
+        return groups, seen
+
+    def _load_example_matrix(self, object_id: int) -> Tuple[np.ndarray, Optional[np.ndarray], List[str], Optional[float]]:
+        """Pozitivní a negativní vektory předmětu (+ štítky YOLO, + skóre „leave-one-out“)."""
+        groups, seen = self._load_examples(object_id)
+        return self._matrices(groups) + (seen, self._loo(groups))
+
+    @staticmethod
+    def _matrices(groups: List[Group]) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        pos_g = [g.vecs for g in groups if g.label == 1]
+        neg_g = [g.vecs for g in groups if g.label == 0]
+        if not pos_g:
+            return np.zeros((0, 0), dtype=np.float32), None
+        dim = pos_g[0].shape[1]
+        pos = np.vstack([g for g in pos_g if g.shape[1] == dim])
+        negs = [g for g in neg_g if g.shape[1] == dim]
+        return pos, (np.vstack(negs) if negs else None)
+
+    @staticmethod
+    def _loo(groups: List[Group]) -> Optional[float]:
+        """Jak podobné si jsou různé pohledy na předmět (medián přes příklady)."""
+        pos_g = [g.vecs for g in groups if g.label == 1]
+        if len(pos_g) < 2:
+            return None
+        vals = []
+        for i, g in enumerate(pos_g):
+            others = np.vstack([x for j, x in enumerate(pos_g) if j != i and x.shape[1] == g.shape[1]])
+            vals.append(float((g @ others.T).max()))
+        return float(np.median(vals))
+
+    def build_model(self, object_id: int, background: Optional[np.ndarray] = None) -> Optional[ObjectModel]:
+        """Spojí příklady a odpovědi do modelu předmětu (k-NN + naučený klasifikátor + kalibrace)."""
+        groups, seen = self._load_examples(object_id)
+        pos, neg = self._matrices(groups)
+        if pos.shape[0] == 0:
+            return None
+        m = ObjectModel(oid=int(object_id), pos=pos, neg=neg, seen=seen, loo=self._loo(groups), groups=groups)
+        bg = background if background is not None and background.size and background.shape[1] == pos.shape[1] else None
+        m.beta = classifier_weight(m.n_pos_groups, m.n_neg_groups)
+        m.probe = train_probe(pos, neg, bg) if m.beta > 0 else None
+        if m.probe is None:
+            m.beta = 0.0
+        if m.n_pos_groups >= 2 and m.n_neg_groups >= 2:
+            m.cv_pos, m.cv_neg = cross_validated_scores(groups, bg)
+        return m
 
     def reembed_examples(self) -> int:
         """Po změně AI modelu přepočítá vektory příkladů (z originálu, jinak z uloženého náhledu)."""
@@ -734,7 +907,15 @@ class CustomObjectEngine:
                 "UPDATE custom_object_matches SET decision = ?, updated_at = ? WHERE id = ?",
                 (None if decision == "clear" else decision, utc_now_iso(), int(match_id)),
             )
-            if decision != "clear":
+            # Odvolaná / změněná odpověď už nesmí učit — smazat příklad, který z ní vznikl
+            removed = tx.execute(
+                """
+                DELETE FROM custom_object_examples
+                WHERE object_id = ? AND source IN ('confirmed', 'rejected') AND media_id = ? AND frame_id IS ?
+                """,
+                (oid, int(m["media_id"]), m["frame_id"]),
+            ).rowcount
+            if decision != "clear" or removed:
                 tx.execute("UPDATE custom_objects SET needs_scan = 1 WHERE id = ?", (oid,))
 
         if decision != "clear":
@@ -759,7 +940,7 @@ class CustomObjectEngine:
                                     (json.dumps(bbox), int(match_id)),
                                 )
                             # Jen skutečně nový pohled (jinak by se jen opakovalo totéž)
-                            learn = sc < 0.93
+                            learn = sc < 0.97
                     if learn:
                         self.add_example(
                             int(m["media_id"]), bbox, object_id=oid,
@@ -911,6 +1092,20 @@ class CustomObjectEngine:
             "negative_examples": sum(1 for e in examples if e["is_negative"]),
             "examples": examples,
             "mistaken_for": [translate_coco_label(s) for s in seen],
+            "learning": self._learning_summary(r),
+        }
+
+    def _learning_summary(self, r: Any) -> Dict[str, Any]:
+        """Co se předmět naučil — pro UI („z čeho se učí a jak dobře rozlišuje“)."""
+        learn = _json_or_none(r["learn_json"]) or {}
+        return {
+            "features": learn.get("features") or self.features_label,
+            "classifier": bool(learn.get("classifier")),
+            "positives": int(learn.get("n_pos") or 0),
+            "negatives": int(learn.get("n_neg") or 0),
+            "auc": learn.get("auc"),
+            "calibrated": bool(learn.get("cv_pos")) and bool(learn.get("cv_neg")),
+            "instance_error": self.instance_error,
         }
 
     def list_objects(self) -> List[Dict[str, Any]]:
@@ -934,9 +1129,15 @@ class CustomObjectEngine:
             "auto": "cm.decision IS NULL AND o.thr_auto IS NOT NULL AND cm.score >= o.thr_auto",
             "confirmed": "cm.decision = 'confirmed'",
             "rejected": "cm.decision = 'rejected'",
+            # „Pomozte mi učit se“: nerozhodnutá místa seřazená od nejistých (kolem hranice jistého
+            # nálezu) — odpovědi na ně model posunou nejvíc, včetně omylů mezi jistými nálezy
+            "learn": "cm.decision IS NULL AND o.thr_review IS NOT NULL AND cm.score >= o.thr_review",
         }
         cond = conds.get(status, conds["review"])
-        order = "cm.score DESC" if status != "confirmed" else "cm.updated_at DESC"
+        order = {
+            "confirmed": "cm.updated_at DESC",
+            "learn": "ABS(cm.score - o.thr_auto) ASC, cm.score DESC",
+        }.get(status, "cm.score DESC")
         total = conn.execute(
             f"SELECT COUNT(*) FROM custom_object_matches cm JOIN custom_objects o ON o.id = cm.object_id WHERE cm.object_id = ? AND {cond}",
             (int(object_id),),
@@ -1048,7 +1249,7 @@ class CustomObjectEngine:
             """
             SELECT vf.id, vf.media_id, vf.embedding_idx, vf.timestamp_sec, vf.end_timestamp_sec, m.file_size, m.mtime
             FROM video_frames vf JOIN media_files m ON m.id = vf.media_id
-            WHERE m.status = 'ok' AND vf.scene_rep_frame_id IS NULL
+            WHERE m.status = 'ok' AND (vf.scene_rep_frame_id IS NULL OR vf.scene_rep_frame_id = vf.id)
             """
         ).fetchall():
             units.append(
@@ -1091,9 +1292,8 @@ class CustomObjectEngine:
                 sub = emb_units[i : i + chunk]
                 V = self.visual_store.get_vectors([int(u.embedding_idx) for u in sub])  # type: ignore[arg-type]
                 for oid, pos, _ in objects:
-                    if pos.shape[1] != dim:
-                        continue
-                    best[oid][i : i + len(sub)] = (V @ pos.T).max(axis=1)
+                    P = self.siglip_part(pos, dim)
+                    best[oid][i : i + len(sub)] = (V @ P.T).max(axis=1)
             for oid, _, _ in objects:
                 order = np.argsort(-best[oid])[:k]
                 for j in order.tolist():
@@ -1256,19 +1456,18 @@ class CustomObjectEngine:
             if not obj_rows:
                 return {"objects": 0, "regions_computed": 0, "interrupted": False}
 
+            self.init_features()
             self._ensure_region_model()
             emit(stage="preparing")
             if self.reembed_examples():
                 logger.info("Přepočítány příklady vlastních předmětů pro nový model.")
 
             objects: List[Tuple[int, np.ndarray, List[str]]] = []
-            extras: Dict[int, Tuple[Optional[np.ndarray], Optional[float]]] = {}
             for o in obj_rows:
-                pos, neg, seen, loo = self._load_example_matrix(int(o["id"]))
+                pos, _, seen, _ = self._load_example_matrix(int(o["id"]))
                 if pos.shape[0] == 0:
                     continue
                 objects.append((int(o["id"]), pos, seen))
-                extras[int(o["id"])] = (neg, loo)
             if not objects:
                 return {"objects": 0, "regions_computed": 0, "interrupted": False}
 
@@ -1292,7 +1491,7 @@ class CustomObjectEngine:
 
             emit(stage="scoring")
             result = self._score_and_store(
-                units, objects, extras,
+                units, [oid for oid, _, _ in objects],
                 refine=not rescore_only,
                 archive_online=archive_online,
                 stop_event=stop_event,
@@ -1319,22 +1518,38 @@ class CustomObjectEngine:
         return keys, emb, bboxes, owner
 
     def _score_rows(
-        self, emb: np.ndarray, owner: np.ndarray, objects: List[Tuple[int, np.ndarray, List[str]]], extras: Dict[int, Any]
-    ) -> Dict[int, np.ndarray]:
-        out = {oid: np.full(len(emb), -2.0, dtype=np.float32) for oid, _, _ in objects}
+        self, emb: np.ndarray, owner: np.ndarray, models: Dict[int, ObjectModel]
+    ) -> Tuple[Dict[int, np.ndarray], Dict[int, np.ndarray]]:
+        """Skóre výřezů (s klasifikátorem) a čistá podobnost k příkladům (pro statistiku pozadí)."""
+        out = {oid: np.full(len(emb), -2.0, dtype=np.float32) for oid in models}
+        raw = {oid: np.full(len(emb), -2.0, dtype=np.float32) for oid in models}
         dim = self.region_store.dim
         chunk = 50000
         for i in range(0, len(emb), chunk):
             V = self.region_store.get_vectors(emb[i : i + chunk].tolist())
             own = owner[i : i + chunk]
-            for oid, pos, _ in objects:
-                if pos.shape[1] != dim:
+            for oid, m in models.items():
+                if m.pos.shape[1] != dim:
                     continue
-                sc = score_regions(V, pos, extras[oid][0])
+                k = knn_scores(V, m.pos, m.neg)
+                sc = fuse_scores(k, m.probe.predict(V) if m.probe is not None else None, m.beta)
                 # jemné výřezy jiného předmětu se nepočítají
-                sc[(own != -1) & (own != oid)] = -2.0
+                foreign = (own != -1) & (own != oid)
+                sc[foreign] = -2.0
+                k[foreign] = -2.0
                 out[oid][i : i + V.shape[0]] = sc
-        return out
+                raw[oid][i : i + V.shape[0]] = k
+        return out, raw
+
+    def _background_sample(self, keys: List[str], emb: np.ndarray, owner: np.ndarray, exclude: set) -> Optional[np.ndarray]:
+        """Náhodné výřezy archivu jako „tohle to není“ pro klasifikátor (bez míst s nálezy)."""
+        idx = [i for i in range(len(keys)) if owner[i] == -1 and keys[i] not in exclude]
+        if not idx:
+            return None
+        rng = np.random.default_rng(1234)
+        if len(idx) > BACKGROUND_SAMPLE:
+            idx = sorted(rng.choice(np.asarray(idx), BACKGROUND_SAMPLE, replace=False).tolist())
+        return self.region_store.get_vectors([int(emb[i]) for i in idx]).astype(np.float32)
 
     @staticmethod
     def _best_per_unit(keys: List[str], scores: np.ndarray, top: int = 1) -> Dict[str, List[Tuple[float, int]]]:
@@ -1429,8 +1644,7 @@ class CustomObjectEngine:
     def _score_and_store(
         self,
         units: List[Unit],
-        objects: List[Tuple[int, np.ndarray, List[str]]],
-        extras: Dict[int, Tuple[Optional[np.ndarray], Optional[float]]],
+        object_ids: List[int],
         refine: bool = False,
         archive_online: bool = False,
         stop_event: Optional[threading.Event] = None,
@@ -1438,17 +1652,33 @@ class CustomObjectEngine:
     ) -> Dict[str, Any]:
         unit_by_key = {u.key: u for u in units}
         keys, emb, bboxes, owner = self._load_region_rows(unit_by_key)
+        conn = self.db._get_conn()
+        # pozadí pro klasifikátor: bez míst, kde už je nějaký nalezený/potvrzený předmět
+        busy = {
+            str(r["unit_key"])
+            for r in conn.execute(
+                f"""
+                SELECT cm.unit_key FROM custom_object_matches cm JOIN custom_objects o ON o.id = cm.object_id
+                WHERE {ACTIVE_MATCH_SQL}
+                """
+            ).fetchall()
+        }
+        bg = self._background_sample(keys, emb, owner, busy) if keys else None
+        models: Dict[int, ObjectModel] = {}
+        for oid in object_ids:
+            m = self.build_model(oid, bg)
+            if m is not None:
+                models[oid] = m
         if not keys:
-            for oid, _, _ in objects:
-                self._finish_object(oid, None, None, extras[oid][1], [], 0)
+            for oid, m in models.items():
+                self._finish_object(oid, None, None, m, [], 0)
             return {"scored_units": 0, "refined_units": 0}
 
-        scores = self._score_rows(emb, owner, objects, extras)
+        scores, raw = self._score_rows(emb, owner, models)
         refined_total = 0
         if refine:
-            conn = self.db._get_conn()
             n_units = len(set(keys))
-            for oid, pos, _ in objects:
+            for oid, m in models.items():
                 if stop_event is not None and stop_event.is_set():
                     break
                 already = {
@@ -1476,28 +1706,42 @@ class CustomObjectEngine:
                     if emit:
                         emit(stage="refining", done=0, total=len(cand))
                     refined_total += self._refine_units(
-                        oid, pos, extras[oid][0], cand, archive_online, stop_event or threading.Event(),
+                        oid, m.pos, m.neg, cand, archive_online, stop_event or threading.Event(),
                         lambda d, t: emit(stage="refining", done=d, total=t) if emit else None,
                     )
             if refined_total:
                 keys, emb, bboxes, owner = self._load_region_rows(unit_by_key)
-                scores = self._score_rows(emb, owner, objects, extras)
+                scores, raw = self._score_rows(emb, owner, models)
 
         scanned = len(set(keys))
-        for oid, _, _ in objects:
+        for oid, m in models.items():
             sc = scores[oid]
-            med, mad = _robust_stats(sc[owner == -1])  # pozadí jen ze společné mřížky
+            med, mad = _robust_stats(raw[oid][owner == -1])  # pozadí jen ze společné mřížky
             best = self._best_per_unit(keys, sc, top=1)
             per_unit = [(key, lst[0][0], json.loads(bboxes[lst[0][1]])) for key, lst in best.items()]
-            self._finish_object(oid, med, mad, extras[oid][1], per_unit, scanned, unit_by_key)
+            self._finish_object(oid, med, mad, m, per_unit, scanned, unit_by_key)
         return {"scored_units": scanned, "refined_units": refined_total}
+
+    def _learn_info(self, m: Optional[ObjectModel]) -> Dict[str, Any]:
+        if m is None:
+            return {"features": self.features_label}
+        return {
+            "features": self.features_label,
+            "classifier": m.probe is not None,
+            "beta": round(m.beta, 3),
+            "n_pos": m.n_pos_groups,
+            "n_neg": m.n_neg_groups,
+            "cv_pos": [round(x, 4) for x in (m.cv_pos or [])],
+            "cv_neg": [round(x, 4) for x in (m.cv_neg or [])],
+            "auc": auc(m.cv_pos or [], m.cv_neg or []),
+        }
 
     def _finish_object(
         self,
         oid: int,
         med: Optional[float],
         mad: Optional[float],
-        loo: Optional[float],
+        model: Optional[ObjectModel],
         per_unit: List[Tuple[str, float, List[float]]],
         scanned: int,
         unit_by_key: Optional[Dict[str, Unit]] = None,
@@ -1508,20 +1752,28 @@ class CustomObjectEngine:
         if o is None:
             return
         now = utc_now_iso()
+        loo = model.loo if model is not None else None
+        learn = self._learn_info(model)
         with self.db.transaction() as tx:
             if med is None:
-                tx.execute("UPDATE custom_objects SET last_scan_at = ?, needs_scan = 0 WHERE id = ?", (now, oid))
+                tx.execute(
+                    "UPDATE custom_objects SET last_scan_at = ?, needs_scan = 0, learn_json = ? WHERE id = ?",
+                    (now, json.dumps(learn), oid),
+                )
             else:
-                t_auto, t_rev = self.thresholds(med, mad or 0.0, loo, int(o["sensitivity"] or 0))
+                t_auto, t_rev = self.thresholds_learned(med, mad or 0.0, loo, int(o["sensitivity"] or 0), learn)
                 # Ukládáme i slabší kandidáty, aby šla citlivost posunout bez nového hledání
-                t_store = self.thresholds(med, mad or 0.0, None, SENSITIVITY_MAX)[1] - 0.01
+                t_store = min(
+                    self.thresholds(med, mad or 0.0, None, SENSITIVITY_MAX)[1],
+                    self.thresholds_learned(med, mad or 0.0, None, SENSITIVITY_MAX, learn)[1],
+                ) - 0.01
                 tx.execute(
                     """
                     UPDATE custom_objects SET bg_median = ?, bg_mad = ?, loo_score = ?, thr_auto = ?, thr_review = ?,
-                        last_scan_at = ?, scanned_units = ?, needs_scan = 0
+                        last_scan_at = ?, scanned_units = ?, needs_scan = 0, learn_json = ?
                     WHERE id = ?
                     """,
-                    (round(med, 5), round(mad or 0.0, 5), loo, t_auto, t_rev, now, scanned, oid),
+                    (round(med, 5), round(mad or 0.0, 5), loo, t_auto, t_rev, now, scanned, json.dumps(learn), oid),
                 )
                 decided = {
                     str(r["unit_key"]): r["decision"]

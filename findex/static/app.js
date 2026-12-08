@@ -23,6 +23,7 @@
       objects: [],
       person_ids: [],
       custom_object_ids: [],
+      bbox: null,
       sort: "relevance",
       limit: 60,
       offset: 0,
@@ -143,6 +144,8 @@
       loadPeople();
     } else if (tabName === "duplicates") {
       loadDuplicates();
+    } else if (tabName === "map") {
+      openMapView();
     } else if (tabName === "objects") {
       renderObjectsView();
       loadCustomObjects();
@@ -159,6 +162,7 @@
       const s = data.stats;
       $("#header-stats").textContent = `${s.photos.toLocaleString("cs-CZ")} fotek · ${s.videos.toLocaleString("cs-CZ")} videí · ${s.total_size_human}`;
       $("#nav-people-count").textContent = s.persons;
+      if (s.with_gps != null) $("#nav-map-count").textContent = s.with_gps;
       $("#nav-dups-count").textContent = s.duplicate_groups;
       updateGalleryOnboarding();
 
@@ -429,6 +433,12 @@
         runSearch(true);
       });
     }
+    if (state.search.bbox) {
+      addChip("Oblast z mapy", () => {
+        state.search.bbox = null;
+        runSearch(true);
+      });
+    }
     if (state.search.folder) {
       addChip(`Složka: ${state.search.folder}`, () => {
         state.search.folder = "";
@@ -466,14 +476,7 @@
 
   let searchSeq = 0;
 
-  async function runSearch(reset = true) {
-    const seq = ++searchSeq;
-    if (reset) {
-      state.search.offset = 0;
-      state.search.items = [];
-    }
-    renderActiveFilterChips();
-
+  function filterParams() {
     const params = new URLSearchParams();
     if (state.search.q) params.set("q", state.search.q);
     params.set("mode", state.search.mode);
@@ -488,6 +491,20 @@
     if (state.search.objects.length) params.set("objects", state.search.objects.join(","));
     if (state.search.person_ids.length) params.set("person_ids", state.search.person_ids.join(","));
     if (state.search.custom_object_ids.length) params.set("custom_object_ids", state.search.custom_object_ids.join(","));
+    return params;
+  }
+
+
+  async function runSearch(reset = true) {
+    const seq = ++searchSeq;
+    if (reset) {
+      state.search.offset = 0;
+      state.search.items = [];
+    }
+    renderActiveFilterChips();
+
+    const params = filterParams();
+    if (state.search.bbox) params.set("bbox", state.search.bbox.join(","));
     params.set("sort", state.search.sort);
     params.set("limit", String(state.search.limit));
     params.set("offset", String(state.search.offset));
@@ -728,7 +745,7 @@
     addMetaRow("Místo", d.location || "–", d.location ? () => { closeLightbox(); filterByLocation(d.location); } : null);
     addMetaRow("Zařízení", d.camera_model || "–", d.camera_model ? () => { closeLightbox(); filterByCamera(d.camera_model); } : null);
     if (d.gps_lat != null && d.gps_lon != null) {
-      addMetaRow("GPS", `${Number(d.gps_lat).toFixed(5)}, ${Number(d.gps_lon).toFixed(5)}`);
+      addMetaRow("GPS", `${Number(d.gps_lat).toFixed(5)}, ${Number(d.gps_lon).toFixed(5)} · na mapě`, () => showOnMap(d.gps_lat, d.gps_lon));
     }
 
     // EXIF pills
@@ -818,7 +835,115 @@
       tlSec.classList.add("hidden");
     }
 
+    renderLightboxAi(d);
     setupAnnotations(d);
+  }
+
+  // --- AI popis, děj videa a přepis řeči ---
+  function seekLightbox(sec) {
+    const vp = $("#lb-video-player");
+    if (!vp) return;
+    vp.currentTime = Math.max(0, sec);
+    vp.play().catch(() => {});
+  }
+
+  function renderLightboxAi(d) {
+    const ai = d.ai || {};
+    const isVideo = d.media_type === "video";
+    const sec = $("#lb-ai-section");
+    const enabled = ai.enabled || { captions: true, transcripts: true };
+    sec.classList.toggle("hidden", !enabled.captions && !(isVideo && enabled.transcripts));
+    sec.classList.remove("loading");
+    $("#lb-ai-title").textContent = isVideo ? "O čem je video" : "Co je na fotce";
+    $("#lb-ai-caption").textContent = ai.caption || "";
+
+    const scenes = isVideo ? ai.scenes || [] : [];
+    const segs = isVideo ? ai.transcript || [] : [];
+    const missing = (enabled.captions && !ai.caption_done) || (isVideo && enabled.transcripts && !ai.transcript_done);
+    const empty = $("#lb-ai-empty");
+    empty.classList.toggle("hidden", !missing);
+    $("#lb-ai-redo").classList.toggle("hidden", missing || !ai.caption_done);
+    if (missing) {
+      const err = ai.caption_error || ai.transcript_error;
+      $("#lb-ai-empty-text").textContent = err
+        ? `Popis se nepovedl: ${err}`
+        : isVideo
+          ? "Popis a přepis řeči se teprve připravují na pozadí."
+          : "Popis se teprve připravuje na pozadí.";
+    }
+
+    const scWrap = $("#lb-ai-scenes-wrap");
+    scWrap.classList.toggle("hidden", !scenes.length);
+    $("#lb-ai-scenes").innerHTML = scenes
+      .map(
+        (s) => `<li data-t="${s.timestamp_sec}" data-end="${s.end_timestamp_sec ?? s.timestamp_sec}">
+          <span class="lb-ai-time">${fmtDuration(s.timestamp_sec)}</span><span>${escHtml(s.caption)}</span></li>`
+      )
+      .join("");
+
+    const trWrap = $("#lb-ai-transcript-wrap");
+    trWrap.classList.toggle("hidden", !segs.length);
+    $("#lb-ai-transcript").innerHTML = segs
+      .map(
+        (s) => `<li data-t="${s.start}" data-end="${s.end}">
+          <span class="lb-ai-time">${fmtDuration(s.start)}</span><span>${escHtml(s.text)}</span></li>`
+      )
+      .join("");
+    $("#lb-copy-transcript").onclick = () =>
+      copyText(segs.map((s) => `[${fmtDuration(s.start)}] ${s.text}`).join("\n"), "Přepis zkopírován");
+
+    const note = $("#lb-ai-note");
+    const noSpeech = isVideo && ai.transcript_done && !segs.length;
+    note.classList.toggle("hidden", !noSpeech);
+    note.textContent = noSpeech ? (ai.has_audio === false ? "Video nemá zvukovou stopu." : "Ve videu nikdo nemluví.") : "";
+
+    for (const li of sec.querySelectorAll(".lb-ai-list li")) {
+      li.onclick = () => seekLightbox(parseFloat(li.dataset.t));
+    }
+
+    const vp = $("#lb-video-player");
+    if (vp) {
+      vp.addEventListener("timeupdate", () => {
+        const t = vp.currentTime;
+        for (const list of ["#lb-ai-transcript", "#lb-ai-scenes"]) {
+          const items = [...$(list).children];
+          let cur = null;
+          for (const li of items) {
+            if (parseFloat(li.dataset.t) <= t + 0.05) cur = li;
+          }
+          for (const li of items) li.classList.toggle("now", li === cur);
+          if (cur && list === "#lb-ai-transcript" && cur.dataset.shown !== "1") {
+            items.forEach((x) => (x.dataset.shown = ""));
+            cur.dataset.shown = "1";
+            const box = $(list);
+            if (cur.offsetTop < box.scrollTop || cur.offsetTop > box.scrollTop + box.clientHeight - 30) {
+              box.scrollTop = cur.offsetTop - box.offsetTop - 40;
+            }
+          }
+        }
+      });
+    }
+
+    const run = async (force) => {
+      sec.classList.add("loading");
+      $("#lb-ai-describe").disabled = true;
+      $("#lb-ai-empty-text").textContent = isVideo ? "Popisuji video a přepisuji řeč… (může to chvíli trvat)" : "Popisuji fotku…";
+      empty.classList.remove("hidden");
+      try {
+        const fresh = await apiJson(`/api/media/${d.id}/describe${force ? "?force=true" : ""}`, { method: "POST" });
+        if (state.lightboxDetail && state.lightboxDetail.id === d.id) {
+          d.ai = fresh;
+          renderLightboxAi(d);
+        }
+      } catch (e) {
+        showToast(e.message, "err");
+        if (state.lightboxDetail && state.lightboxDetail.id === d.id) renderLightboxAi(d);
+      } finally {
+        $("#lb-ai-describe").disabled = false;
+      }
+    };
+    $("#lb-ai-describe").onclick = () => run(false);
+    $("#lb-ai-redo").onclick = () => run(true);
   }
 
   function renderLightboxObjects(d) {
@@ -1161,7 +1286,188 @@
       rejected: "Odmítnuté návrhy se už neobjeví a Findex se z nich učí, co předmět není.",
     };
     $("#co-tab-hint").textContent = hints[co.status] || "";
+    renderCoLearn(o);
     if (resetMatches) await loadCoMatches(true);
+  }
+
+  function renderCoLearn(o) {
+    const L = o.learning || {};
+    const uncertain = (o.review || 0) + (o.auto || 0);
+    const box = $("#co-learn");
+    box.classList.toggle("quiet", uncertain === 0);
+    $("#co-learn-title").textContent = uncertain
+      ? `Pomozte Findexu se učit — ${uncertain.toLocaleString("cs-CZ")} ${uncertain === 1 ? "nepotvrzené místo" : uncertain < 5 ? "nepotvrzená místa" : "nepotvrzených míst"}`
+      : "Všechno je zkontrolované";
+    const pos = L.positives || o.positive_examples || 0;
+    const neg = L.negatives || o.negative_examples || 0;
+    const bits = [`Učí se z ${pos} ${pos === 1 ? "ukázky" : "ukázek"} a ${neg} ${neg === 1 ? "odmítnutí" : "odmítnutí"}`];
+    if (L.features) bits.push(L.features);
+    if (L.classifier) bits.push("naučený klasifikátor");
+    if (L.auc != null) bits.push(`rozlišuje ${Math.round(L.auc * 100)} %`);
+    let sub = bits.join(" · ");
+    if (!L.classifier) sub += ". Až odmítnete první omyl, naučí se, čím se předmět liší od podobných věcí.";
+    if (L.instance_error) sub += " DINOv2 se nepodařilo načíst — hledá se jen podle SigLIP 2.";
+    $("#co-learn-sub").textContent = sub;
+    $("#co-quick-btn").disabled = uncertain === 0;
+  }
+
+  // --- Rychlá kontrola: jedno nejisté místo po druhém, odpovědi klávesami ---
+
+  const quick = { open: false, objectId: null, name: "", items: [], idx: 0, history: [], answered: 0, sinceScan: 0, busy: false };
+
+  async function openQuickReview() {
+    if (!co.current) return;
+    Object.assign(quick, { open: true, objectId: co.current.id, name: co.current.name, items: [], idx: 0, history: [], answered: 0, sinceScan: 0, busy: false });
+    $("#co-quick").classList.remove("hidden");
+    $("#co-quick-q").textContent = `Je tohle „${quick.name}“?`;
+    await loadQuickQueue();
+  }
+
+  async function closeQuickReview() {
+    if (!quick.open) return;
+    quick.open = false;
+    $("#co-quick").classList.add("hidden");
+    $("#co-quick-full").replaceChildren();
+    if (quick.sinceScan > 0) startCoScan({ object_ids: [quick.objectId] });
+    if (co.current) await refreshCoDetail(true);
+  }
+
+  function quickState(html) {
+    const el = $("#co-quick-state");
+    el.classList.toggle("hidden", !html);
+    el.innerHTML = html || "";
+  }
+
+  async function loadQuickQueue() {
+    quickState("Načítám nejistá místa…");
+    try {
+      const data = await apiJson(`/api/custom-objects/${quick.objectId}/matches?status=learn&limit=40`);
+      quick.items = data.items;
+      quick.idx = 0;
+    } catch (e) {
+      quickState(escHtml(e.message));
+      return;
+    }
+    renderQuick();
+  }
+
+  function renderQuick() {
+    const m = quick.items[quick.idx];
+    $("#co-quick-progress").textContent = quick.answered ? `${quick.answered} ${quick.answered === 1 ? "odpověď" : quick.answered < 5 ? "odpovědi" : "odpovědí"}` : "";
+    $("#co-quick-undo").disabled = !quick.history.length || quick.busy;
+    const disabled = !m || quick.busy;
+    $("#co-quick-yes").disabled = disabled;
+    $("#co-quick-no").disabled = disabled;
+    $("#co-quick-skip").disabled = disabled;
+    if (!m) {
+      quickState(`<strong>Hotovo — nic nejistého teď nezbývá.</strong><span class="muted-sm">${quick.answered ? "Díky, Findex se z odpovědí naučil a hledá znovu." : "Zkuste to po dalším hledání nebo po přidání fotek."}</span>`);
+      return;
+    }
+    quickState("");
+    const archiveOnline = !!(state.status && state.status.archive && state.status.archive.connected);
+    const src = m.media_type === "photo" && archiveOnline && m.frame_id == null ? `/api/media/${m.media_id}/original` : thumbUrl(m.thumb_rel_path);
+    $("#co-quick-file").textContent = m.media_type === "video" && m.timestamp_sec != null ? `${m.filename} · ▶ ${fmtDuration(m.timestamp_sec)}` : m.filename;
+    $("#co-quick-score").textContent = `${m.is_auto ? "Zatím bere jako jisté" : "Návrh"} · ${Math.round(m.score * 100)} %`;
+    const full = $("#co-quick-full");
+    full.replaceChildren();
+    const img = new Image();
+    img.alt = "";
+    img.addEventListener("load", () => {
+      if (quick.items[quick.idx] !== m) return;
+      const r = containRect(img.naturalWidth, img.naturalHeight, full.clientWidth, full.clientHeight);
+      img.style.cssText = `left:${r.x}px;top:${r.y}px;width:${r.w}px;height:${r.h}px`;
+      full.appendChild(img);
+      if (m.bbox && m.bbox.length === 4) {
+        const [x1, y1, x2, y2] = m.bbox;
+        const box = document.createElement("span");
+        box.className = "match-box";
+        box.style.cssText = `left:${r.x + x1 * r.w}px;top:${r.y + y1 * r.h}px;width:${(x2 - x1) * r.w}px;height:${(y2 - y1) * r.h}px`;
+        full.appendChild(box);
+        drawQuickZoom(img, m.bbox);
+      }
+    }, { once: true });
+    img.addEventListener("error", () => {
+      if (img.src.includes("/original") && m.thumb_rel_path) img.src = thumbUrl(m.thumb_rel_path);
+    });
+    img.src = src;
+    // další obrázek dopředu, ať je přechod okamžitý
+    const nx = quick.items[quick.idx + 1];
+    if (nx) new Image().src = nx.media_type === "photo" && archiveOnline && nx.frame_id == null ? `/api/media/${nx.media_id}/original` : thumbUrl(nx.thumb_rel_path);
+  }
+
+  function drawQuickZoom(img, bbox) {
+    const cv = $("#co-quick-zoom");
+    const ctx = cv.getContext("2d");
+    const W = img.naturalWidth, H = img.naturalHeight;
+    const [x1, y1, x2, y2] = bbox;
+    const bw = (x2 - x1) * W, bh = (y2 - y1) * H;
+    const side = Math.max(bw, bh) * 1.35;
+    const cx = (x1 + x2) / 2 * W, cy = (y1 + y2) / 2 * H;
+    ctx.fillStyle = "#0f1019";
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, cx - side / 2, cy - side / 2, side, side, 0, 0, cv.width, cv.height);
+    const k = cv.width / side;
+    ctx.strokeStyle = "rgba(245,165,28,0.9)";
+    ctx.lineWidth = 2;
+    ctx.strokeRect((x1 * W - (cx - side / 2)) * k, (y1 * H - (cy - side / 2)) * k, bw * k, bh * k);
+  }
+
+  async function answerQuick(decision) {
+    const m = quick.items[quick.idx];
+    if (!m || quick.busy) return;
+    quick.busy = true;
+    const card = $(".co-quick-card");
+    card.classList.add(decision === "confirmed" ? "flash-yes" : "flash-no");
+    setTimeout(() => card.classList.remove("flash-yes", "flash-no"), 220);
+    try {
+      await apiJson(`/api/custom-objects/matches/${m.id}/decision`, { method: "POST", body: JSON.stringify({ decision }) });
+      quick.history.push(m);
+      quick.answered += 1;
+      quick.sinceScan += 1;
+      quick.idx += 1;
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+    quick.busy = false;
+    if (quick.sinceScan >= 5 || quick.idx >= quick.items.length) await relearnQuick();
+    else renderQuick();
+  }
+
+  async function relearnQuick() {
+    if (!quick.sinceScan) return renderQuick();
+    quick.busy = true;
+    renderQuick();
+    quickState(`<strong>Učím se z vašich odpovědí…</strong><span class="muted-sm">Přepočítávám „${escHtml(quick.name)}“ v celém archivu.</span>`);
+    try {
+      await apiJson("/api/custom-objects/scan", { method: "POST", body: JSON.stringify({ object_ids: [quick.objectId] }) });
+      scheduleCoPoll();
+      const t0 = Date.now();
+      while (quick.open && Date.now() - t0 < 10 * 60 * 1000) {
+        await new Promise((r) => setTimeout(r, 700));
+        const st = await apiJson("/api/custom-objects/status");
+        if (!st.running) break;
+      }
+      quick.sinceScan = 0;
+    } catch (e) {
+      showToast(e.message, "err"); // např. běží indexace — učení proběhne po ní
+    }
+    quick.busy = false;
+    if (quick.open) await loadQuickQueue();
+  }
+
+  async function undoQuick() {
+    const m = quick.history.pop();
+    if (!m || quick.busy) return;
+    try {
+      await apiJson(`/api/custom-objects/matches/${m.id}/decision`, { method: "POST", body: JSON.stringify({ decision: "clear" }) });
+      quick.answered = Math.max(0, quick.answered - 1);
+      quick.sinceScan = Math.max(1, quick.sinceScan);
+      quick.items.splice(quick.idx, 0, m);
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+    renderQuick();
   }
 
   async function loadCoMatches(reset = true) {
@@ -1681,6 +1987,37 @@
         $$("#co-tabs .seg-btn").forEach((x) => x.classList.toggle("active", x === b));
         refreshCoDetail(true);
       })
+    );
+    $("#co-quick-btn").addEventListener("click", openQuickReview);
+    $("#co-quick-close").addEventListener("click", closeQuickReview);
+    $("#co-quick").addEventListener("click", (e) => {
+      if (e.target.id === "co-quick") closeQuickReview();
+    });
+    $("#co-quick-yes").addEventListener("click", () => answerQuick("confirmed"));
+    $("#co-quick-no").addEventListener("click", () => answerQuick("rejected"));
+    $("#co-quick-skip").addEventListener("click", () => {
+      quick.idx += 1;
+      if (quick.idx >= quick.items.length) relearnQuick();
+      else renderQuick();
+    });
+    $("#co-quick-undo").addEventListener("click", undoQuick);
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if (!quick.open || e.ctrlKey || e.metaKey || e.altKey) return;
+        const k = e.key.toLowerCase();
+        const act = {
+          a: "yes", arrowright: "yes", n: "no", arrowleft: "no", " ": "skip", s: "skip",
+          z: "undo", backspace: "undo", escape: "close",
+        }[k];
+        if (!act) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (act === "close") closeQuickReview();
+        else if (act === "undo") undoQuick();
+        else if (!quick.busy) $({ yes: "#co-quick-yes", no: "#co-quick-no", skip: "#co-quick-skip" }[act]).click();
+      },
+      true
     );
     $("#co-sens").addEventListener("input", (e) => {
       const val = parseInt(e.target.value, 10);
@@ -2356,6 +2693,8 @@
       if (state.tab === "people") loadPeople();
       if (state.tab === "duplicates") loadDuplicates();
       loadCustomObjects(); // server po indexaci sám prohledá nové soubory na vlastní předměty
+      mapUi.key = null; // nová místa na mapě
+      if (state.tab === "map") loadMapPoints(true);
     }
   }
 
@@ -2503,6 +2842,353 @@
     $("#index-modal").classList.remove("hidden");
     pollIndexStatus();
     loadHardware();
+    pollAiStatus();
+  }
+
+  // --- Mapa: kde vznikly fotky a videa ---
+  const BASEMAPS = {
+    dark: [
+      "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
+      { subdomains: "abcd", maxZoom: 20, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>' },
+    ],
+    streets: [
+      "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+      { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' },
+    ],
+    sat: [
+      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      { maxZoom: 19, attribution: "Snímky &copy; Esri, Maxar, Earthstar Geographics" },
+    ],
+  };
+  const MAP_PAGE = 90;
+  const mapUi = {
+    map: null, loading: null, base: null, layer: "dots", cluster: null, heat: null,
+    points: [], visible: [], shown: 0, key: null, total: 0, withoutGps: 0,
+    tilesOk: 0, tilesBad: 0, focus: null, hover: null, pendingFocus: null, moveTimer: null,
+  };
+
+  function countFiles(n) {
+    const w = n === 1 ? "soubor" : n >= 2 && n <= 4 ? "soubory" : "souborů";
+    return `${n.toLocaleString("cs-CZ")} ${w}`;
+  }
+
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const el = document.createElement("script");
+      el.src = src;
+      el.onload = resolve;
+      el.onerror = () => reject(new Error(`Nejde načíst ${src}`));
+      document.head.appendChild(el);
+    });
+  }
+
+  function ensureLeaflet() {
+    if (!mapUi.loading) {
+      for (const href of ["/static/vendor/leaflet/leaflet.css", "/static/vendor/leaflet/MarkerCluster.css"]) {
+        const l = document.createElement("link");
+        l.rel = "stylesheet";
+        l.href = href;
+        document.head.appendChild(l);
+      }
+      mapUi.loading = loadScript("/static/vendor/leaflet/leaflet.js").then(() =>
+        Promise.all([
+          loadScript("/static/vendor/leaflet/leaflet-heat.js"),
+          loadScript("/static/vendor/leaflet/leaflet.markercluster.js"),
+        ])
+      );
+    }
+    return mapUi.loading;
+  }
+
+  function setBasemap(name) {
+    if (!BASEMAPS[name]) name = "dark";
+    localStorage.setItem("findex-map-base", name);
+    $("#map-base").value = name;
+    if (mapUi.base) mapUi.map.removeLayer(mapUi.base);
+    mapUi.tilesOk = 0;
+    mapUi.tilesBad = 0;
+    $("#map-offline").classList.add("hidden");
+    const [url, opts] = BASEMAPS[name];
+    mapUi.base = L.tileLayer(url, opts);
+    mapUi.base.on("tileload", () => {
+      mapUi.tilesOk++;
+      $("#map-offline").classList.add("hidden");
+    });
+    mapUi.base.on("tileerror", () => {
+      mapUi.tilesBad++;
+      if (mapUi.tilesBad >= 4 && mapUi.tilesOk === 0) $("#map-offline").classList.remove("hidden");
+    });
+    mapUi.base.addTo(mapUi.map);
+  }
+
+  function initMap() {
+    const map = L.map("map-canvas", { worldCopyJump: true, preferCanvas: true, zoomSnap: 0.5 }).setView([49.8, 15.5], 7);
+    mapUi.map = map;
+    setBasemap(localStorage.getItem("findex-map-base") || "dark");
+    map.on("moveend", () => {
+      clearTimeout(mapUi.moveTimer);
+      mapUi.moveTimer = setTimeout(updateMapVisible, 120);
+    });
+    map.on("popupopen", (e) => {
+      const el = e.popup.getElement();
+      const img = el && el.querySelector("[data-open]");
+      if (img) img.onclick = () => openLightboxByMediaId(Number(img.dataset.open));
+    });
+  }
+
+  function pinIcon(type) {
+    return L.divIcon({ className: `fx-pin${type === "v" ? " video" : ""}`, iconSize: [14, 14] });
+  }
+
+  function buildMapLayers() {
+    if (mapUi.cluster) mapUi.map.removeLayer(mapUi.cluster);
+    if (mapUi.heat) mapUi.map.removeLayer(mapUi.heat);
+    mapUi.cluster = L.markerClusterGroup({
+      chunkedLoading: true,
+      showCoverageOnHover: false,
+      maxClusterRadius: 48,
+      spiderfyOnMaxZoom: true,
+      iconCreateFunction: (c) => {
+        const n = c.getChildCount();
+        const size = n < 10 ? 34 : n < 100 ? 40 : n < 1000 ? 48 : 56;
+        return L.divIcon({
+          html: `<span>${n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : n}</span>`,
+          className: `fx-cluster${n >= 100 ? " big" : ""}`,
+          iconSize: [size, size],
+        });
+      },
+    });
+    const markers = mapUi.points.map((p) => {
+      const m = L.marker([p[1], p[2]], { icon: pinIcon(p[3]), keyboard: false });
+      m.bindPopup(
+        () =>
+          `${p[5] ? `<img src="${thumbUrl(p[5])}" alt="" data-open="${p[0]}" title="Otevřít" />` : `<button class="btn-link" data-open="${p[0]}">Otevřít</button>`}
+           <div class="fx-popup-meta">${p[3] === "v" ? "Video" : "Fotka"}${p[4] ? ` · ${escHtml(p[4])}` : ""}</div>`,
+        { className: "fx-popup", closeButton: false, minWidth: 180 }
+      );
+      return m;
+    });
+    mapUi.cluster.addLayers(markers);
+    mapUi.heat = L.heatLayer(
+      mapUi.points.map((p) => [p[1], p[2], 1]),
+      {
+        radius: 22,
+        blur: 18,
+        maxZoom: 13,
+        minOpacity: 0.35,
+        gradient: { 0.2: "#3b2a6b", 0.45: "#b4361c", 0.7: "#f5a51c", 1: "#fff3c4" },
+      }
+    );
+    applyMapLayer();
+  }
+
+  function applyMapLayer() {
+    if (!mapUi.map || !mapUi.cluster) return;
+    const wantDots = mapUi.layer !== "heat";
+    const wantHeat = mapUi.layer !== "dots";
+    if (wantDots) mapUi.cluster.addTo(mapUi.map);
+    else mapUi.map.removeLayer(mapUi.cluster);
+    if (wantHeat) mapUi.heat.addTo(mapUi.map);
+    else mapUi.map.removeLayer(mapUi.heat);
+    $$("#map-layer-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.layer === mapUi.layer));
+  }
+
+  function fitMapToPoints() {
+    if (!mapUi.points.length) return;
+    const b = L.latLngBounds(mapUi.points.map((p) => [p[1], p[2]]));
+    mapUi.map.fitBounds(b, { padding: [50, 50], maxZoom: 13 });
+  }
+
+  function hasGalleryFilters() {
+    const q = state.search;
+    return Boolean(
+      q.q || q.media_type !== "all" || q.date_from || q.date_to || q.time_from || q.time_to || q.location ||
+        q.camera || q.folder || q.objects.length || q.person_ids.length || q.custom_object_ids.length
+    );
+  }
+
+  async function loadMapPoints(force = false) {
+    const params = filterParams();
+    const key = params.toString();
+    if (!force && key === mapUi.key) {
+      updateMapVisible();
+      return;
+    }
+    $("#map-count").textContent = "Načítám…";
+    let data;
+    try {
+      data = await apiJson(`/api/map/points?${key}`);
+    } catch (e) {
+      showToast(`Mapa: ${e.message}`, "err");
+      return;
+    }
+    mapUi.key = key;
+    mapUi.points = data.points;
+    mapUi.total = data.total;
+    mapUi.withoutGps = data.without_gps;
+    if (!hasGalleryFilters()) $("#nav-map-count").textContent = data.total;
+    buildMapLayers();
+    const empty = !data.points.length;
+    $("#map-empty").classList.toggle("hidden", !empty);
+    $("#map-empty-text").textContent = hasGalleryFilters()
+      ? "Žádná fotka odpovídající filtrům z galerie nemá uloženou polohu."
+      : "Fotky z mobilu mají polohu v EXIF obvykle uloženou — po indexaci se tu objeví.";
+    if (mapUi.pendingFocus) {
+      focusOnMap(mapUi.pendingFocus);
+    } else {
+      fitMapToPoints();
+    }
+    updateMapVisible();
+  }
+
+  function updateMapVisible() {
+    if (!mapUi.map) return;
+    const b = mapUi.map.getBounds();
+    const pad = b.pad(0.02);
+    // worldCopyJump může posunout délku o ±360°
+    const inView = (p) => pad.contains([p[1], p[2]]) || pad.contains([p[1], p[2] + 360]) || pad.contains([p[1], p[2] - 360]);
+    mapUi.visible = mapUi.points.filter(inView);
+    mapUi.shown = 0;
+    $("#map-grid").innerHTML = "";
+    const n = mapUi.visible.length;
+    $("#map-count").textContent = countFiles(n);
+    const notes = [];
+    if (hasGalleryFilters()) notes.push("Platí filtry z galerie.");
+    if (mapUi.withoutGps) notes.push(`${countFiles(mapUi.withoutGps)} nemá polohu, na mapě nejsou.`);
+    $("#map-filters-note").textContent = notes.join(" ");
+    $("#map-to-gallery").disabled = n === 0;
+    renderMapGrid();
+  }
+
+  function renderMapGrid() {
+    const grid = $("#map-grid");
+    const end = Math.min(mapUi.visible.length, mapUi.shown + MAP_PAGE);
+    const frag = document.createDocumentFragment();
+    for (let i = mapUi.shown; i < end; i++) {
+      const p = mapUi.visible[i];
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "map-thumb";
+      btn.title = p[4] || "";
+      btn.innerHTML = `${p[5] ? `<img src="${thumbUrl(p[5])}" alt="" loading="lazy" />` : ""}${p[3] === "v" ? '<span class="map-thumb-badge">video</span>' : ""}`;
+      btn.addEventListener("click", () => openLightboxByMediaId(p[0]));
+      btn.addEventListener("mouseenter", () => {
+        if (mapUi.hover) mapUi.map.removeLayer(mapUi.hover);
+        mapUi.hover = L.circleMarker([p[1], p[2]], { radius: 11, color: "#fff", weight: 2, fillColor: "#f5a51c", fillOpacity: 0.9 }).addTo(mapUi.map);
+      });
+      btn.addEventListener("mouseleave", () => {
+        if (mapUi.hover) mapUi.map.removeLayer(mapUi.hover);
+        mapUi.hover = null;
+      });
+      frag.appendChild(btn);
+    }
+    grid.appendChild(frag);
+    mapUi.shown = end;
+    $("#map-more").classList.toggle("hidden", mapUi.shown >= mapUi.visible.length);
+  }
+
+  function focusOnMap(f) {
+    mapUi.pendingFocus = null;
+    if (mapUi.focus) mapUi.map.removeLayer(mapUi.focus);
+    mapUi.map.setView([f.lat, f.lon], 16);
+    mapUi.focus = L.circleMarker([f.lat, f.lon], { radius: 14, color: "#fff", weight: 3, fillOpacity: 0 }).addTo(mapUi.map);
+  }
+
+  async function openMapView() {
+    try {
+      await ensureLeaflet();
+    } catch (e) {
+      showToast("Knihovnu mapy se nepodařilo načíst.", "err");
+      return;
+    }
+    if (!mapUi.map) initMap();
+    // Kontejner byl skrytý — Leaflet musí přepočítat velikost
+    setTimeout(() => mapUi.map && mapUi.map.invalidateSize(), 0);
+    await loadMapPoints();
+    if (mapUi.pendingFocus) focusOnMap(mapUi.pendingFocus);
+  }
+
+  function showOnMap(lat, lon) {
+    mapUi.pendingFocus = { lat: Number(lat), lon: Number(lon) };
+    closeLightbox();
+    switchTab("map");
+  }
+
+  function mapAreaToGallery() {
+    const b = mapUi.map.getBounds();
+    const r = (v) => Math.round(v * 1e5) / 1e5;
+    state.search.bbox = [r(b.getSouth()), r(b.getWest()), r(b.getNorth()), r(b.getEast())];
+    switchTab("gallery");
+    runSearch(true);
+  }
+
+  // --- AI popisy a přepisy řeči (úloha na pozadí) ---
+  const aiUi = { timer: null, st: null };
+
+  function renderAiStatus(st) {
+    aiUi.st = st;
+    const panel = $("#ai-panel");
+    if (!st || (!st.enabled.captions && !st.enabled.transcripts)) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    const t = st.totals || {};
+    const parts = [];
+    if (st.enabled.captions) parts.push(`popsáno ${t.captioned || 0} z ${t.media || 0}`);
+    if (st.enabled.transcripts && t.videos) parts.push(`přepsáno ${t.transcribed || 0} z ${t.videos} videí (${t.with_speech || 0} s řečí)`);
+    $("#ai-line").textContent = parts.join(" · ") || "–";
+    const running = !!st.running;
+    const done = !t.pending;
+    let title = "Popisy fotek a přepis řeči";
+    let cls = "";
+    if (running) {
+      title = st.stage_label || "Popisuji…";
+      cls = "ok";
+    } else if (st.stage === "error" && st.error) {
+      title = "AI popisy se zastavily";
+      cls = "warn";
+    } else if (done) {
+      title = "Popisy a přepisy jsou hotové";
+      cls = "ok";
+    } else if (st.paused_by_user) {
+      title = `Pozastaveno — čeká ${t.pending} souborů`;
+    } else {
+      title = `Čeká ${t.pending} souborů — navážou po indexaci`;
+    }
+    panel.classList.toggle("ok", cls === "ok");
+    panel.classList.toggle("warn", cls === "warn");
+    $("#ai-title").textContent = title;
+    const btn = $("#ai-toggle");
+    btn.classList.toggle("hidden", done && !running);
+    btn.textContent = running ? "Pozastavit" : "Spustit";
+    $("#ai-track").classList.toggle("hidden", !running);
+    if (running && st.total) $("#ai-fill").style.width = `${Math.min(100, (100 * st.done) / st.total).toFixed(1)}%`;
+    $("#ai-current").textContent = st.stage === "error" && st.error ? st.error : running && st.current ? st.current : "";
+  }
+
+  async function pollAiStatus() {
+    clearTimeout(aiUi.timer);
+    if ($("#index-modal").classList.contains("hidden")) return;
+    try {
+      renderAiStatus(await apiJson("/api/ai-text/status"));
+    } catch (_) {
+      $("#ai-panel").classList.add("hidden");
+    }
+    aiUi.timer = setTimeout(pollAiStatus, aiUi.st && aiUi.st.running ? 2000 : 5000);
+  }
+
+  async function toggleAiJob(btn) {
+    const running = aiUi.st && aiUi.st.running;
+    btn.disabled = true;
+    try {
+      renderAiStatus(await apiJson(`/api/ai-text/${running ? "stop" : "start"}`, { method: "POST" }));
+    } catch (e) {
+      showToast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+      setTimeout(pollAiStatus, 800);
+    }
   }
 
   async function startIndexing(btn) {
@@ -2666,6 +3352,7 @@
       state.search.objects = [];
       state.search.person_ids = [];
       state.search.custom_object_ids = [];
+      state.search.bbox = null;
       $("#search-input").value = "";
       $("#btn-clear-search").classList.add("hidden");
       if ($("#filter-year")) $("#filter-year").value = "";
@@ -2871,6 +3558,19 @@
     $("#index-cancel").addEventListener("click", closeIndexModal);
     $("#accel-refresh").addEventListener("click", () => loadHardware(true));
     $("#accel-repair").addEventListener("click", (e) => repairGpu(e.currentTarget));
+    $("#ai-toggle").addEventListener("click", (e) => toggleAiJob(e.currentTarget));
+
+    // Mapa
+    $$("#map-layer-seg .seg-btn").forEach((b) =>
+      b.addEventListener("click", () => {
+        mapUi.layer = b.dataset.layer;
+        applyMapLayer();
+      })
+    );
+    $("#map-base").addEventListener("change", (e) => setBasemap(e.target.value));
+    $("#map-fit").addEventListener("click", fitMapToPoints);
+    $("#map-more").addEventListener("click", renderMapGrid);
+    $("#map-to-gallery").addEventListener("click", mapAreaToGallery);
     $("#index-modal").addEventListener("click", (e) => {
       if (e.target.id === "index-modal") closeIndexModal();
     });
