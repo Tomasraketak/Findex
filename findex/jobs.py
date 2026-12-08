@@ -185,6 +185,7 @@ class IndexJobManager:
             upd.update(
                 videos_done=int(ev.get("done") or 0),
                 video_frames=int(ev.get("frames") or 0),
+                errors=int(ev.get("errors") or 0),
                 video_sec=0.0,
             )
         elif stage == "video_frames":

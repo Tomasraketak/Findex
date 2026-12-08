@@ -232,3 +232,61 @@ def test_person_merge_suggestions_and_merge_api():
         assert merge2["target_name"] == "Rodina"
         persons2 = client.get("/api/persons").json()["persons"]
         assert len(persons2) == 1 and persons2[0]["name"] == "Rodina" and persons2[0]["media_count"] == 3
+
+
+def test_media_detail_face_boxes_and_person_faces_endpoint():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        cfg = FindexConfig(archive_root=str(tmp), data_dir=str(tmp / "data"))
+        cfg.ensure_ssd_dirs()
+        db = FindexDB(cfg.db_path)
+
+        now = utc_now_iso()
+        with db.transaction() as conn:
+            m1 = db.upsert_media(
+                {"rel_path": "group.jpg", "folder": "", "filename": "group.jpg", "media_type": "photo", "taken_at": "2025-05-01 12:00:00", "status": "ok"},
+                conn=conn,
+            )
+            m2 = db.upsert_media(
+                {"rel_path": "solo.jpg", "folder": "", "filename": "solo.jpg", "media_type": "photo", "taken_at": "2025-05-02 12:00:00", "status": "ok"},
+                conn=conn,
+            )
+            p1 = int(conn.execute("INSERT INTO persons (name, is_named, is_hidden, created_at, updated_at) VALUES ('Tomáš', 1, 0, ?, ?)", (now, now)).lastrowid)
+            p2 = int(conn.execute("INSERT INTO persons (name, is_named, is_hidden, created_at, updated_at) VALUES ('Skrytý', 0, 1, ?, ?)", (now, now)).lastrowid)
+
+            f1 = int(
+                conn.execute(
+                    "INSERT INTO faces (media_id, person_id, det_score, bbox_json, crop_rel_path, embedding_idx) VALUES (?, ?, 0.91, ?, 'aa/f1.webp', 0)",
+                    (m1, p1, "[0.1, 0.2, 0.35, 0.55]"),
+                ).lastrowid
+            )
+            f2 = int(
+                conn.execute(
+                    "INSERT INTO faces (media_id, person_id, det_score, bbox_json, crop_rel_path, embedding_idx) VALUES (?, ?, 0.98, ?, 'bb/f2.webp', 1)",
+                    (m2, p1, "[0.4, 0.1, 0.6, 0.4]"),
+                ).lastrowid
+            )
+            conn.execute(
+                "INSERT INTO faces (media_id, person_id, det_score, bbox_json, crop_rel_path, embedding_idx) VALUES (?, ?, 0.90, ?, 'cc/f3.webp', 2)",
+                (m1, p2, "[0.6, 0.2, 0.8, 0.5]"),
+            )
+            conn.execute("UPDATE persons SET cover_face_id = ? WHERE id = ?", (f1, p1))
+
+        client = TestClient(create_app(cfg, mock_ai=True))
+
+        # Detail fotky vrací face_boxes jen pro neskryté osoby se správným bboxem a jménem
+        detail = client.get(f"/api/media/{m1}").json()
+        assert len(detail["face_boxes"]) == 1
+        fb = detail["face_boxes"][0]
+        assert fb["person_id"] == p1
+        assert fb["name"] == "Tomáš"
+        assert fb["bbox"] == [0.1, 0.2, 0.35, 0.55]
+
+        # Endpoint /api/persons/{id}/faces vrátí úvodní obličej jako první a další z různých fotek
+        pf = client.get(f"/api/persons/{p1}/faces").json()
+        assert pf["person_id"] == p1
+        assert [x["face_id"] for x in pf["faces"]] == [f1, f2]
+        assert pf["faces"][0]["is_cover"] is True
+        assert pf["faces"][0]["media_id"] == m1
+        assert pf["faces"][1]["media_id"] == m2
+

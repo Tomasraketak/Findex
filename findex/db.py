@@ -1441,6 +1441,44 @@ class FindexDB:
                     }
                 )
 
+        # Jednotlivé detekované obličeje s normalizovaným bboxem pro zobrazení přímo na obrázku/videu
+        face_boxes: List[Dict[str, Any]] = []
+        for fr in conn.execute(
+            """
+            SELECT
+                f.id AS face_id,
+                f.person_id,
+                f.bbox_json,
+                f.det_score,
+                f.timestamp_sec,
+                f.crop_rel_path,
+                p.name AS person_name,
+                p.is_named
+            FROM faces f
+            LEFT JOIN persons p ON p.id = f.person_id
+            WHERE f.media_id = ? AND (p.id IS NULL OR p.is_hidden = 0)
+            ORDER BY COALESCE(f.timestamp_sec, -1) ASC, f.det_score DESC
+            """,
+            (media_id,),
+        ).fetchall():
+            try:
+                bbox = json.loads(fr["bbox_json"] or "[]")
+            except Exception:
+                bbox = []
+            if isinstance(bbox, list) and len(bbox) == 4:
+                face_boxes.append(
+                    {
+                        "face_id": int(fr["face_id"]),
+                        "person_id": int(fr["person_id"]) if fr["person_id"] is not None else None,
+                        "name": str(fr["person_name"]) if fr["person_name"] else "Nepřiřazený obličej",
+                        "is_named": bool(fr["is_named"]) if fr["person_id"] is not None else False,
+                        "det_score": round(float(fr["det_score"] or 0.0), 3),
+                        "timestamp_sec": fr["timestamp_sec"],
+                        "crop_rel_path": fr["crop_rel_path"],
+                        "bbox": [float(v) for v in bbox],
+                    }
+                )
+
         # Skupiny duplicit, do kterých soubor patří
         dup_groups = [
             {
@@ -1466,7 +1504,6 @@ class FindexDB:
             "source_id": int(row["source_id"] or 1),
             "source_alias": self.source_aliases.get(int(row["source_id"] or 1), ""),
             "folder": str(row["folder"] or ""),
-            "folder": str(row["folder"]),
             "filename": str(row["filename"]),
             "media_type": str(row["media_type"]),
             "file_size": int(row["file_size"]),
@@ -1495,9 +1532,66 @@ class FindexDB:
             "indexed_at": row["indexed_at"],
             "objects": det_summary,
             "persons": persons_list,
+            "face_boxes": face_boxes,
             "timeline": timeline,
             "duplicate_groups": dup_groups,
         }
+
+    def get_person_faces(self, person_id: int, limit: int = 8) -> List[Dict[str, Any]]:
+        """Vrátí ukázkové výřezy obličejů pro danou osobu (úvodní obličej první, pak nejlepší z různých médií)."""
+        conn = self._get_conn()
+        p_row = conn.execute("SELECT cover_face_id FROM persons WHERE id = ?", (person_id,)).fetchone()
+        if not p_row:
+            return []
+        cover_id = int(p_row["cover_face_id"]) if p_row["cover_face_id"] is not None else -1
+
+        rows = conn.execute(
+            """
+            SELECT
+                f.id AS face_id,
+                f.media_id,
+                f.crop_rel_path,
+                f.timestamp_sec,
+                f.det_score,
+                m.filename,
+                m.media_type,
+                m.taken_at
+            FROM faces f
+            JOIN media_files m ON m.id = f.media_id
+            WHERE f.person_id = ? AND f.crop_rel_path IS NOT NULL AND f.crop_rel_path != ''
+            ORDER BY CASE WHEN f.id = ? THEN 0 ELSE 1 END, f.det_score DESC
+            LIMIT 80
+            """,
+            (person_id, cover_id),
+        ).fetchall()
+
+        out: List[Dict[str, Any]] = []
+        seen_media: set[int] = set()
+        fallback: List[Any] = []
+        max_n = max(1, int(limit))
+        for r in rows:
+            mid = int(r["media_id"])
+            item = {
+                "face_id": int(r["face_id"]),
+                "media_id": mid,
+                "crop_rel_path": str(r["crop_rel_path"]),
+                "timestamp_sec": r["timestamp_sec"],
+                "det_score": round(float(r["det_score"] or 0.0), 3),
+                "filename": str(r["filename"]),
+                "media_type": str(r["media_type"]),
+                "taken_at": r["taken_at"],
+                "is_cover": int(r["face_id"]) == cover_id,
+            }
+            if mid not in seen_media:
+                seen_media.add(mid)
+                out.append(item)
+                if len(out) >= max_n:
+                    break
+            else:
+                fallback.append(item)
+        if len(out) < max_n:
+            out.extend(fallback[: max_n - len(out)])
+        return out
 
     # --- Export textového / CSV rejstříku celého archivu ---
 

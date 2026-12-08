@@ -1044,6 +1044,7 @@
   };
   const mark = {
     active: false,
+    showFaces: false,
     overlay: null,
     draft: null,
     start: null,
@@ -1624,6 +1625,7 @@
   function setupAnnotations(d) {
     teardownAnnotations();
     mark.detail = d;
+    mark.showFaces = false;
     const stage = $("#lb-stage");
     const overlay = document.createElement("div");
     overlay.className = "lb-overlay";
@@ -1640,18 +1642,43 @@
     mark.ro.observe(stage);
     overlay.addEventListener("pointerdown", onMarkPointerDown);
     $("#lb-mark-btn").classList.remove("active");
+    const hasFaces = Array.isArray(d.face_boxes) && d.face_boxes.length > 0;
+    const faceBtn = $("#lb-faces-btn");
+    if (faceBtn) {
+      faceBtn.classList.toggle("hidden", !hasFaces);
+      faceBtn.classList.remove("active");
+      faceBtn.setAttribute("aria-pressed", "false");
+    }
     layoutOverlay();
     renderLightboxCustomSection(d);
   }
 
   function teardownAnnotations() {
     setMarkMode(false);
+    mark.showFaces = false;
+    const faceBtn = $("#lb-faces-btn");
+    if (faceBtn) {
+      faceBtn.classList.remove("active");
+      faceBtn.setAttribute("aria-pressed", "false");
+    }
     closeMarkPop();
     if (mark.ro) mark.ro.disconnect();
     mark.ro = null;
     if (mark.overlay) mark.overlay.remove();
     mark.overlay = null;
     mark.detail = null;
+  }
+
+  function setShowFaces(on) {
+    const d = mark.detail;
+    const hasFaces = Boolean(d && Array.isArray(d.face_boxes) && d.face_boxes.length > 0);
+    mark.showFaces = Boolean(on) && hasFaces;
+    const faceBtn = $("#lb-faces-btn");
+    if (faceBtn) {
+      faceBtn.classList.toggle("active", mark.showFaces);
+      faceBtn.setAttribute("aria-pressed", mark.showFaces ? "true" : "false");
+    }
+    layoutOverlay();
   }
 
   function mediaContentRect() {
@@ -1724,6 +1751,27 @@
       });
       ov.appendChild(el);
     }
+    // Volitelné rámečky obličejů a jmen osob (výchozí vypnuto, zapíná tlačítko „Ukázat obličeje“)
+    if (mark.showFaces) {
+      for (const f of d.face_boxes || []) {
+        if (!f.bbox || f.bbox.length !== 4) continue;
+        const el = document.createElement("div");
+        el.className = "ann-box face";
+        el.style.cssText = boxStyle(f.bbox);
+        el.dataset.ts = f.timestamp_sec ?? "";
+        el.dataset.personId = f.person_id ?? "";
+        el.innerHTML = `<span class="ann-label">${escHtml(f.name)}</span>`;
+        el.title = f.person_id ? `${f.name} — kliknutím zobrazíte všechny fotky této osoby` : f.name;
+        el.addEventListener("pointerdown", (e) => e.stopPropagation());
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (mark.active || !f.person_id) return;
+          closeLightbox();
+          filterByPerson(f.person_id);
+        });
+        ov.appendChild(el);
+      }
+    }
     updateVideoAnnotations();
   }
 
@@ -1735,6 +1783,15 @@
       const ts = parseFloat(el.dataset.ts);
       const te = parseFloat(el.dataset.te);
       const visible = !Number.isNaN(ts) && t >= ts - 0.25 && t <= (Number.isNaN(te) ? ts : te) + 0.75;
+      el.style.display = visible ? "" : "none";
+    });
+    mark.overlay.querySelectorAll(".ann-box.face").forEach((el) => {
+      const ts = parseFloat(el.dataset.ts);
+      if (Number.isNaN(ts)) {
+        el.style.display = "";
+        return;
+      }
+      const visible = t >= ts - 0.5 && t <= ts + 0.75;
       el.style.display = visible ? "" : "none";
     });
   }
@@ -1989,6 +2046,10 @@
       closeMarkPop();
       setMarkMode(!mark.active);
     });
+    const facesBtn = $("#lb-faces-btn");
+    if (facesBtn) {
+      facesBtn.addEventListener("click", () => setShowFaces(!mark.showFaces));
+    }
     $("#co-back").addEventListener("click", closeCoDetail);
     $("#co-show-gallery").addEventListener("click", () => co.current && filterByCustomObject(co.current.id));
     $("#co-rename").addEventListener("click", renameCoCurrent);
@@ -2055,7 +2116,7 @@
         }
       }, 350);
     });
-    // Esc / M v lightboxu — zachytit dřív než obecný handler (zavření lightboxu)
+    // Esc / M / F v lightboxu — zachytit dřív než obecný handler (zavření lightboxu)
     document.addEventListener(
       "keydown",
       (e) => {
@@ -2078,6 +2139,9 @@
           e.preventDefault();
           closeMarkPop();
           setMarkMode(!mark.active);
+        } else if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey && mark.detail && (mark.detail.face_boxes || []).length) {
+          e.preventDefault();
+          setShowFaces(!mark.showFaces);
         }
       },
       true
@@ -2085,6 +2149,74 @@
   }
 
   // --- Záložka Lidé ---
+
+  const personZoom = { person: null, faces: [], activeIdx: 0 };
+
+  function closePersonZoomModal() {
+    $("#person-zoom-modal").classList.add("hidden");
+    personZoom.person = null;
+    personZoom.faces = [];
+    personZoom.activeIdx = 0;
+  }
+
+  function renderPersonZoomActive() {
+    const p = personZoom.person;
+    if (!p) return;
+    const face = personZoom.faces[personZoom.activeIdx] || null;
+    const imgEl = $("#person-zoom-img");
+    const capEl = $("#person-zoom-caption");
+    const openBtn = $("#person-zoom-open-photo");
+    const crop = face ? face.crop_rel_path : p.cover_crop;
+    if (crop) {
+      imgEl.src = faceUrl(crop);
+      imgEl.alt = p.name;
+      imgEl.classList.remove("hidden");
+    } else {
+      imgEl.src = "";
+      imgEl.classList.add("hidden");
+    }
+    if (face) {
+      const dateStr = face.taken_at ? ` · ${face.taken_at.slice(0, 10)}` : "";
+      capEl.textContent = `${face.filename}${dateStr}`;
+      openBtn.classList.remove("hidden");
+    } else {
+      capEl.textContent = p.cover_crop ? "Úvodní fotka obličeje" : "Bez náhledu obličeje";
+      openBtn.classList.add("hidden");
+    }
+    const thumbsEl = $("#person-zoom-thumbs");
+    thumbsEl.innerHTML = "";
+    if (personZoom.faces.length > 1) {
+      personZoom.faces.forEach((f, idx) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = `person-zoom-thumb${idx === personZoom.activeIdx ? " active" : ""}`;
+        b.title = f.filename;
+        b.innerHTML = `<img src="${faceUrl(f.crop_rel_path)}" alt="" loading="lazy" />`;
+        b.addEventListener("click", () => {
+          personZoom.activeIdx = idx;
+          renderPersonZoomActive();
+        });
+        thumbsEl.appendChild(b);
+      });
+    }
+  }
+
+  async function openPersonZoomModal(person) {
+    personZoom.person = person;
+    personZoom.faces = [];
+    personZoom.activeIdx = 0;
+    $("#person-zoom-name").textContent = person.name;
+    $("#person-zoom-counts").textContent = `${person.photo_count} fotek · ${person.video_count} videí`;
+    renderPersonZoomActive();
+    $("#person-zoom-modal").classList.remove("hidden");
+    try {
+      const data = await apiJson(`/api/persons/${person.id}/faces?limit=8`);
+      if (!personZoom.person || personZoom.person.id !== person.id) return;
+      personZoom.faces = data.faces || [];
+      personZoom.activeIdx = 0;
+      renderPersonZoomActive();
+    } catch (_) {}
+  }
 
   async function loadPeople() {
     const includeHidden = $("#toggle-hidden-people").checked;
@@ -2124,9 +2256,11 @@
       const card = document.createElement("div");
       card.className = "suggest-pair";
       const simPct = Math.round((pair.similarity || 0) * 100);
-      const renderSide = (p) => `
+      const renderSide = (p, side) => `
         <div class="suggest-person">
-          ${p.cover_crop ? `<img src="${faceUrl(p.cover_crop)}" alt="${escHtml(p.name)}" loading="lazy" />` : `<div class="suggest-avatar-empty"></div>`}
+          <button type="button" class="suggest-person-avatar-btn" data-side="${side}" title="Zvětšit obličej">
+            ${p.cover_crop ? `<img src="${faceUrl(p.cover_crop)}" alt="${escHtml(p.name)}" loading="lazy" />` : `<div class="suggest-avatar-empty"></div>`}
+          </button>
           <div class="suggest-person-meta">
             <div class="suggest-person-name" title="${escHtml(p.name)}">${escHtml(p.name)}</div>
             <div class="suggest-person-count">${p.photo_count} fotek · ${p.video_count} videí</div>
@@ -2134,15 +2268,17 @@
         </div>`;
       card.innerHTML = `
         <div class="suggest-pair-faces">
-          ${renderSide(pair.target)}
+          ${renderSide(pair.target, "target")}
           <span class="suggest-sim" title="Vizuální podobnost obličejů">${simPct} %</span>
-          ${renderSide(pair.source)}
+          ${renderSide(pair.source, "source")}
         </div>
         <div class="suggest-pair-actions">
           <button type="button" class="btn-ghost btn-xs act-dismiss">Nejsou stejní</button>
           <button type="button" class="btn-primary btn-xs act-merge-pair">Sloučit do jedné</button>
         </div>
       `;
+      card.querySelector('[data-side="target"]').addEventListener("click", () => openPersonZoomModal(pair.target));
+      card.querySelector('[data-side="source"]').addEventListener("click", () => openPersonZoomModal(pair.source));
       card.querySelector(".act-dismiss").addEventListener("click", () => {
         state.people.dismissedPairs.add(key);
         renderPersonSuggestions();
@@ -2187,7 +2323,7 @@
 
       card.innerHTML = `
         ${badge}
-        <button type="button" class="person-avatar-btn" title="Zobrazit všechny fotky a videa">
+        <button type="button" class="person-avatar-btn" title="${state.people.mergeMode ? "Vybrat ke sloučení" : "Zvětšit úvodní fotku obličeje"}">
           ${
             p.cover_crop
               ? `<img class="person-avatar" src="${faceUrl(p.cover_crop)}" alt="${escHtml(p.name)}" loading="lazy" />`
@@ -2197,6 +2333,7 @@
         <div class="person-name">${escHtml(p.name)}</div>
         <div class="person-counts">${p.photo_count} fotek · ${p.video_count} videí</div>
         <div class="person-card-actions">
+          <button type="button" class="btn-card-sm act-gallery" title="Zobrazit všechny fotky a videa této osoby">Fotky</button>
           <button type="button" class="btn-card-sm act-rename">Přejmenovat</button>
           <button type="button" class="btn-card-sm act-merge" title="Sloučit tuto osobu s jinou">Sloučit</button>
           <button type="button" class="btn-card-sm act-hide">${p.is_hidden ? "Obnovit" : "Skrýt šum"}</button>
@@ -2211,7 +2348,7 @@
           updateMergeBanner();
           renderPeopleGrid();
         } else {
-          filterByPerson(p.id);
+          openPersonZoomModal(p);
         }
       };
 
@@ -2223,6 +2360,7 @@
         };
       }
 
+      card.querySelector(".act-gallery").onclick = () => filterByPerson(p.id);
       card.querySelector(".act-rename").onclick = () => openRenameModal(p);
       card.querySelector(".act-merge").onclick = () => openDirectMergeModal(p);
       card.querySelector(".act-hide").onclick = async () => {
@@ -2796,12 +2934,59 @@
 
   let lastIndexStatus = null;
 
+  function syncTopbarJobIndicator() {
+    const idxSt = lastIndexStatus;
+    const idxRunning = Boolean(idxSt && idxSt.running);
+    const aiSt = typeof aiUi !== "undefined" ? aiUi.st : null;
+    const aiRunning = Boolean(aiSt && aiSt.running);
+
+    const btn = $("#btn-open-index");
+    const bar = $("#topbar-progress");
+    const fill = $("#topbar-progress-fill");
+    const txt = $("#index-btn-text");
+
+    if (idxRunning) {
+      const indeterminate = ["starting", "scanning"].includes(idxSt.stage);
+      let frac = indexFraction(idxSt);
+      if (idxSt.stage === "faces" || idxSt.stage === "duplicates" || idxSt.stage === "done") frac = 1;
+      const pct = frac === null ? null : Math.floor(frac * 100);
+      btn.classList.add("running");
+      txt.textContent = pct === null || indeterminate ? "Indexuji…" : `Indexuji ${pct} %`;
+      bar.classList.remove("hidden");
+      bar.classList.toggle("indeterminate", indeterminate);
+      fill.style.width = `${pct || 0}%`;
+      return;
+    }
+
+    if (aiRunning) {
+      const total = Number(aiSt.total || 0);
+      const done = Number(aiSt.done || 0);
+      const pct = total > 0 ? Math.min(99, Math.floor((100 * done) / total)) : null;
+      btn.classList.add("running");
+      txt.textContent = pct === null ? "Popisuji…" : `Popisuji ${pct} %`;
+      bar.classList.remove("hidden");
+      bar.classList.toggle("indeterminate", pct === null);
+      fill.style.width = `${pct || 0}%`;
+      return;
+    }
+
+    btn.classList.remove("running");
+    txt.textContent = "Indexovat";
+    bar.classList.add("hidden");
+    bar.classList.remove("indeterminate");
+    fill.style.width = "0%";
+  }
+
   function renderIndexStatus(st) {
+    if (!st) return;
     lastIndexStatus = st;
     if (hardwareInfo && st.running && st.accel) renderAccel(st);
     const running = Boolean(st.running);
     const finished = !running && ["done", "stopped", "error"].includes(st.stage);
     const indeterminate = running && ["starting", "scanning"].includes(st.stage);
+    const aiRunning = Boolean(typeof aiUi !== "undefined" && aiUi.st && aiUi.st.running);
+    const phase1DoneAiRunning = !running && st.stage === "done" && aiRunning;
+
     let frac = indexFraction(st);
     if (st.stage === "faces" || st.stage === "duplicates" || st.stage === "done") frac = 1;
 
@@ -2817,15 +3002,10 @@
       if (spent > 5 && gained > 0.005 && frac < 1) eta = "≈ " + fmtDuration((spent / gained) * (1 - frac));
     }
 
-    // Lišta nahoře
-    const btn = $("#btn-open-index");
-    btn.classList.toggle("running", running);
+    // Lišta nahoře (zohledňuje i běžící AI popisy a přepisy řeči)
+    syncTopbarJobIndicator();
+
     const pct = frac === null ? null : Math.floor(frac * 100);
-    $("#index-btn-text").textContent = running ? (pct === null || indeterminate ? "Indexuji…" : `Indexuji ${pct} %`) : "Indexovat";
-    const bar = $("#topbar-progress");
-    bar.classList.toggle("hidden", !running);
-    bar.classList.toggle("indeterminate", indeterminate);
-    $("#topbar-progress-fill").style.width = `${pct || 0}%`;
 
     // Dialog
     const showProgress = running || finished;
@@ -2836,23 +3016,29 @@
     $("#index-stop").classList.toggle("hidden", !running);
     $("#index-stop").disabled = st.stage === "stopping";
     $("#index-change-archive").disabled = running;
-    $("#index-bg-note").classList.toggle("hidden", !running);
+    $("#index-bg-note").classList.toggle("hidden", !(running || phase1DoneAiRunning));
 
     let stageText = st.stage_label || "–";
     if (st.stage === "scanning" && st.scanned) stageText += ` (${st.scanned.toLocaleString("cs-CZ")} souborů)`;
+    if (phase1DoneAiRunning) stageText = "Základní indexace hotová · probíhají AI popisy a přepisy";
     $("#index-stage").textContent = stageText;
-    $("#index-percent").textContent = indeterminate || pct === null ? "" : `${pct} %`;
+    $("#index-percent").textContent = phase1DoneAiRunning
+      ? "Fáze 1/2"
+      : (indeterminate || pct === null ? "" : `${pct} %`);
     const track = $("#index-track");
     track.classList.toggle("indeterminate", indeterminate);
-    track.classList.toggle("done", st.stage === "done");
+    track.classList.toggle("done", st.stage === "done" && !phase1DoneAiRunning);
     $("#index-fill").style.width = `${pct || 0}%`;
-    $("#index-current").textContent = st.current || " ";
+    $("#index-current").textContent = st.current || "\u00a0";
 
     const n = (x) => Number(x || 0).toLocaleString("cs-CZ");
     $("#index-stat-photos").textContent = `${n(st.photos_done)} / ${n(st.photos_total)}`;
     $("#index-stat-videos").textContent = `${n(st.videos_done)} / ${n(st.videos_total)}`;
     $("#index-stat-skipped").textContent = n(st.skipped);
-    $("#index-stat-errors").textContent = n(st.errors);
+    const totalErrors = (finished && st.result)
+      ? Number(st.result.photos_errors || 0) + Number(st.result.videos_errors || 0)
+      : Number(st.errors || 0);
+    $("#index-stat-errors").textContent = n(totalErrors);
     $("#index-stat-elapsed").textContent = fmtDuration(st.elapsed_sec);
     $("#index-stat-eta").textContent = eta;
 
@@ -2870,8 +3056,12 @@
       if (r.photos_errors || r.videos_errors) parts.push(`${n((r.photos_errors || 0) + (r.videos_errors || 0))} souborů nešlo přečíst`);
       if (r.total_persons !== undefined) parts.push(`osob: ${n(r.total_persons)}`);
       if (r.duplicate_groups !== undefined) parts.push(`skupin duplicit: ${n(r.duplicate_groups)}`);
-      resBox.classList.toggle("ok", st.stage === "done");
-      resBox.textContent = (st.stage === "stopped" ? "Zastaveno. " : "Hotovo. ") + parts.join(" · ");
+      resBox.classList.toggle("ok", st.stage === "done" && !phase1DoneAiRunning);
+      const prefix = st.stage === "stopped"
+        ? "Zastaveno. "
+        : (phase1DoneAiRunning ? "Základní indexace hotová (hledat už můžete). " : "Hotovo. ");
+      const suffix = phase1DoneAiRunning ? " · Nahoře na pozadí ještě dobíhají AI popisy a přepis řeči." : "";
+      resBox.textContent = prefix + parts.join(" · ") + suffix;
     } else {
       resBox.textContent = "";
     }
@@ -2893,12 +3083,13 @@
       indexUi.wasRunning = false;
       indexUi.procStart = null;
       if (st.stage === "error") showToast(`Indexace selhala: ${st.error}`, "err");
-      else showToast(st.stage === "stopped" ? "Indexace zastavena — příště naváže" : "Indexace dokončena");
+      else showToast(st.stage === "stopped" ? "Indexace zastavena — příště naváže" : "Základní indexace dokončena");
       await Promise.all([loadStatus(), loadFacets()]);
       await runSearch(true);
       if (state.tab === "people") loadPeople();
       if (state.tab === "duplicates") loadDuplicates();
       loadCustomObjects(); // server po indexaci sám prohledá nové soubory na vlastní předměty
+      pollAiStatus(); // na pozadí mohly navázat AI popisy a přepisy řeči
       mapUi.key = null; // nová místa na mapě
       if (state.tab === "map") loadMapPoints(true);
     }
@@ -3391,17 +3582,24 @@
     $("#ai-track").classList.toggle("hidden", !running);
     if (running && st.total) $("#ai-fill").style.width = `${Math.min(100, (100 * st.done) / st.total).toFixed(1)}%`;
     $("#ai-current").textContent = st.stage === "error" && st.error ? st.error : running && st.current ? st.current : "";
+    if (lastIndexStatus) renderIndexStatus(lastIndexStatus);
+    else syncTopbarJobIndicator();
   }
 
   async function pollAiStatus() {
     clearTimeout(aiUi.timer);
-    if ($("#index-modal").classList.contains("hidden")) return;
+    const modalOpen = !$("#index-modal").classList.contains("hidden");
     try {
       renderAiStatus(await apiJson("/api/ai-text/status"));
     } catch (_) {
       $("#ai-panel").classList.add("hidden");
     }
-    aiUi.timer = setTimeout(pollAiStatus, aiUi.st && aiUi.st.running ? 2000 : 5000);
+    const aiRunning = Boolean(aiUi.st && aiUi.st.running);
+    if (modalOpen) {
+      aiUi.timer = setTimeout(pollAiStatus, aiRunning ? 2000 : 5000);
+    } else if (aiRunning) {
+      aiUi.timer = setTimeout(pollAiStatus, 3000);
+    }
   }
 
   async function toggleAiJob(btn) {
@@ -3631,8 +3829,12 @@
     $("#merge-person-modal").addEventListener("click", (e) => {
       if (e.target.id === "merge-person-modal") closeDirectMergeModal();
     });
+    $("#person-zoom-modal").addEventListener("click", (e) => {
+      if (e.target.id === "person-zoom-modal") closePersonZoomModal();
+    });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (!$("#person-zoom-modal").classList.contains("hidden")) return closePersonZoomModal();
         if (!$("#merge-person-modal").classList.contains("hidden")) return closeDirectMergeModal();
         if (!$("#index-modal").classList.contains("hidden")) return $("#index-modal").classList.add("hidden");
         if (!$("#rename-modal").classList.contains("hidden")) return closeRenameModal();
@@ -3645,6 +3847,33 @@
       else if (e.key === "ArrowRight" && state.lightboxIndex >= 0 && state.lightboxIndex < state.search.items.length - 1) {
         openLightboxByIndex(state.lightboxIndex + 1);
       }
+    });
+
+    // Zvětšený náhled obličeje osoby
+    $("#person-zoom-close").addEventListener("click", closePersonZoomModal);
+    $("#person-zoom-gallery").addEventListener("click", () => {
+      const p = personZoom.person;
+      if (!p) return;
+      closePersonZoomModal();
+      filterByPerson(p.id);
+    });
+    $("#person-zoom-rename").addEventListener("click", () => {
+      const p = personZoom.person;
+      if (!p) return;
+      closePersonZoomModal();
+      openRenameModal(p);
+    });
+    $("#person-zoom-merge").addEventListener("click", () => {
+      const p = personZoom.person;
+      if (!p) return;
+      closePersonZoomModal();
+      openDirectMergeModal(p);
+    });
+    $("#person-zoom-open-photo").addEventListener("click", () => {
+      const face = personZoom.faces[personZoom.activeIdx];
+      if (!face) return;
+      closePersonZoomModal();
+      openLightboxByMediaId(face.media_id, face.timestamp_sec || 0, [], false);
     });
 
     // Lidé
@@ -3851,6 +4080,7 @@
     loadCustomObjects();
     await Promise.all([loadStatus(), loadFacets()]);
     pollIndexStatus(); // indexace mohla běžet už před otevřením stránky
+    pollAiStatus();    // stejně tak AI popisy a přepis řeči na pozadí
     // První spuštění: archiv ještě není nastavený a nic není zaindexováno → rovnou nabídnout výběr složky.
     const st = state.status;
     if (st && !(st.sources || []).length && !st.stats.total_files) {

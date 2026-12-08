@@ -936,6 +936,14 @@ def create_app(
         )
         return {"suggestions": suggestions}
 
+    @app.get("/api/persons/{person_id}/faces")
+    def api_person_faces(
+        person_id: int,
+        limit: int = Query(default=8, ge=1, le=24),
+    ) -> Dict[str, Any]:
+        faces = db.get_person_faces(person_id, limit=limit)
+        return {"person_id": person_id, "faces": faces}
+
     @app.patch("/api/persons/{person_id}")
     def api_update_person(person_id: int, payload: PersonUpdateRequest) -> Dict[str, Any]:
         changed = False

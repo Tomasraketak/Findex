@@ -4037,3 +4037,124 @@ kbd {
   margin-right: auto;
   font-variant-numeric: tabular-nums;
 }
+
+/* --- Rámečky obličejů v Lightboxu (výchozí vypnuto) --- */
+
+.ann-box.face {
+  border: 2px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  pointer-events: auto;
+  cursor: pointer;
+  z-index: 4;
+}
+
+.ann-box.face:hover,
+.ann-box.face.highlighted {
+  border-color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.24);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
+}
+
+.ann-box.face .ann-label {
+  background: rgba(14, 116, 144, 0.94);
+  color: #f0f9ff;
+}
+
+.lb-overlay.marking .ann-box.face {
+  pointer-events: none;
+  opacity: 0.45;
+}
+
+/* --- Zvětšený náhled obličeje osoby (záložka Lidé) --- */
+
+.person-zoom-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.person-zoom-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.person-zoom-img {
+  width: 280px;
+  height: 280px;
+  max-width: 100%;
+  object-fit: cover;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-bg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.person-zoom-caption {
+  font-size: 12.5px;
+  color: var(--color-muted);
+  text-align: center;
+}
+
+.person-zoom-thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.person-zoom-thumb {
+  width: 56px;
+  height: 56px;
+  padding: 0;
+  border-radius: var(--radius-md);
+  border: 2px solid var(--color-line);
+  background: var(--color-bg);
+  overflow: hidden;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+
+.person-zoom-thumb:hover {
+  border-color: rgba(245, 165, 28, 0.55);
+  transform: translateY(-1px);
+}
+
+.person-zoom-thumb.active {
+  border-color: var(--color-accent);
+}
+
+.person-zoom-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.person-zoom-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-line);
+}
+
+.person-zoom-actions-left,
+.person-zoom-actions-right {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.suggest-person-avatar-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  border-radius: 50%;
+  cursor: zoom-in;
+  flex-shrink: 0;
+}
+

@@ -1060,7 +1060,7 @@ class ArchiveIndexer:
                             "done": videos_ok + videos_err,
                             "total": len(videos),
                             "frames": total_video_frames,
-                            "errors": videos_err,
+                            "errors": photo_res["errors"] + videos_err,
                             "current": v_cand.rel_path,
                         })
                         ok, n_frames, err = self._index_single_video(v_cand, frame_pbar=frame_pbar)
@@ -1076,7 +1076,7 @@ class ArchiveIndexer:
                             "done": videos_ok + videos_err,
                             "total": len(videos),
                             "frames": total_video_frames,
-                            "errors": videos_err,
+                            "errors": photo_res["errors"] + videos_err,
                             "current": v_cand.rel_path,
                         })
                 finally:

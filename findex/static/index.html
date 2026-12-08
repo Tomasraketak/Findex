@@ -511,6 +511,9 @@
         <button type="button" class="lb-tool-btn" id="lb-mark-btn" title="Označit předmět na fotce (M)">
           <svg class="icon"><use href="#i-target"/></svg><span>Označit předmět</span>
         </button>
+        <button type="button" class="lb-tool-btn hidden" id="lb-faces-btn" aria-pressed="false" title="Ukázat rámečky obličejů a jména osob na obrázku (F)">
+          <svg class="icon"><use href="#i-user"/></svg><span>Ukázat obličeje</span>
+        </button>
         <span class="lb-mark-hint hidden" id="lb-mark-hint">Táhnutím orámujte předmět, nebo klikněte na rámeček AI · Esc zruší</span>
       </div>
       <datalist id="co-names"></datalist>
@@ -828,6 +831,36 @@
           <button type="submit" class="btn-primary" id="merge-person-submit" disabled>Sloučit do jedné osoby</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL: ZVĚTŠENÝ NÁHLED OBLIČEJE OSOBY -->
+  <div class="modal-backdrop hidden" id="person-zoom-modal" role="dialog" aria-modal="true" aria-labelledby="person-zoom-name">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <div>
+          <span class="kicker" id="person-zoom-counts">–</span>
+          <h3 id="person-zoom-name">Osoba</h3>
+        </div>
+        <button type="button" class="icon-btn" id="person-zoom-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="dialog-body person-zoom-body">
+        <div class="person-zoom-stage">
+          <img class="person-zoom-img" id="person-zoom-img" src="" alt="" />
+          <div class="person-zoom-caption" id="person-zoom-caption"></div>
+        </div>
+        <div class="person-zoom-thumbs" id="person-zoom-thumbs"></div>
+        <div class="person-zoom-actions">
+          <div class="person-zoom-actions-left">
+            <button type="button" class="btn-ghost" id="person-zoom-rename">Přejmenovat</button>
+            <button type="button" class="btn-ghost" id="person-zoom-merge">Sloučit</button>
+            <button type="button" class="btn-secondary hidden" id="person-zoom-open-photo">Otevřít fotku</button>
+          </div>
+          <div class="person-zoom-actions-right">
+            <button type="button" class="btn-primary" id="person-zoom-gallery">Zobrazit všechny fotky</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
