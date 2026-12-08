@@ -272,9 +272,15 @@ CUSTOM_STAGE_LABELS = {
 class CustomObjectJobManager:
     """Jedna úloha hledání vlastních předmětů najednou; nikdy souběžně s indexací (sdílí GPU)."""
 
-    def __init__(self, engine: Any, blocker: Optional[Callable[[], Optional[str]]] = None) -> None:
+    def __init__(
+        self,
+        engine: Any,
+        blocker: Optional[Callable[[], Optional[str]]] = None,
+        on_finished: Optional[Callable[[], None]] = None,
+    ) -> None:
         self.engine = engine
         self.blocker = blocker
+        self.on_finished = on_finished
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -407,7 +413,148 @@ class CustomObjectJobManager:
                 if self._state["started_at"]:
                     self._state["elapsed_sec"] = round(time.time() - self._state["started_at"], 1)
                 nxt, self._pending = self._pending, None
+                launched = False
                 if nxt is not None and not self._stop.is_set():
                     blocked = self.blocker() if self.blocker is not None else None
                     if not blocked:
                         self._launch(nxt)
+                        launched = True
+            if not launched and self.on_finished is not None:
+                try:
+                    self.on_finished()
+                except Exception:
+                    logger.debug("on_finished selhalo", exc_info=True)
+
+
+AI_STAGE_LABELS = {
+    "starting": "Připravuji AI modely…",
+    "working": "Popisuji fotky a přepisuji řeč ve videích",
+    "yielding": "Uvolňuji grafickou kartu…",
+    "stopping": "Zastavuji…",
+    "done": "Hotovo",
+    "stopped": "Pozastaveno",
+    "error": "AI popisy selhaly",
+}
+
+
+class AiTextJobManager:
+    """
+    Popisy fotek a přepisy řeči na pozadí. Má nejnižší prioritu: když se spustí indexace nebo
+    hledání předmětů, uvolní grafickou kartu (``yield_gpu``) a po nich pokračuje tam, kde skončil.
+    """
+
+    def __init__(self, engine: Any, busy: Optional[Callable[[], bool]] = None) -> None:
+        self.engine = engine
+        self.busy = busy
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._state: Dict[str, Any] = self._blank()
+        self.paused_by_user = False
+
+    @staticmethod
+    def _blank() -> Dict[str, Any]:
+        return {
+            "running": False,
+            "stage": "idle",
+            "stage_label": "",
+            "done": 0,
+            "total": 0,
+            "current": "",
+            "started_at": None,
+            "finished_at": None,
+            "result": None,
+            "error": None,
+        }
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return bool(self._state["running"])
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            st = dict(self._state)
+        st["paused_by_user"] = self.paused_by_user
+        try:
+            st["totals"] = self.engine.totals()
+        except Exception:
+            st["totals"] = None
+        return st
+
+    def start(self, user: bool = False) -> Dict[str, Any]:
+        """Spustí zpracování (nic nedělá, když už běží, nebo když GPU drží indexace/hledání)."""
+        if user:
+            self.paused_by_user = False
+        elif self.paused_by_user:
+            return self.status()
+        if self.busy is not None and self.busy():
+            if user:
+                raise JobBusyError("Grafickou kartu teď používá indexace nebo hledání předmětů — AI popisy navážou po nich.")
+            return self.status()
+        with self._lock:
+            if self._state["running"]:
+                return dict(self._state)
+            if not user and self.engine.pending_count() == 0:
+                return dict(self._state)
+            self._state = self._blank()
+            self._state.update(running=True, stage="starting", stage_label=AI_STAGE_LABELS["starting"], started_at=time.time())
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="findex-ai-text", daemon=True)
+            self._thread.start()
+        return self.status()
+
+    def stop(self, user: bool = False) -> Dict[str, Any]:
+        if user:
+            self.paused_by_user = True
+        with self._lock:
+            if self._state["running"]:
+                self._state["stage"] = "stopping"
+                self._state["stage_label"] = AI_STAGE_LABELS["stopping"]
+        self._stop.set()
+        return self.status()
+
+    def yield_gpu(self, timeout: float = 60.0) -> None:
+        """Zastaví se a počká, než uvolní VRAM (pro indexaci / hledání předmětů)."""
+        if not self.is_running:
+            return
+        with self._lock:
+            self._state["stage"] = "yielding"
+            self._state["stage_label"] = AI_STAGE_LABELS["yielding"]
+        self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+    def shutdown(self, timeout: float = 20.0) -> None:
+        self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+    def _on_progress(self, ev: Dict[str, Any]) -> None:
+        with self._lock:
+            if self._stop.is_set():
+                return
+            self._state.update(
+                stage="working",
+                stage_label=AI_STAGE_LABELS["working"],
+                done=int(ev.get("done") or 0),
+                total=int(ev.get("total") or 0),
+                current=str(ev.get("current") or ""),
+            )
+
+    def _run(self) -> None:
+        try:
+            res = self.engine.run_pending(progress=self._on_progress, stop_event=self._stop)
+            final = "stopped" if res.get("interrupted") else "done"
+            with self._lock:
+                self._state.update(stage=final, stage_label=AI_STAGE_LABELS[final], result=res)
+        except Exception as exc:  # noqa: BLE001 — typicky model nejde stáhnout (offline)
+            logger.exception("AI popisy selhaly")
+            with self._lock:
+                self._state.update(stage="error", stage_label=AI_STAGE_LABELS["error"], error=str(exc)[:400])
+        finally:
+            with self._lock:
+                self._state["running"] = False
+                self._state["finished_at"] = time.time()

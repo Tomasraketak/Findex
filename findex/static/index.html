@@ -32,6 +32,7 @@
     <symbol id="i-tag" viewBox="0 0 20 20"><path d="M3 3.5h6.2l7.8 7.8-5.7 5.7-7.8-7.8z"/><circle cx="6.8" cy="7.2" r="1.2"/></symbol>
     <symbol id="i-target" viewBox="0 0 20 20"><path d="M3 6.5V4.5A1.5 1.5 0 014.5 3h2M13.5 3h2A1.5 1.5 0 0117 4.5v2M17 13.5v2a1.5 1.5 0 01-1.5 1.5h-2M6.5 17h-2A1.5 1.5 0 013 15.5v-2"/><rect x="7" y="7" width="6" height="6" rx="1"/></symbol>
     <symbol id="i-trash" viewBox="0 0 20 20"><path d="M4 6h12M8 6V4.5h4V6M5.5 6l.8 10h7.4l.8-10"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 20 20"><path d="M10 17.5s-5.5-4.9-5.5-9a5.5 5.5 0 0 1 11 0c0 4.1-5.5 9-5.5 9z"/><circle cx="10" cy="8.5" r="2"/></symbol>
     <symbol id="i-hdd" viewBox="0 0 20 20"><rect x="2.5" y="5" width="15" height="10" rx="2"/><path d="M5.5 12h5"/><circle cx="14" cy="12" r=".6"/></symbol>
   </svg>
   <!-- Horní lišta -->
@@ -50,7 +51,7 @@
       <nav class="main-nav" aria-label="Hlavní navigace">
         <button class="nav-tab active" data-tab="gallery">
           <svg class="icon"><use href="#i-gallery"/></svg>
-          <span>Galerie &amp; Hledání</span>
+          <span>Galerie</span>
         </button>
         <button class="nav-tab" data-tab="people">
           <svg class="icon"><use href="#i-users"/></svg>
@@ -61,6 +62,11 @@
           <svg class="icon"><use href="#i-tag"/></svg>
           <span>Moje předměty</span>
           <span class="nav-badge" id="nav-objects-count">0</span>
+        </button>
+        <button class="nav-tab" data-tab="map">
+          <svg class="icon"><use href="#i-pin"/></svg>
+          <span>Mapa</span>
+          <span class="nav-badge" id="nav-map-count">0</span>
         </button>
         <button class="nav-tab" data-tab="duplicates">
           <svg class="icon"><use href="#i-copy"/></svg>
@@ -323,6 +329,16 @@
           </div>
         </div>
 
+        <div class="co-learn" id="co-learn">
+          <div class="co-learn-text">
+            <strong id="co-learn-title">Pomozte Findexu se učit</strong>
+            <span class="muted-xs" id="co-learn-sub"></span>
+          </div>
+          <button class="btn-primary" id="co-quick-btn" title="Jedno nejisté místo po druhém — odpovídáte klávesami A / N">
+            <svg class="icon"><use href="#i-target"/></svg>Rychlá kontrola
+          </button>
+        </div>
+
         <div class="segmented co-tabs" id="co-tabs" role="tablist">
           <button class="seg-btn active" data-status="review">Ke kontrole <span class="chip-count" id="co-count-review">0</span></button>
           <button class="seg-btn" data-status="found">Nalezeno <span class="chip-count" id="co-count-found">0</span></button>
@@ -387,6 +403,45 @@
   </main>
 
   <!-- ZÁLOŽKA 3: DUPLICITY (JEN KE ČTENÍ) -->
+  <main class="view" id="view-map">
+    <div class="map-layout">
+      <div class="map-stage">
+        <div id="map-canvas" aria-label="Mapa míst, kde vznikly fotky a videa"></div>
+        <div class="map-toolbar">
+          <div class="segmented" id="map-layer-seg" role="group" aria-label="Zobrazení">
+            <button type="button" class="seg-btn active" data-layer="dots">Tečky</button>
+            <button type="button" class="seg-btn" data-layer="heat">Heatmapa</button>
+            <button type="button" class="seg-btn" data-layer="both">Obojí</button>
+          </div>
+          <select id="map-base" class="select-sm" aria-label="Podklad mapy">
+            <option value="dark">Tmavá mapa</option>
+            <option value="streets">Ulice (OSM)</option>
+            <option value="sat">Satelit</option>
+          </select>
+          <button type="button" class="btn-secondary btn-xs" id="map-fit" title="Ukázat všechna místa">Celý archiv</button>
+        </div>
+        <div class="map-offline hidden" id="map-offline">Podklad mapy se nenačetl — chce to připojení k internetu. Místa fotek fungují i tak.</div>
+        <div class="map-empty hidden" id="map-empty">
+          <svg class="icon"><use href="#i-pin"/></svg>
+          <strong>Žádná fotka s polohou</strong>
+          <span id="map-empty-text">Fotky z mobilu mají polohu v EXIF obvykle uloženou — po indexaci se tu objeví.</span>
+        </div>
+      </div>
+      <aside class="map-side">
+        <div class="map-side-head">
+          <span class="kicker">V zobrazené oblasti</span>
+          <h2 id="map-count">–</h2>
+          <p class="muted-xs" id="map-filters-note"></p>
+          <div class="map-side-actions">
+            <button type="button" class="btn-primary" id="map-to-gallery"><svg class="icon"><use href="#i-gallery"/></svg>Zobrazit v galerii</button>
+          </div>
+        </div>
+        <div class="map-grid" id="map-grid"></div>
+        <button type="button" class="btn-ghost hidden" id="map-more">Načíst další</button>
+      </aside>
+    </div>
+  </main>
+
   <main class="view" id="view-duplicates">
     <div class="page-container">
       <div class="page-header">
@@ -465,6 +520,30 @@
         </div>
 
         <div class="lb-scroll">
+          <section class="lb-section lb-ai" id="lb-ai-section">
+            <div class="section-head-row">
+              <h4 id="lb-ai-title">Co je na fotce</h4>
+              <button class="btn-link" id="lb-ai-redo" title="Vytvořit popis znovu">Popsat znovu</button>
+            </div>
+            <p class="lb-ai-caption" id="lb-ai-caption"></p>
+            <div class="lb-ai-empty hidden" id="lb-ai-empty">
+              <span id="lb-ai-empty-text">Popis zatím není hotový.</span>
+              <button class="btn-secondary" id="lb-ai-describe">Popsat teď</button>
+            </div>
+            <div class="lb-ai-block hidden" id="lb-ai-scenes-wrap">
+              <h5>Co se děje v jednotlivých časech</h5>
+              <ol class="lb-ai-list" id="lb-ai-scenes"></ol>
+            </div>
+            <div class="lb-ai-block hidden" id="lb-ai-transcript-wrap">
+              <div class="section-head-row">
+                <h5>Přepis řeči</h5>
+                <button class="btn-link" id="lb-copy-transcript">Kopírovat</button>
+              </div>
+              <ol class="lb-ai-list lb-ai-transcript" id="lb-ai-transcript"></ol>
+            </div>
+            <p class="lb-ai-note hidden" id="lb-ai-note"></p>
+          </section>
+
           <section class="lb-section">
             <h4>Informace &amp; EXIF</h4>
             <dl class="meta-grid" id="lb-meta-grid"></dl>
@@ -504,6 +583,36 @@
   </div>
 
   <!-- MODAL: NASTAVENÍ EXTERNÍHO HDD -->
+  <!-- Rychlá kontrola vlastního předmětu: jedno nejisté místo po druhém -->
+  <div class="modal-backdrop hidden" id="co-quick" role="dialog" aria-modal="true" aria-labelledby="co-quick-q">
+    <div class="co-quick-card">
+      <div class="co-quick-head">
+        <div>
+          <span class="kicker" id="co-quick-kicker">Rychlá kontrola</span>
+          <h3 id="co-quick-q">Je tohle…?</h3>
+        </div>
+        <span class="muted-sm" id="co-quick-progress"></span>
+        <button type="button" class="icon-btn" id="co-quick-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="co-quick-stage" id="co-quick-stage">
+        <div class="co-quick-full" id="co-quick-full"></div>
+        <div class="co-quick-zoom">
+          <canvas id="co-quick-zoom" width="360" height="360" aria-label="Přiblížený výřez"></canvas>
+          <span class="muted-xs" id="co-quick-file"></span>
+          <span class="muted-xs" id="co-quick-score"></span>
+        </div>
+        <div class="co-quick-state hidden" id="co-quick-state"></div>
+      </div>
+      <div class="co-quick-actions">
+        <button type="button" class="btn-secondary btn-no" id="co-quick-no"><svg class="icon"><use href="#i-x"/></svg>Ne, není <kbd>N</kbd></button>
+        <button type="button" class="btn-ghost" id="co-quick-skip">Nevím <kbd>mezerník</kbd></button>
+        <button type="button" class="btn-ghost" id="co-quick-undo" disabled>Zpět <kbd>Z</kbd></button>
+        <button type="button" class="btn-secondary btn-yes" id="co-quick-yes"><svg class="icon"><use href="#i-check"/></svg>Ano, je <kbd>A</kbd></button>
+      </div>
+      <p class="muted-xs co-quick-hint">Ukazuju místa, kde si nejsem jistý — každá odpověď mě naučí víc než desítky jasných. Po každých 5 odpovědích hledám znovu.</p>
+    </div>
+  </div>
+
   <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <div class="dialog-card">
       <div class="dialog-header">
@@ -594,6 +703,18 @@
           <div class="accel-actions hidden" id="accel-actions">
             <button type="button" class="btn-primary" id="accel-repair"><svg class="icon"><use href="#i-refresh"/></svg>Opravit automaticky</button>
           </div>
+        </div>
+
+        <!-- AI popisy a přepisy řeči (běží samy po indexaci, s nejnižší prioritou) -->
+        <div class="accel-panel ai-panel hidden" id="ai-panel" aria-live="polite">
+          <div class="accel-head">
+            <span class="accel-dot" id="ai-dot"></span>
+            <span class="accel-title" id="ai-title">Popisy fotek a přepis řeči</span>
+            <button type="button" class="btn-secondary btn-xs" id="ai-toggle">Spustit</button>
+          </div>
+          <p class="muted-xs ai-line" id="ai-line">–</p>
+          <div class="progress-track hidden" id="ai-track"><span class="progress-fill" id="ai-fill"></span></div>
+          <p class="muted-xs ai-line" id="ai-current"></p>
         </div>
 
         <!-- Připraveno ke spuštění -->

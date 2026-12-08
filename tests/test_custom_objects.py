@@ -158,6 +158,10 @@ def test_custom_object_end_to_end():
             assert obj["negative_examples"] >= 1 and obj["rejected"] >= 1
             res = client.get("/api/search", params={"custom_object_ids": str(oid)}).json()
             assert bad["filename"] not in {it["filename"] for it in res["items"]}
+            # „Zpět“ odvolá i naučený příklad
+            undone = client.post(f"/api/custom-objects/matches/{bad['id']}/decision", json={"decision": "clear"}).json()
+            assert undone["negative_examples"] == obj["negative_examples"] - 1
+            obj = client.post(f"/api/custom-objects/matches/{bad['id']}/decision", json={"decision": "rejected"}).json()
 
         # 4) Lightbox ukazuje předmět s polohou
         detail = client.get(f"/api/media/{mid}").json()

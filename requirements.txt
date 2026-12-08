@@ -25,7 +25,7 @@ reverse_geocoder>=1.5.1
 tqdm>=4.66.0
 
 # AI Pipeline — SigLIP 2, YOLO11m, InsightFace (buffalo_l), RapidOCR, Clustering
-transformers>=4.51.0
+transformers>=4.57.0
 accelerate>=0.34.0
 safetensors>=0.4.3
 huggingface_hub>=0.25.0

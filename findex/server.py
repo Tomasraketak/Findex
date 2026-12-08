@@ -12,7 +12,9 @@ Poskytuje:
 
 from __future__ import annotations
 
+import logging
 import mimetypes
+import threading
 from contextlib import asynccontextmanager
 import os
 import subprocess
@@ -40,11 +42,34 @@ from findex.duplicates import (
 )
 from findex.env_check import get_gpu_vram_info
 from findex.faces import cluster_faces, suggest_person_merges
+from findex.ai_text import AiTextEngine
 from findex.custom_objects import CustomObjectEngine, CustomObjectError
-from findex.jobs import CustomObjectJobManager, IndexJobManager, JobBusyError
+from findex.hf_models import ModelUnavailableError
+from findex.jobs import AiTextJobManager, CustomObjectJobManager, IndexJobManager, JobBusyError
 from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
 from findex.search import SearchEngine, SearchQuery
 from findex.vectors import VectorStore
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_bbox(raw: Optional[str]) -> Optional[tuple]:
+    if not raw:
+        return None
+    try:
+        vals = [float(v) for v in raw.split(",")]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Neplatná oblast mapy.")
+    if len(vals) != 4 or not (-90 <= vals[0] <= 90 and -90 <= vals[2] <= 90):
+        raise HTTPException(status_code=400, detail="Neplatná oblast mapy.")
+    s, w, n, e = vals
+    # Při oddálení přes celý svět Leaflet vrací délky mimo ±180
+    if e - w >= 360:
+        w, e = -180.0, 180.0
+    else:
+        w = ((w + 180) % 360) - 180
+        e = ((e + 180) % 360) - 180
+    return (s, w, n, e)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -159,14 +184,31 @@ def create_app(
 
     custom_engine = CustomObjectEngine(cfg, db, visual_store, mock_ai=mock_ai)
     custom_jobs: CustomObjectJobManager
+    ai_engine = AiTextEngine(cfg, db, mock_ai=mock_ai)
+    ai_jobs: AiTextJobManager
+
+    def _start_ai_text() -> None:
+        try:
+            ai_jobs.start()
+        except Exception:
+            logger.debug("AI popisy nejde spustit", exc_info=True)
 
     def _after_indexing() -> None:
-        # Nové fotky a videa projít i na vlastní předměty
+        # Nové fotky a videa projít i na vlastní předměty, potom AI popisy a přepisy řeči
         try:
             if custom_engine.object_count() > 0:
                 custom_jobs.start()
+            else:
+                _start_ai_text()
         except Exception:
             pass
+
+    def _gpu_for_index_or_objects(other_running: bool, msg: str) -> Optional[str]:
+        """Indexace a hledání předmětů se vylučují; AI popisy jim grafickou kartu uvolní."""
+        if other_running:
+            return msg
+        ai_jobs.yield_gpu()
+        return None
 
     index_jobs = IndexJobManager(
         cfg,
@@ -175,21 +217,30 @@ def create_app(
         face_store,
         mock_ai=mock_ai,
         on_finished=_after_indexing,
-        blocker=lambda: "Právě se hledají vaše předměty — počkejte chvíli nebo hledání zastavte."
-        if custom_jobs.is_running
-        else None,
+        blocker=lambda: _gpu_for_index_or_objects(
+            custom_jobs.is_running, "Právě se hledají vaše předměty — počkejte chvíli nebo hledání zastavte."
+        ),
     )
     custom_jobs = CustomObjectJobManager(
         custom_engine,
-        blocker=lambda: "Právě běží indexace — vlastní předměty se prohledají automaticky po jejím dokončení."
-        if index_jobs.is_running
-        else None,
+        blocker=lambda: _gpu_for_index_or_objects(
+            index_jobs.is_running, "Právě běží indexace — vlastní předměty se prohledají automaticky po jejím dokončení."
+        ),
+        on_finished=_start_ai_text,
     )
+    ai_jobs = AiTextJobManager(ai_engine, busy=lambda: index_jobs.is_running or custom_jobs.is_running)
+    ai_jobs.paused_by_user = db.get_meta("ai_text_paused", "0") == "1"
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if not mock_ai and (cfg.enable_captions or cfg.enable_transcripts):
+            # Dopsat popisy k už zaindexovanému archivu — chvíli po startu, ať se UI načte hned
+            timer = threading.Timer(25.0, _start_ai_text)
+            timer.daemon = True
+            timer.start()
         yield
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
+        await run_in_threadpool(ai_jobs.shutdown)
         await run_in_threadpool(custom_jobs.shutdown)
         await run_in_threadpool(index_jobs.shutdown)
 
@@ -207,6 +258,8 @@ def create_app(
     app.state.index_jobs = index_jobs
     app.state.custom_engine = custom_engine
     app.state.custom_jobs = custom_jobs
+    app.state.ai_engine = ai_engine
+    app.state.ai_jobs = ai_jobs
 
     def _ensure_no_job() -> None:
         if index_jobs.is_running:
@@ -496,6 +549,7 @@ def create_app(
         person_ids: Optional[str] = Query(default=None, description="Čárkou oddělená ID osob"),
         custom_object_ids: Optional[str] = Query(default=None, description="Čárkou oddělená ID vlastních předmětů"),
         folder: Optional[str] = Query(default=None),
+        bbox: Optional[str] = Query(default=None, description="Oblast na mapě: jih,západ,sever,východ"),
         sort: str = Query(default="relevance"),
         limit: int = Query(default=60, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
@@ -522,11 +576,46 @@ def create_app(
             objects=obj_list,
             person_ids=pid_list,
             folder=folder or None,
+            bbox=_parse_bbox(bbox),
             sort=sort,
             limit=limit,
             offset=offset,
         )
         return search_engine.search(sq)
+
+    @app.get("/api/map/points")
+    def api_map_points(
+        q: str = Query(default=""),
+        mode: str = Query(default="all"),
+        media_type: str = Query(default="all"),
+        date_from: Optional[str] = Query(default=None),
+        date_to: Optional[str] = Query(default=None),
+        time_from: Optional[str] = Query(default=None),
+        time_to: Optional[str] = Query(default=None),
+        location: Optional[str] = Query(default=None),
+        camera: Optional[str] = Query(default=None),
+        objects: Optional[str] = Query(default=None),
+        person_ids: Optional[str] = Query(default=None),
+        custom_object_ids: Optional[str] = Query(default=None),
+        folder: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        """Všechna místa, kde vznikly fotky/videa odpovídající filtrům galerie."""
+        sq = SearchQuery(
+            q=q,
+            mode=mode,
+            media_type=media_type,
+            date_from=date_from or None,
+            date_to=date_to or None,
+            time_from=time_from or None,
+            time_to=time_to or None,
+            location=location or None,
+            camera=camera or None,
+            objects=[o.strip() for o in (objects or "").split(",") if o.strip()],
+            person_ids=[int(x) for x in (person_ids or "").split(",") if x.strip().isdigit()],
+            custom_object_ids=[int(x) for x in (custom_object_ids or "").split(",") if x.strip().isdigit()],
+            folder=folder or None,
+        )
+        return search_engine.map_points(sq)
 
     @app.get("/api/media/{media_id}")
     def api_media_detail(media_id: int) -> Dict[str, Any]:
@@ -537,7 +626,43 @@ def create_app(
         detail["hdd_connected"] = abs_path is not None
         detail["abs_path"] = str(abs_path) if abs_path is not None else None
         detail.update(custom_engine.media_annotations(media_id))
+        detail["ai"] = ai_engine.media_ai(media_id)
         return detail
+
+    @app.post("/api/media/{media_id}/describe")
+    def api_media_describe(media_id: int, force: bool = Query(default=False)) -> Dict[str, Any]:
+        """Popis / přepis hned teď (pro otevřenou fotku nebo video)."""
+        if not db.get_media_detail(media_id):
+            raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
+        if index_jobs.is_running or custom_jobs.is_running:
+            raise HTTPException(
+                status_code=409,
+                detail="Grafická karta je teď obsazená indexací nebo hledáním předmětů — popis se doplní automaticky potom.",
+            )
+        try:
+            return ai_engine.process_media(media_id, force=force)
+        except ModelUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+
+    @app.get("/api/ai-text/status")
+    def api_ai_text_status() -> Dict[str, Any]:
+        st = ai_jobs.status()
+        st["models"] = {"caption": ai_engine.caption_model_name, "asr": ai_engine.asr_model_name}
+        st["enabled"] = {"captions": bool(cfg.enable_captions), "transcripts": bool(cfg.enable_transcripts)}
+        return st
+
+    @app.post("/api/ai-text/start")
+    def api_ai_text_start() -> Dict[str, Any]:
+        db.set_meta("ai_text_paused", "0")
+        try:
+            return ai_jobs.start(user=True)
+        except JobBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.post("/api/ai-text/stop")
+    def api_ai_text_stop() -> Dict[str, Any]:
+        db.set_meta("ai_text_paused", "1")
+        return ai_jobs.stop(user=True)
 
     @app.get("/api/media/{media_id}/original")
     def api_media_original(media_id: int) -> FileResponse:

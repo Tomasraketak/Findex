@@ -62,6 +62,16 @@ class FindexConfig:
     face_det_threshold: float = 0.55
     face_min_size_px: int = 28
 
+    # Vlastní předměty: DINOv2 rozpozná konkrétní kus („moje raketa“), SigLIP 2 význam („raketa“)
+    custom_instance_model: str = "facebook/dinov2-base"
+    # AI popisy fotek a scén videa (vision-language model) + přepis řeči ve videích (Whisper)
+    caption_model: str = "Qwen/Qwen3-VL-2B-Instruct"
+    caption_language: str = "cs"
+    caption_max_video_scenes: int = 12
+    whisper_model: str = "openai/whisper-large-v3-turbo"
+    enable_captions: bool = True
+    enable_transcripts: bool = True
+
     enable_siglip: bool = True
     enable_objects: bool = True
     enable_faces: bool = True

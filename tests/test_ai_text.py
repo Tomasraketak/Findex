@@ -1,0 +1,130 @@
+"""AI popisy fotek a videí + přepis řeči: úloha na pozadí, detail média, hledání s časem ve videu."""
+
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from findex.config import FindexConfig
+from findex.db import FindexDB
+from findex.hf_models import clean_segments
+from findex.server import create_app
+
+from smoke_test import _create_test_video_mp4
+
+
+class FakeTranscriber:
+    model_id = "fake-whisper"
+    is_loaded = True
+
+    def load(self) -> None:
+        pass
+
+    def unload(self) -> None:
+        pass
+
+    def transcribe(self, path: str):
+        segs = [
+            {"start": 0.4, "end": 2.0, "text": "Tady startuje moje raketa."},
+            {"start": 3.5, "end": 5.0, "text": "A teď přistává na louce."},
+        ]
+        return {"segments": segs, "text": " ".join(s["text"] for s in segs), "has_audio": True, "language": "cs"}
+
+
+def _wait(client: TestClient, url: str, timeout: float = 120.0) -> dict:
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        st = client.get(url).json()
+        if not st["running"]:
+            return st
+        time.sleep(0.15)
+    raise AssertionError(f"{url} nedoběhlo")
+
+
+def _find(items, name):
+    return next(it for it in items if it["filename"] == name)
+
+
+def test_captions_transcripts_and_search():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        archive = tmp / "archive"
+        archive.mkdir()
+        Image.new("RGB", (640, 480), (200, 40, 40)).save(archive / "cervena.jpg")
+        Image.new("RGB", (640, 480), (40, 70, 200)).save(archive / "modra.jpg")
+        _create_test_video_mp4(archive / "vylet.mp4")
+
+        cfg = FindexConfig(archive_root=str(archive), data_dir=str(tmp / "data"), cpu_workers=2, enable_ocr=False)
+        app = create_app(cfg, mock_ai=True)
+        app.state.ai_engine._transcriber = FakeTranscriber()
+        client = TestClient(app)
+
+        client.post("/api/index/start", json={"with_post": False})
+        assert _wait(client, "/api/index/status")["stage"] == "done"
+
+        st = client.get("/api/ai-text/status").json()
+        # Po indexaci se úloha spustí sama (nebo už doběhla)
+        if st["running"] or st["totals"]["pending"]:
+            client.post("/api/ai-text/start")
+            st = _wait(client, "/api/ai-text/status")
+        assert st["totals"]["pending"] == 0, st
+
+        items = client.get("/api/search", params={"limit": 50}).json()["items"]
+        red = _find(items, "cervena.jpg")
+        vid = _find(items, "vylet.mp4")
+
+        d = client.get(f"/api/media/{red['id']}").json()
+        assert "červená" in d["ai"]["caption"] and d["ai"]["caption_done"]
+
+        dv = client.get(f"/api/media/{vid['id']}").json()["ai"]
+        assert dv["transcript_done"] and dv["has_audio"]
+        assert [s["text"] for s in dv["transcript"]][0].startswith("Tady startuje")
+        assert dv["scenes"], dv
+        assert dv["caption"].startswith("Video") and "raketa" in dv["caption"]
+
+        # Hledání v popisu (bez diakritiky i s ní)
+        res = client.get("/api/search", params={"q": "cervena", "limit": 50}).json()["items"]
+        hit = _find(res, "cervena.jpg")
+        assert "AI popis" in hit["match_reasons"]
+
+        # Hledání v mluveném slově skočí na správný čas videa
+        res = client.get("/api/search", params={"q": "přistává", "limit": 50}).json()["items"]
+        hv = _find(res, "vylet.mp4")
+        assert "Řeč ve videu" in hv["match_reasons"]
+        assert abs(hv["matched_segment"]["start_sec"] - 3.5) < 0.6, hv["matched_segment"]
+
+        # Ruční „popsat znovu“
+        again = client.post(f"/api/media/{red['id']}/describe", params={"force": True}).json()
+        assert again["caption_done"]
+
+        # Pozastavení uživatelem přežije restart (meta)
+        assert client.post("/api/ai-text/stop").json()["paused_by_user"] is True
+        assert app.state.db.get_meta("ai_text_paused") == "1"
+
+
+def test_whisper_cleanup_drops_hallucinations():
+    segs = [
+        {"start": 0.0, "end": 2.0, "text": " Ahoj, jak se máš?"},
+        {"start": 2.0, "end": 4.0, "text": "Titulky vytvořil JohnyX"},
+        {"start": 4.0, "end": 6.0, "text": "Ahoj, jak se máš?"},
+        {"start": 6.0, "end": 8.0, "text": "Jdeme na výlet."},
+    ]
+    out = clean_segments(segs, None)
+    assert [s["text"] for s in out] == ["Ahoj, jak se máš?", "Jdeme na výlet."]
+
+
+def test_old_database_gets_ai_text_column():
+    with tempfile.TemporaryDirectory() as t:
+        p = Path(t) / "findex.db"
+        con = sqlite3.connect(p)
+        con.execute("CREATE VIRTUAL TABLE media_fts USING fts5(media_id UNINDEXED, filename, ocr_text)")
+        con.commit()
+        con.close()
+        db = FindexDB(str(p))
+        cols = [r[1] for r in db._get_conn().execute("PRAGMA table_info(media_fts)")]
+        assert "ai_text" in cols
