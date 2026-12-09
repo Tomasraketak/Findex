@@ -725,6 +725,23 @@ class FindexDB:
                 tx.execute(f"DELETE FROM media_files WHERE id IN ({ph})", chunk)
         return {"deleted": len(ids), "thumbs": sorted(set(thumbs))}
 
+    def delete_media_by_path(self, source_id: int, rel_path: str) -> List[str]:
+        """Odebere z indexu jeden soubor (na disku nic nemaže). Vrátí jeho náhledy k úklidu."""
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT id, thumb_rel_path FROM media_files WHERE source_id = ? AND rel_path = ?", (int(source_id), rel_path)
+        ).fetchone()
+        if row is None:
+            return []
+        mid = int(row["id"])
+        thumbs = [str(row["thumb_rel_path"])] if row["thumb_rel_path"] else []
+        thumbs += [str(r[0]) for r in conn.execute(
+            "SELECT thumb_rel_path FROM video_frames WHERE media_id = ? AND thumb_rel_path IS NOT NULL", (mid,))]
+        with self.transaction() as tx:
+            tx.execute("DELETE FROM media_fts WHERE media_id = ?", (mid,))
+            tx.execute("DELETE FROM media_files WHERE id = ?", (mid,))
+        return sorted(set(thumbs))
+
     def upsert_media(self, record: Dict[str, Any], conn: Optional[sqlite3.Connection] = None) -> int:
         """
         Vloží nebo aktualizuje záznam v ``media_files``.

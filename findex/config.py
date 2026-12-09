@@ -126,6 +126,12 @@ class FindexConfig:
     host: str = "127.0.0.1"
     port: int = 8765
 
+    # Import z telefonu: naposledy zvolený cíl a nastavení
+    import_dest_root: str = ""
+    import_layout: str = "date"  # "date" (rok / rok-měsíc) | "phone" (složky jako v telefonu)
+    import_skip_duplicates: bool = True
+    import_index_after: bool = True
+
     # Nejvyšší id odebraného zdroje (aby se id nepoužilo znovu)
     retired_source_max: int = 0
 

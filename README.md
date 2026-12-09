@@ -104,6 +104,33 @@ findex check-env
   `daidalos zážeh` najde fotky z `rakety/daidalos/motor/zážeh 1/` (bez diakritiky i v jiném pádu, třeba „motoru“).
   Složky se předávají i AI popisům jako nápověda. V detailu fotky je cesta klikací — kliknutím na složku zobrazíte vše v ní.
 
+## 📱 Import z telefonu (kabelem)
+
+Tlačítko **Z telefonu** v horní liště (nebo *Importovat z telefonu…* v okně se složkami a disky).
+
+1. Připojte telefon kabelem a odemkněte ho. **Android:** v oznámení „Nabíjení přes USB“ zvolte **Přenos souborů**.
+   **iPhone:** potvrďte **Důvěřovat**.
+2. Findex telefon najde (Windows ho vidí stejně jako Průzkumník) — klikněte na úložiště, obvykle **Interní úložiště**.
+   Paměťovou kartu nebo telefon připojený jako disk vyberete stejně, případně přes *Vybrat složku ručně*.
+3. Findex projde celé úložiště a ukáže, kolik je v něm fotek a videí a v jakých složkách (Fotoaparát, WhatsApp,
+   Snímky obrazovky…). Vynechá miniatury, koš telefonu (`.trashed`) a data aplikací. Složky jde odškrtnout.
+4. Vyberte, **kam kopírovat** (složka na PC nebo na externím disku), a uspořádání: *podle data* (`2025/2025-08`) nebo
+   *složky jako v telefonu*.
+5. **Kopírovat.** Fotky a videa **v telefonu zůstanou** — Findex z telefonu jen čte, nic v něm nemaže ani nepřesouvá.
+   Soubor se v cílové složce objeví až celý zkopírovaný (nedokončené kopie zůstávají ve skryté dočasné složce).
+6. Jakmile se objeví **„Hotovo — telefon můžete odpojit“**, je hotovo. Nové soubory se samy zaindexují
+   (cílová složka se přidá jako zdroj, pokud ještě není).
+
+**Duplicity**
+- Se zapnutou volbou *Nekopírovat to, co už na cílovém disku je* (výchozí) se každý soubor porovná s **celým cílovým
+  diskem** — nejdřív velikost, pak obsah. Shodný soubor se nezkopíruje. Soubory, které už jednou z telefonu přišly,
+  Findex pozná podle historie importů a ani je z telefonu nepřenáší. Když je stejná fotka v telefonu dvakrát
+  (třeba ve Fotoaparátu i ve WhatsAppu), zůstane ta z Fotoaparátu.
+- Po kopírování Findex nové soubory ještě jednou porovná s celým diskem. Případné duplicity (např. když byla volba
+  vypnutá) jen **nabídne** — nic se nesmaže samo. Smazat jde vždy jen **novou kopii**; před smazáním se znovu ověří, že
+  původní soubor existuje a je stejný. Ve Windows jdou smazané soubory do Koše.
+- Přerušený import (odpojený kabel, zastavení) stačí spustit znovu — co už je zkopírované, se přeskočí.
+
 ## ✂️ Střih videa — hledání záběrů a export do Premiere / DaVinci
 
 - **Záběry z videí:** v Galerii přepněte nad výsledky na **Záběry z videí**. Místo celých souborů uvidíte
