@@ -1946,7 +1946,7 @@ class FindexDB:
             beats = None
         return {
             "path": str(path),
-            "name": str(path).replace("\\", "/").rsplit("/", 1)[-1],
+            "name": re.sub(r"^\d{3}_", "", str(path).replace("\\", "/").rsplit("/", 1)[-1]),
             "offset_sec": float(p["music_offset"] or 0.0),
             "volume": float(p["music_volume"]) if p["music_volume"] is not None else 1.0,
             "audio_mode": str(p["audio_mode"] or "music"),

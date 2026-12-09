@@ -185,7 +185,7 @@ def fit_clips_to_beats(
     beats = analysis.get("beats") or []
     if len(beats) < 2:
         raise ValueError("V hudbě se nepodařilo najít rytmus.")
-    period = float(np.median(np.diff(beats)))
+    period = float((beats[-1] - beats[0]) / (len(beats) - 1))  # průměr přes celou skladbu (přesnější než medián)
     cuts = _cut_points(analysis, unit, offset_sec)
     unit_len = period * (4 if unit == "bars" else 1)
     out: List[Tuple[int, float, float]] = []
