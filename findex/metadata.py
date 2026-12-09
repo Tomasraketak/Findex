@@ -136,6 +136,89 @@ def _normalize_exif_datetime(raw: str) -> Optional[str]:
     return None
 
 
+_TZ_RE = re.compile(r"(Z|[+-]\d{2}:?\d{2})\s*$")
+
+
+def parse_tz_offset_min(raw: Any) -> Optional[int]:
+    """„+02:00“ / „+0200“ / „Z“ → minuty od UTC (``None``, když chybí nebo je nesmyslný)."""
+    text = _clean_str(raw)
+    if not text:
+        return None
+    m = _TZ_RE.search(text)
+    if not m:
+        return None
+    tz = m.group(1)
+    if tz == "Z":
+        return 0
+    sign = -1 if tz[0] == "-" else 1
+    digits = tz[1:].replace(":", "")
+    try:
+        mins = sign * (int(digits[:2]) * 60 + int(digits[2:4]))
+    except ValueError:
+        return None
+    return mins if -14 * 60 <= mins <= 14 * 60 else None
+
+
+def local_tz_offset_min(naive_local: str) -> Optional[int]:
+    """Posun místního času tohoto počítače od UTC v daný okamžik (zohlední letní čas)."""
+    try:
+        d = datetime.datetime.fromisoformat(str(naive_local).replace("T", " ")[:19])
+        off = d.astimezone().utcoffset()
+        return int(off.total_seconds() // 60) if off is not None else None
+    except Exception:
+        return None
+
+
+# Telefony zapisují do MP4 ``creation_time`` v UTC (podle normy); fotoaparáty často místní čas bez zóny
+_PHONE_MAKES = ("apple", "samsung", "google", "xiaomi", "redmi", "poco", "huawei", "honor", "oneplus", "oppo",
+                "vivo", "realme", "motorola", "nokia", "sony mobile", "nothing", "fairphone", "asus", "lg")
+
+
+def video_local_time(tags: Dict[str, str], filename: str) -> Tuple[Optional[str], Optional[int]]:
+    """
+    Místní čas pořízení videa a posun od UTC v minutách.
+
+    * iPhone: ``com.apple.quicktime.creationdate`` je místní čas i se zónou — má přednost.
+    * Android a ostatní telefony: ``creation_time`` je v UTC → převod na místní čas počítače.
+    * Fotoaparáty: ``creation_time`` bývá místní čas označený jako UTC → nechá se, jak je.
+    Pokud název souboru (např. VID_20240715_143022) nese čas posunutý přesně o celé hodiny,
+    použije se ten (telefon jej pojmenoval v místním čase).
+    """
+    apple = tags.get("com.apple.quicktime.creationdate")
+    if apple:
+        parsed = _normalize_exif_datetime(apple)
+        if parsed:
+            return parsed, parse_tz_offset_min(apple)
+    creation = tags.get("creation_time") or ""
+    parsed = _normalize_exif_datetime(creation) if creation else None
+    if not parsed:
+        return None, None
+    make = (tags.get("com.apple.quicktime.make") or tags.get("make") or tags.get("com.android.manufacturer") or "").lower()
+    is_phone = any(k.startswith("com.android.") for k in tags) or any(b in make for b in _PHONE_MAKES)
+    tz_given = parse_tz_offset_min(creation)
+    if is_phone and tz_given == 0:
+        try:
+            utc = datetime.datetime.fromisoformat(parsed).replace(tzinfo=datetime.timezone.utc)
+            local = utc.astimezone()
+            parsed = local.strftime("%Y-%m-%d %H:%M:%S")
+            off = local.utcoffset()
+            tz_given = int(off.total_seconds() // 60) if off is not None else None
+        except Exception:
+            pass
+    elif not is_phone:
+        tz_given = None  # „Z“ u fotoaparátu nic neznamená
+    fn = parse_date_from_filename(filename)
+    if fn and not fn.endswith("00:00:00"):
+        try:
+            diff = (datetime.datetime.fromisoformat(fn) - datetime.datetime.fromisoformat(parsed)).total_seconds()
+            hours = round(diff / 3600.0)
+            if hours != 0 and abs(hours) <= 14 and abs(diff - hours * 3600) <= 90:
+                return fn, (tz_given + hours * 60) if tz_given is not None else None
+        except Exception:
+            pass
+    return parsed, tz_given
+
+
 def parse_date_from_filename(filename: str) -> Optional[str]:
     stem = Path(filename).stem
     for pat in _FILENAME_DATE_PATTERNS:
@@ -271,6 +354,7 @@ def extract_photo_metadata(
     taken_at_source: str = "mtime"
     gps_lat: Optional[float] = None
     gps_lon: Optional[float] = None
+    tz_offset_min: Optional[int] = None
 
     try:
         exif = img.getexif()
@@ -293,6 +377,11 @@ def extract_photo_metadata(
             if chosen_dt:
                 taken_at = chosen_dt
                 taken_at_source = "exif"
+            # Časové pásmo (OffsetTimeOriginal / OffsetTimeDigitized / OffsetTime) — hlavně telefony
+            for tag in (36881, 36882, 36880):
+                tz_offset_min = parse_tz_offset_min(exif_ifd.get(tag))
+                if tz_offset_min is not None:
+                    break
 
             # Technické údaje pro Lightbox
             fnum = _safe_float(exif_ifd.get(33437))
@@ -328,8 +417,11 @@ def extract_photo_metadata(
                 lon_ref = _clean_str(gps_ifd.get(3, "E")) or "E"
                 gps_lat = _dms_to_decimal(gps_ifd.get(2), lat_ref)
                 gps_lon = _dms_to_decimal(gps_ifd.get(4), lon_ref)
+                if tz_offset_min is None and chosen_dt:
+                    tz_offset_min = _tz_from_gps_time(gps_ifd, chosen_dt)
     except Exception:
         pass
+    gps_lat, gps_lon = valid_gps(gps_lat, gps_lon)
 
     if not taken_at:
         fn_dt = parse_date_from_filename(filename)
@@ -355,12 +447,52 @@ def extract_photo_metadata(
         "camera_model": full_model or None,
         "gps_lat": gps_lat,
         "gps_lon": gps_lon,
+        "gps_source": "exif" if gps_lat is not None else None,
+        "tz_offset_min": tz_offset_min,
         "city": loc.get("city") or None,
         "admin1": loc.get("admin1") or None,
         "country_code": loc.get("country_code") or None,
         "country": loc.get("country") or None,
         "exif_json": exif_summary,
     }
+
+
+def valid_gps(lat: Optional[float], lon: Optional[float]) -> Tuple[Optional[float], Optional[float]]:
+    """Zahodí nesmyslné souřadnice (mimo rozsah, NaN, „0,0“ které píší přístroje bez GPS fixu)."""
+    if lat is None or lon is None:
+        return None, None
+    try:
+        lat_f, lon_f = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return None, None
+    if not (math.isfinite(lat_f) and math.isfinite(lon_f)):
+        return None, None
+    if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
+        return None, None
+    if abs(lat_f) < 1e-6 and abs(lon_f) < 1e-6:
+        return None, None
+    return round(lat_f, 6), round(lon_f, 6)
+
+
+def _tz_from_gps_time(gps_ifd: Dict[Any, Any], local_dt: str) -> Optional[int]:
+    """Posun od UTC z rozdílu EXIF času a GPS času (GPSDateStamp + GPSTimeStamp jsou v UTC)."""
+    try:
+        date_s = _clean_str(gps_ifd.get(29))
+        ts = gps_ifd.get(7)
+        if not date_s or not isinstance(ts, (tuple, list)) or len(ts) < 3:
+            return None
+        h, m, sec = (_safe_float(x) for x in ts[:3])
+        if h is None or m is None or sec is None:
+            return None
+        d = datetime.datetime.strptime(date_s.replace("-", ":")[:10], "%Y:%m:%d")
+        utc = d + datetime.timedelta(hours=h, minutes=m, seconds=sec)
+        diff = (datetime.datetime.fromisoformat(local_dt) - utc).total_seconds() / 60.0
+        q = int(round(diff / 15.0)) * 15  # časová pásma jsou po čtvrthodinách
+        if abs(diff - q) <= 3 and -14 * 60 <= q <= 14 * 60:
+            return q
+    except Exception:
+        return None
+    return None
 
 
 def _parse_iso6709_location(loc_str: str) -> Tuple[Optional[float], Optional[float]]:
@@ -403,6 +535,7 @@ def extract_video_metadata(
     camera_model: str = ""
     gps_lat: Optional[float] = None
     gps_lon: Optional[float] = None
+    tz_offset_min: Optional[int] = None
     exif_summary: Dict[str, Any] = {}
 
     ffprobe_exe = find_ffprobe_executable()
@@ -459,12 +592,10 @@ def extract_video_metadata(
                     elif stream.get("codec_type") == "audio" and "audio_codec" not in exif_summary:
                         exif_summary["audio_codec"] = str(stream.get("codec_name") or "")
 
-                creation = tags.get("creation_time") or tags.get("com.apple.quicktime.creationdate")
-                if creation:
-                    parsed = _normalize_exif_datetime(creation)
-                    if parsed:
-                        taken_at = parsed
-                        taken_at_source = "video_meta"
+                parsed, tz_offset_min = video_local_time(tags, filename)
+                if parsed:
+                    taken_at = parsed
+                    taken_at_source = "video_meta"
 
                 camera_make = tags.get("com.apple.quicktime.make", "") or tags.get("make", "")
                 camera_model = tags.get("com.apple.quicktime.model", "") or tags.get("model", "")
@@ -489,12 +620,10 @@ def extract_video_metadata(
                 if container.duration:
                     duration_sec = round(float(container.duration) / float(av.time_base), 3)
                 meta = {str(k).lower(): str(v) for k, v in (container.metadata or {}).items()}
-                creation = meta.get("creation_time") or meta.get("com.apple.quicktime.creationdate")
-                if creation:
-                    parsed = _normalize_exif_datetime(creation)
-                    if parsed:
-                        taken_at = parsed
-                        taken_at_source = "video_meta"
+                parsed, tz_offset_min = video_local_time(meta, filename)
+                if parsed:
+                    taken_at = parsed
+                    taken_at_source = "video_meta"
                 camera_make = meta.get("com.apple.quicktime.make", "")
                 camera_model = meta.get("com.apple.quicktime.model", "")
                 loc_tag = meta.get("location") or meta.get("com.apple.quicktime.location.iso6709") or ""
@@ -567,6 +696,7 @@ def extract_video_metadata(
     if fps:
         exif_summary["fps"] = fps
 
+    gps_lat, gps_lon = valid_gps(gps_lat, gps_lon)
     loc = geo.lookup(gps_lat, gps_lon) if (gps_lat is not None and gps_lon is not None) else {}
 
     return {
@@ -580,6 +710,8 @@ def extract_video_metadata(
         "camera_model": full_model or None,
         "gps_lat": gps_lat,
         "gps_lon": gps_lon,
+        "gps_source": "exif" if gps_lat is not None else None,
+        "tz_offset_min": tz_offset_min,
         "city": loc.get("city") or None,
         "admin1": loc.get("admin1") or None,
         "country_code": loc.get("country_code") or None,

@@ -52,6 +52,7 @@ from findex import storyboard
 from findex.hf_models import ModelUnavailableError
 from findex.jobs import AiTextJobManager, AnalysisJobManager, CustomObjectJobManager, IndexJobManager, JobBusyError
 from findex import events as events_mod
+from findex import geo as geo_mod
 from findex import music as music_mod
 from findex import subtitles as subs_mod
 from findex.analysis import SHOT_TYPES, SOUND_LABELS, ShotAnalyzer, flag_counts
@@ -122,6 +123,12 @@ class _NoCacheStatic(StaticFiles):
         resp = super().file_response(*args, **kwargs)
         resp.headers["Cache-Control"] = "no-cache"
         return resp
+
+
+class LocationSet(BaseModel):
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    scope: str = "single"  # single | folder | event | day
 
 
 class ArchiveConfigUpdate(BaseModel):
@@ -420,6 +427,11 @@ def create_app(
 
     def _after_indexing() -> None:
         _rebuild_events()
+        # Poloha: dohledat v souborech vedle fotek a dopočítat podle času (jen procesor, krátké)
+        try:
+            geo_jobs.start()
+        except Exception:
+            logger.debug("Dohledání polohy nejde spustit", exc_info=True)
         # Nové fotky a videa projít i na vlastní předměty, potom AI popisy a přepisy řeči
         try:
             if custom_engine.object_count() > 0:
@@ -458,6 +470,8 @@ def create_app(
     ai_jobs = AiTextJobManager(ai_engine, busy=lambda: index_jobs.is_running or custom_jobs.is_running,
                                on_finished=_start_analysis)
     analysis_jobs = AnalysisJobManager(analyzer, busy=lambda: index_jobs.is_running or custom_jobs.is_running)
+    geo_jobs = geo_mod.GeoJobManager(cfg, db, get_vectors=visual_store.get_vectors,
+                                     on_finished=lambda _res: _rebuild_events())
     cut_job = ClipExportJob(cfg)
     preview_job = storyboard.PreviewJob(cfg)
 
@@ -575,7 +589,13 @@ def create_app(
                 except Exception:
                     logger.debug("Pročištění přepisů selhalo", exc_info=True)
             threading.Thread(target=_clean_old_transcripts, name="findex-clean-transcripts", daemon=True).start()
+        if not mock_ai:
+            # Dohledat polohu u už zaindexovaného archivu (nové zdroje polohy, oprava času videí z telefonu)
+            geo_timer = threading.Timer(20.0, lambda: geo_jobs.start())
+            geo_timer.daemon = True
+            geo_timer.start()
         yield
+        await run_in_threadpool(geo_jobs.shutdown)
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
         await run_in_threadpool(phone_job.shutdown)
         await run_in_threadpool(preview_job.shutdown)
@@ -603,6 +623,7 @@ def create_app(
     app.state.ai_jobs = ai_jobs
     app.state.analyzer = analyzer
     app.state.analysis_jobs = analysis_jobs
+    app.state.geo_jobs = geo_jobs
     app.state.preview_job = preview_job
     app.state.phone_job = phone_job
 
@@ -637,7 +658,7 @@ def create_app(
         from findex import gpu_runtime
 
         def _stop_jobs() -> None:
-            for job in (analysis_jobs, ai_jobs, custom_jobs, index_jobs):
+            for job in (geo_jobs, analysis_jobs, ai_jobs, custom_jobs, index_jobs):
                 try:
                     job.shutdown(timeout=4.0)
                 except Exception:
@@ -1870,6 +1891,63 @@ def create_app(
             collection_id=collection_id,
         )
         return search_engine.map_points(sq)
+
+    # --- Poloha ---
+
+    @app.get("/api/geo/status")
+    def api_geo_status() -> Dict[str, Any]:
+        return geo_jobs.status()
+
+    @app.post("/api/geo/run")
+    def api_geo_run() -> Dict[str, Any]:
+        return geo_jobs.start()
+
+    @app.post("/api/geo/stop")
+    def api_geo_stop() -> Dict[str, Any]:
+        return geo_jobs.stop()
+
+    @app.post("/api/geo/tracks")
+    async def api_geo_track_upload(file: UploadFile = File(...)) -> Dict[str, Any]:
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Soubor je prázdný.")
+        try:
+            info = await run_in_threadpool(geo_mod.import_track, db, file.filename or "trasa", raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:  # noqa: BLE001 — poškozený soubor
+            raise HTTPException(status_code=400, detail=f"Trasu nejde načíst: {exc}")
+        geo_jobs.start(probe=False)
+        return {"track": info, "status": geo_jobs.status()}
+
+    @app.delete("/api/geo/tracks/{track_id}")
+    def api_geo_track_delete(track_id: int) -> Dict[str, Any]:
+        if not geo_mod.delete_track(db, track_id):
+            raise HTTPException(status_code=404, detail="Trasa nenalezena.")
+        geo_jobs.start(probe=False)
+        return geo_jobs.status()
+
+    @app.get("/api/media/{media_id}/location-scopes")
+    def api_media_location_scopes(media_id: int) -> Dict[str, Any]:
+        """Kolik souborů by dostalo stejnou polohu (jen tento / složka / akce / den stejným přístrojem)."""
+        try:
+            return {s: len(geo_mod.scope_media_ids(db, media_id, s)) for s in ("single", "folder", "event", "day")}
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
+
+    @app.post("/api/media/{media_id}/location")
+    def api_media_set_location(media_id: int, body: LocationSet) -> Dict[str, Any]:
+        """Ruční poloha (lat/lon), nebo smazání ruční polohy (lat = null)."""
+        try:
+            ids = geo_mod.scope_media_ids(db, media_id, body.scope)
+            n = geo_mod.set_manual_location(db, ids, body.lat, body.lon)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        geo_jobs.start(probe=False)  # ruční poloha je nový pevný bod pro odhad okolních záběrů
+        threading.Thread(target=_rebuild_events, name="findex-events", daemon=True).start()
+        return {"updated": n, "media": db.get_media_detail(media_id)}
 
     @app.get("/api/media/{media_id}")
     def api_media_detail(media_id: int) -> Dict[str, Any]:

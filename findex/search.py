@@ -539,26 +539,32 @@ class SearchEngine:
             ids, _ = self._filter_candidate_media_ids(sq)
         points: List[List[Any]] = []
         total_gps = 0
+        approx = 0
         for i in range(0, len(ids), 900):
             chunk = ids[i : i + 900]
             ph = ",".join("?" for _ in chunk)
             for r in conn.execute(
                 f"""
-                SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path
+                SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path, gps_source, gps_accuracy_m
                 FROM media_files WHERE id IN ({ph}) AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL
                   AND NOT (gps_lat = 0 AND gps_lon = 0)
                 """,
                 chunk,
             ):
                 total_gps += 1
+                # Odvozená poloha (podle času / trasy / oblasti) → přesnost v metrech, jinak 0
+                est = r["gps_source"] in ("nearby", "area", "track")
+                if est:
+                    approx += 1
                 if len(points) < max_points:
                     points.append(
                         [int(r["id"]), round(float(r["gps_lat"]), 6), round(float(r["gps_lon"]), 6),
-                         "v" if r["media_type"] == "video" else "p", (r["taken_at"] or "")[:10], r["thumb_rel_path"]]
+                         "v" if r["media_type"] == "video" else "p", (r["taken_at"] or "")[:10], r["thumb_rel_path"],
+                         int(r["gps_accuracy_m"] or 1) if est else 0]
                     )
         points.sort(key=lambda p: p[4] or "", reverse=True)
         return {"points": points, "total": total_gps, "without_gps": max(0, len(ids) - total_gps),
-                "fields": ["id", "lat", "lon", "type", "date", "thumb"]}
+                "approx": approx, "fields": ["id", "lat", "lon", "type", "date", "thumb", "approx_m"]}
 
     def _path_boost(
         self,
