@@ -443,3 +443,56 @@ def test_whisper_cleanup_kills_intra_segment_loops_and_cleans_db(tmp_path):
 
 
 
+
+
+def test_missing_originals_do_not_block_background_queues():
+    """Soubory, jejichž originál zmizel z disku, nesmí zablokovat frontu AI popisů ani analýzy záběrů.
+
+    Dřív smyčka brala pořád prvních 100 (resp. 64) čekajících; když všechny zůstaly čekat (originál
+    chybí), úloha po pár sekundách skončila „Hotovo“ a zbytek archivu se nikdy nezpracoval.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        archive = tmp / "archive"
+        archive.mkdir()
+        Image.new("RGB", (320, 240), (200, 40, 40)).save(archive / "cervena.jpg")
+        _create_test_video_mp4(archive / "vylet.mp4")
+
+        cfg = FindexConfig(archive_root=str(archive), data_dir=str(tmp / "data"), cpu_workers=2, enable_ocr=False)
+        app = create_app(cfg, mock_ai=True)
+        app.state.ai_engine._transcriber = FakeTranscriber()
+        client = TestClient(app)
+        client.post("/api/ai-text/stop")
+        client.post("/api/analysis/stop")
+
+        client.post("/api/index/start", json={"with_post": False})
+        assert _wait(client, "/api/index/status")["stage"] == "done"
+
+        db = app.state.ai_engine.db
+        conn = db._get_conn()
+        video = dict(conn.execute("SELECT * FROM media_files WHERE media_type = 'video'").fetchone())
+        cols = [k for k in video if k != "id"]
+        ghosts = 150  # víc než jedna dávka obou front, a seřazené před skutečnými soubory
+        with db.transaction() as tx:
+            for i in range(ghosts):
+                r = dict(video, rel_path=f"zmizelo/v{i}.mp4", filename=f"v{i}.mp4", taken_at="2099-01-01T00:00:00")
+                tx.execute(
+                    f"INSERT INTO media_files({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                    [r[k] for k in cols],
+                )
+
+        st = client.post("/api/ai-text/start").json()
+        st = _wait(client, "/api/ai-text/status")
+        assert st["stage"] == "done", st
+        assert st["result"]["skipped"] == ghosts, st["result"]
+        assert st["totals"]["pending"] == ghosts, st["totals"]
+        red_id = conn.execute("SELECT id FROM media_files WHERE filename = 'cervena.jpg'").fetchone()[0]
+        assert app.state.ai_engine.media_ai(red_id)["caption_done"]
+        assert app.state.ai_engine.media_ai(video["id"])["transcript_done"]
+
+        client.post("/api/analysis/start")
+        st = _wait(client, "/api/analysis/status")
+        assert st["stage"] == "done", st
+        assert st["result"]["skipped"] == ghosts, st["result"]
+        assert st["totals"]["analyzed"] >= 2, st["totals"]
+        assert st["totals"]["pending"] == ghosts, st["totals"]

@@ -518,9 +518,19 @@ def extract_audio(path: str, max_seconds: Optional[float] = None) -> Optional[np
     except Exception:
         logger.debug("FFmpeg: zvuk nejde načíst", exc_info=True)
         return None
-    if not res.stdout:
+    return pcm_f32le_to_array(res.stdout)
+
+
+def pcm_f32le_to_array(raw: Optional[bytes]) -> Optional[np.ndarray]:
+    """Surový výstup FFmpegu (f32le) → pole. Useknutý konec (poškozené video) se ořízne na celé vzorky."""
+    if not raw:
         return None
-    return np.frombuffer(res.stdout, dtype=np.float32).copy()
+    usable = len(raw) - (len(raw) % 4)
+    if usable <= 0:
+        return None
+    audio = np.frombuffer(raw[:usable], dtype=np.float32).copy()
+    np.nan_to_num(audio, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    return audio
 
 
 def speech_activity(audio: np.ndarray, win_sec: float = 0.5) -> np.ndarray:
@@ -648,10 +658,14 @@ class SpeechTranscriber:
         lang = getattr(self.config, "whisper_language", None)
         if lang:
             base_gen["language"] = str(lang).strip()
-        # Ochrana proti zacyklení a halucinacím Whisperu na hudbě/šumu (s fallbackem pro starší transformers)
+        # Ochrana proti zacyklení a halucinacím Whisperu na hudbě/šumu (s fallbackem pro starší transformers).
+        # ``temperature`` musí být zadaná: bez ní novější transformers s prahy (logprob/compression) spadnou
+        # až PO celém průchodu modelem („'>' not supported … NoneType“) a video se přepisovalo dvakrát.
+        # Seznam teplot (fallback) v pipeline s ``chunk_length_s`` nefunguje, proto jen 0.0.
         gen_candidates = [
             {
                 **base_gen,
+                "temperature": 0.0,
                 "condition_on_prev_tokens": False,
                 "compression_ratio_threshold": 1.6,
                 "logprob_threshold": -1.0,

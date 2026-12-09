@@ -374,9 +374,9 @@ def decode_audio(path: str, sr: int = AUDIO_SR) -> Optional[np.ndarray]:
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3600, **_bg_popen_kwargs())
     except Exception:
         return None
-    if not res.stdout:
-        return None
-    return np.frombuffer(res.stdout, dtype=np.float32).copy()
+    from findex.hf_models import pcm_f32le_to_array
+
+    return pcm_f32le_to_array(res.stdout)
 
 
 def loudness_db(x: np.ndarray) -> float:
@@ -606,7 +606,8 @@ class ShotAnalyzer:
             "video_sec": float(r["video_sec"] or 0.0),
         }
 
-    def pending_ids(self, limit: int = 100) -> List[int]:
+    def pending_ids(self, limit: Optional[int] = 100) -> List[int]:
+        """ID čekajících souborů (videa první); ``limit=None`` = všechny."""
         if not self.config.enable_shot_analysis:
             return []
         rows = self.db._get_conn().execute(
@@ -615,7 +616,7 @@ class ShotAnalyzer:
             WHERE {self._pending_where()}
             ORDER BY (m.media_type = 'video') DESC, COALESCE(m.taken_at, '') DESC, m.id DESC LIMIT ?
             """,
-            (ANALYSIS_VERSION, int(limit)),
+            (ANALYSIS_VERSION, -1 if limit is None else int(limit)),
         ).fetchall()
         return [int(r["id"]) for r in rows]
 
@@ -999,6 +1000,7 @@ class ShotAnalyzer:
         want_audio = bool(self.config.enable_audio_tags)
 
         done = failed = skipped = 0
+        last_error: Optional[str] = None
         photos_done = videos_done = 0
         video_work_done = 0.0
         # Reálný (wall-clock) čas paralelního průchodu — měří skutečnou rychlost všech CPU vláken dohromady
@@ -1057,7 +1059,9 @@ class ShotAnalyzer:
         try:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="findex-analysis") as pool:
                 while not stop_event.is_set():
-                    batch_ids = [i for i in self.pending_ids(64) if i not in seen]
+                    # Vždy celá fronta bez už zkusených souborů: co nejde zpracovat (chybí originál, chyba),
+                    # zůstává čekat na příští běh, ale nesmí zablokovat zbytek fronty.
+                    batch_ids = [i for i in self.pending_ids(None) if i not in seen][:64]
                     if not batch_ids:
                         break
                     for i in batch_ids:
@@ -1075,7 +1079,10 @@ class ShotAnalyzer:
                         while queue_idx < len(rows) and len(in_flight) < workers and not stop_event.is_set():
                             r = rows[queue_idx]
                             queue_idx += 1
-                            abs_path = resolve_media_abs_path(self.config, str(r["rel_path"]), r["source_id"])
+                            try:
+                                abs_path = resolve_media_abs_path(self.config, str(r["rel_path"]), r["source_id"])
+                            except (OSError, ValueError):
+                                abs_path = None
                             if abs_path is None:
                                 skipped += 1
                                 done += 1
@@ -1118,8 +1125,10 @@ class ShotAnalyzer:
                                     continue
                                 if res.get("error"):
                                     failed += 1
-                            except Exception:
+                                    last_error = f"{r['filename']}: {res['error']}"[:300]
+                            except Exception as exc:  # noqa: BLE001 — soubor zůstane ve frontě na příští běh
                                 failed += 1
+                                last_error = f"{r['filename']}: {exc}"[:300]
                                 logger.exception("Analýza %s selhala", r["id"])
                             now_m = time.monotonic()
                             done += 1
@@ -1153,7 +1162,7 @@ class ShotAnalyzer:
         finally:
             self.release_vram()
         return {"processed": done, "failed": failed, "skipped": skipped, "interrupted": stop_event.is_set(),
-                "audio_error": self._audio_failed}
+                "last_error": last_error, "audio_error": self._audio_failed}
 
 
 def flag_counts(db: FindexDB) -> Dict[str, int]:
