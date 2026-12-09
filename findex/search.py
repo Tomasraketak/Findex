@@ -19,6 +19,15 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from findex.coco_cz import match_query_to_coco_labels, strip_diacritics
+from findex.analysis import (
+    UNUSABLE_SQL,
+    media_quality_map,
+    range_summary,
+    seconds_map,
+    segment_hits_as_timestamps,
+    sound_hits_by_label,
+    sound_labels_in,
+)
 from findex.config import FindexConfig
 from findex.db import ACTIVE_MATCH_SQL, FindexDB, build_safe_fts_query, format_bytes_human, format_time_mmss
 from findex.vectors import VectorStore
@@ -59,6 +68,12 @@ class SearchQuery:
     min_resolution: Optional[int] = None   # delší strana v px (1920 = Full HD, 3840 = 4K)
     min_fps: Optional[float] = None        # 50+ = zpomalené záběry
     view: str = "files"                    # "files" | "shots" (jednotlivé záběry z videí)
+    # --- Analýza záběrů, akce a kolekce ---
+    usable_only: bool = False              # skrýt rozmazané / roztřesené / nekvalitní záběry
+    sound: str = ""                        # jen videa s tímto zvukem („potlesk“, „motor“, volný popis)
+    shot_type: Optional[str] = None        # detail | blízký záběr | polocelek | celek | letecký (dron)
+    event_id: Optional[int] = None         # jen z jedné akce (výlet, oslava…)
+    collection_id: Optional[int] = None    # jen z jedné kolekce (oblíbené, B-roll…)
 
 
 # Kolik přidat před a za nalezený úsek (1FPS vzorky → skutečný záběr je o kousek delší)
@@ -92,6 +107,7 @@ def make_shot(seg: Dict[str, Any], duration: Optional[float]) -> Dict[str, Any]:
         "score": seg.get("score", 0.0),
         "frame_count": seg.get("frame_count", 1),
         "whole": bool(seg.get("whole")),
+        "highlight": seg.get("highlight"),
     }
 
 
@@ -194,6 +210,8 @@ class SearchEngine:
         self._vision: Optional[VisionPipeline] = None
         self._vision_lock = threading.Lock()
         self._text_cache: Dict[str, np.ndarray] = {}
+        # Hledání podle zvuku (CLAP) — nastaví server, když je k dispozici analýza záběrů
+        self.sound_search: Optional[Any] = None
 
     def _get_vision(self) -> VisionPipeline:
         if self._vision is None:
@@ -363,15 +381,41 @@ class SearchEngine:
             )
             params.append(coid)
 
+        if sq.usable_only:
+            clauses.append(f"NOT {UNUSABLE_SQL}")
+        if sq.shot_type:
+            clauses.append("EXISTS (SELECT 1 FROM media_analysis sa WHERE sa.media_id = m.id AND sa.shot_type = ?)")
+            params.append(sq.shot_type.strip())
+        if sq.event_id:
+            clauses.append("m.id IN (SELECT media_id FROM event_media WHERE event_id = ?)")
+            params.append(int(sq.event_id))
+        if sq.collection_id:
+            clauses.append("m.id IN (SELECT media_id FROM collection_items WHERE collection_id = ?)")
+            params.append(int(sq.collection_id))
+
         where_sql = " AND ".join(clauses)
         rows = conn.execute(
             f"SELECT m.id FROM media_files m WHERE {where_sql}", tuple(params)
         ).fetchall()
         media_ids = [int(r["id"]) for r in rows]
 
+        filter_video_hits: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        if media_ids and sq.collection_id:
+            # Uložené úseky z kolekce = rovnou záběry
+            allowed = set(media_ids)
+            for cr in conn.execute(
+                "SELECT media_id, in_sec, out_sec FROM collection_items WHERE collection_id = ? AND in_sec IS NOT NULL",
+                (int(sq.collection_id),),
+            ).fetchall():
+                if int(cr["media_id"]) in allowed:
+                    end = float(cr["out_sec"]) if cr["out_sec"] is not None else float(cr["in_sec"]) + 3.0
+                    filter_video_hits[int(cr["media_id"])].extend(segment_hits_as_timestamps(
+                        [{"start_sec": float(cr["in_sec"]) + SHOT_PAD_BEFORE,
+                          "end_sec": max(float(cr["in_sec"]) + SHOT_PAD_BEFORE + 0.5, end - SHOT_PAD_AFTER + 1.0),
+                          "score": 1.0}]))
+
         # Pokud uživatel filtruje podle osoby nebo objektu a neexistuje sémantický dotaz,
         # posbírat 1FPS časové výskyty videí pro zobrazení přesného časového úseku!
-        filter_video_hits: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
         if media_ids and clean_coids:
             for mid, hits in self._custom_object_video_hits(clean_coids, set(media_ids)).items():
                 filter_video_hits[mid].extend(hits)
@@ -645,6 +689,21 @@ class SearchEngine:
         video_hits: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
         visual_active = False
 
+        # --- Zvuk jako filtr („jen videa, kde je slyšet potlesk / motor“) ---
+        sound_text = (sq.sound or "").strip()
+        sound_filter: Optional[Dict[int, List[Dict[str, Any]]]] = None
+        if sound_text:
+            sound_filter, why = self._sound_hits(sound_text, cand_set)
+            if not sound_filter:
+                return {"total": 0, "limit": sq.limit, "offset": sq.offset, "mode": mode, "query": query_text,
+                        "visual_active": False, "view": sq.view, "items": []}
+            candidate_ids = [m for m in candidate_ids if m in sound_filter]
+            cand_set = set(candidate_ids)
+            for mid, segs in sound_filter.items():
+                filter_video_hits[mid] = segment_hits_as_timestamps(segs) + [
+                    h for h in filter_video_hits.get(mid, [])]
+                match_reasons[mid].add(f"Zvuk: {why}")
+
         if not query_text:
             # Procházení bez textového dotazu (čisté filtry + třídění)
             for mid in candidate_ids:
@@ -852,6 +911,21 @@ class SearchEngine:
             if mode == "all":
                 self._path_boost(conn, query_text, cand_set, scores, match_reasons)
 
+            # --- 5. Rozpoznané zvuky („potlesk“, „smích“, „motor“) ---
+            if mode == "all":
+                labels = sound_labels_in(query_text)
+                if labels:
+                    for mid, segs in sound_hits_by_label(conn, labels, cand_set).items():
+                        scores[mid] = max(scores.get(mid, 0.0), 0.75)
+                        match_reasons[mid].add("Zvuk: " + ", ".join(sorted({s["label"] for s in segs})))
+                        video_hits[mid].extend(segment_hits_as_timestamps(segs))
+
+            if sound_filter is not None:
+                # dotaz + zvuk: jen videa, kde je zvuk slyšet; časy zvuku mají přednost
+                scores = {m: v for m, v in scores.items() if m in sound_filter}
+                for mid in scores:
+                    video_hits[mid] = list(filter_video_hits.get(mid) or video_hits.get(mid) or [])
+
             # Přidat i filtrační video hity, pokud video už bylo nalezeno dotazem
             for mid, hits in filter_video_hits.items():
                 if mid in scores and not video_hits.get(mid):
@@ -869,6 +943,24 @@ class SearchEngine:
                 "items": [],
             }
         return self._build_results(sq, conn, scores, match_reasons, video_hits, mode, query_text, visual_active)
+
+    @staticmethod
+    def _nearest_thumb(conn: Any, media_id: int, t: float) -> Optional[str]:
+        row = conn.execute(
+            "SELECT thumb_rel_path FROM video_frames WHERE media_id = ? AND thumb_rel_path IS NOT NULL "
+            "ORDER BY ABS(timestamp_sec - ?) LIMIT 1",
+            (int(media_id), float(t)),
+        ).fetchone()
+        return row["thumb_rel_path"] if row else None
+
+    def _sound_hits(self, text: str, cand_set: set) -> Tuple[Dict[int, List[Dict[str, Any]]], str]:
+        if self.sound_search is not None:
+            try:
+                return self.sound_search(text, cand_set)
+            except Exception:
+                logger.debug("Hledání zvuku selhalo", exc_info=True)
+        labels = sound_labels_in(text)
+        return sound_hits_by_label(self.db._get_conn(), labels, cand_set), ", ".join(labels) or text
 
     # --- Sestavení výsledků (soubory nebo jednotlivé záběry) ---
 
@@ -934,12 +1026,25 @@ class SearchEngine:
         # Stránka položek: (media_id, záběr nebo None)
         entries: List[Tuple[int, Optional[Dict[str, Any]], float]] = []
         segments_by_mid: Dict[int, List[Dict[str, Any]]] = {}
+        quality = media_quality_map(conn, matched_ids) if view == "shots" else {}
         if view == "shots":
             for mid in ordered_ids:
                 r = meta_rows[mid]
                 if r["media_type"] != "video":
                     continue
                 segs = self._video_segments(video_hits[mid], semantic) if video_hits.get(mid) else []
+                hl = (quality.get(mid) or {}).get("highlights") or []
+                if not segs and hl:
+                    # Video odpovídá jako celek — nabídnout jeho nejlepší momenty (analýza záběrů)
+                    for h in hl[:3]:
+                        segs.append({
+                            "start_sec": float(h["in_sec"]) + SHOT_PAD_BEFORE,
+                            "end_sec": max(float(h["in_sec"]) + SHOT_PAD_BEFORE, float(h["out_sec"]) - SHOT_PAD_AFTER),
+                            "time_range": f"{format_time_mmss(h['in_sec'])} – {format_time_mmss(h['out_sec'])}",
+                            "best_timestamp_sec": (float(h["in_sec"]) + float(h["out_sec"])) / 2,
+                            "thumb_rel_path": None, "score": float(h.get("score") or 0.5), "frame_count": 0,
+                            "highlight": h.get("reason") or "nejlepší moment",
+                        })
                 if not segs:
                     # Video odpovídá jako celek (cesta, popis, filtr) — nabídnout ho celé
                     dur = float(r["duration_sec"] or 0.0)
@@ -953,6 +1058,16 @@ class SearchEngine:
                     rel = float(sg["score"]) / top if top > 0 else 0.0
                     sc = base * (0.7 + 0.3 * rel) if not sg.get("whole") else base * 0.65
                     entries.append((mid, make_shot(sg, r["duration_sec"]), sc))
+            if sq.usable_only and entries:
+                # Záběr po záběru: vyhodit úseky, které jsou rozmazané / roztřesené (i když zbytek videa je OK)
+                secs = seconds_map(conn, sorted({e[0] for e in entries}))
+                kept = []
+                for mid, shot, sc in entries:
+                    rq = range_summary(secs.get(mid) or [], shot["in_sec"], shot["out_sec"]) if secs.get(mid) else None
+                    if rq is not None and not rq["usable"]:
+                        continue
+                    kept.append((mid, shot, sc))
+                entries = kept
             if sort_mode == "relevance":
                 entries.sort(key=lambda e: e[2], reverse=True)
             # Při řazení podle data zůstává pořadí videí a v rámci videa podle času
@@ -969,6 +1084,9 @@ class SearchEngine:
 
         page_objects: Dict[int, List[str]] = defaultdict(list)
         page_persons: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        if view != "shots":
+            quality = media_quality_map(conn, page_ids)
+        shot_secs = seconds_map(conn, sorted({e[0] for e in page if e[1] is not None})) if view == "shots" else {}
         if page_ids:
             ph = ",".join("?" for _ in page_ids)
             for dr in conn.execute(
@@ -1005,8 +1123,12 @@ class SearchEngine:
             primary_segment: Optional[Dict[str, Any]] = None
             segments: List[Dict[str, Any]] = []
             if shot is not None:
+                if not shot.get("thumb_rel_path"):
+                    shot["thumb_rel_path"] = self._nearest_thumb(conn, mid, shot.get("best_timestamp_sec") or shot["in_sec"])
                 if shot.get("thumb_rel_path"):
                     display_thumb = shot["thumb_rel_path"]
+                if shot_secs.get(mid):
+                    shot["quality"] = range_summary(shot_secs[mid], shot["in_sec"], shot["out_sec"])
                 primary_segment = shot
                 segments = [shot]
             elif r["media_type"] == "video" and video_hits.get(mid):
@@ -1049,6 +1171,7 @@ class SearchEngine:
                     "matched_segment": primary_segment,
                     "matched_segments": segments[:8],
                     "shot": shot,
+                    "quality": {k: v for k, v in (quality.get(mid) or {}).items() if k != "highlights"} or None,
                 }
             )
 

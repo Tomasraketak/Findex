@@ -207,6 +207,40 @@ def build_xmeml(project: Dict[str, Any], config: FindexConfig) -> str:
                 "        </clipitem>\n"
             )
 
+    music = project.get("music") or None
+    music_track = ""
+    if music and music.get("path") and pos > 0:
+        an = music.get("analysis") or {}
+        m_dur_sec = float(an.get("duration") or 0.0)
+        m_off = frames(float(music.get("offset_sec") or 0.0), seq_fps)
+        m_total = frames(m_dur_sec, seq_fps) if m_dur_sec else pos + m_off
+        m_len = max(1, min(pos, m_total - m_off))
+        m_name = escape(str(music.get("name") or "hudba"))
+        music_track = (
+            "        <track>\n"
+            '        <clipitem id="clipitem-music">\n'
+            f"          <name>{m_name}</name>\n"
+            "          <enabled>TRUE</enabled>\n"
+            f"          <duration>{m_total}</duration>\n"
+            + _rate_el(seq_fps, "          ")
+            + f"          <start>0</start>\n          <end>{m_len}</end>\n"
+            f"          <in>{m_off}</in>\n          <out>{m_off + m_len}</out>\n"
+            '          <file id="file-music">\n'
+            f"            <name>{m_name}</name>\n"
+            f"            <pathurl>{escape(path_to_url(str(music['path'])))}</pathurl>\n"
+            + _rate_el(seq_fps, "            ")
+            + f"            <duration>{m_total}</duration>\n"
+            "            <media><audio><samplecharacteristics><depth>16</depth><samplerate>48000</samplerate>"
+            "</samplecharacteristics><channelcount>2</channelcount></audio></media>\n"
+            "          </file>\n"
+            "          <sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack>\n"
+            "        </clipitem>\n"
+            "        </track>\n"
+        )
+        if str(music.get("audio_mode") or "music") == "music":
+            # „Jen hudba“: zvuk záběrů zůstane na ose, ale vypnutý
+            audio_clips = [c.replace("<enabled>TRUE</enabled>", "<enabled>FALSE</enabled>", 1) for c in audio_clips]
+
     tc_rate = _rate_el(seq_fps, "      ")
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -235,7 +269,8 @@ def build_xmeml(project: Dict[str, Any], config: FindexConfig) -> str:
         "        <track>\n"
         + "".join(audio_clips)
         + "        </track>\n"
-        "      </audio>\n"
+        + music_track
+        + "      </audio>\n"
         "    </media>\n"
         "  </sequence>\n"
         "</xmeml>\n"

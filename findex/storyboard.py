@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import subprocess
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -267,15 +271,119 @@ def _segment_command(ffmpeg: str, it: Dict[str, Any], src: str, dst: str, size: 
         cmd += ["-ss", f"{float(it['in_sec']):.3f}", "-t", f"{length:.3f}", "-i", src]
     if not audio:
         cmd += ["-f", "lavfi", "-t", f"{length:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
-    cmd += ["-map", "0:v:0", "-map", "0:a:0" if audio else "1:a:0", "-vf", vf,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-c:a", "aac", "-b:a", "96k",
+    cmd += ["-map", "0:v:0", "-map", "0:a:0" if audio else "1:a:0", "-vf", vf] + _video_codec_args(ffmpeg) + [
+            "-c:a", "aac", "-b:a", "96k",
             "-ar", "48000", "-ac", "2", "-t", f"{length:.3f}", "-shortest", "-movflags", "+faststart", dst]
     return cmd
 
 
-def render_preview(config: FindexConfig, project: Dict[str, Any], out_path: Path, height: int = 360) -> Dict[str, Any]:
+_CAPS: Dict[str, bool] = {}
+
+
+def _ffmpeg_has(ffmpeg: str, what: str, name: str) -> bool:
+    """Má ffmpeg daný filtr / enkodér? (výsledek se pamatuje)"""
+    key = f"{what}:{name}"
+    if key not in _CAPS:
+        try:
+            res = subprocess.run([ffmpeg, "-hide_banner", f"-{what}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, encoding="utf-8", errors="replace", timeout=30, creationflags=CREATE_NO_WINDOW)
+            _CAPS[key] = f" {name} " in (res.stdout or "")
+        except Exception:
+            _CAPS[key] = False
+    return _CAPS[key]
+
+
+def _nvenc_works(ffmpeg: str) -> bool:
+    """Hardwarové kódování na grafické kartě NVIDIA (NVENC) — jen když opravdu funguje."""
+    if "nvenc_ok" not in _CAPS:
+        ok = False
+        if _ffmpeg_has(ffmpeg, "encoders", "h264_nvenc"):
+            try:
+                res = subprocess.run(
+                    [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i",
+                     "color=c=black:s=256x144:d=0.2", "-c:v", "h264_nvenc", "-f", "null", "-"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, creationflags=CREATE_NO_WINDOW)
+                ok = res.returncode == 0
+            except Exception:
+                ok = False
+        _CAPS["nvenc_ok"] = ok
+    return _CAPS["nvenc_ok"]
+
+
+def _video_codec_args(ffmpeg: str) -> List[str]:
+    if _nvenc_works(ffmpeg):
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "28", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-threads", "2"]
+
+
+def _run(cmd: List[str], cwd: Optional[str] = None, timeout: int = 1800) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout, creationflags=CREATE_NO_WINDOW, cwd=cwd)
+
+
+def _last_err(res: subprocess.CompletedProcess, default: str) -> str:
+    err = (res.stderr or default).strip().splitlines()
+    return err[-1][:200] if err else default
+
+
+def preview_workers() -> int:
+    """Kolik záběrů kódovat současně (Ryzen 9700X = 8 jader → 4 souběžné ffmpegy po 2 vláknech)."""
+    return max(1, min(6, (os.cpu_count() or 2) // 2))
+
+
+def _mix_command(ffmpeg: str, joined: str, out: str, total: float, music: Optional[Dict[str, Any]],
+                 subs_file: Optional[str], burn: bool) -> List[str]:
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", joined]
+    mode = (music or {}).get("audio_mode") or "music"
+    filters: List[str] = []
+    a_map = "0:a:0"
+    if music:
+        off = max(0.0, float(music.get("offset_sec") or 0.0))
+        vol = max(0.0, min(2.0, float(music.get("volume") if music.get("volume") is not None else 1.0)))
+        cmd += ["-ss", f"{off:.3f}", "-i", str(music["path"])]
+        fade = max(0.0, total - 1.5)
+        mus = (f"[1:a:0]atrim=0:{total:.3f},asetpts=PTS-STARTPTS,volume={vol:.3f},"
+               f"afade=t=out:st={fade:.3f}:d=1.5,aresample=48000,apad=whole_dur={total:.3f}[mus]")
+        if mode == "mix":
+            filters.append(mus)
+            filters.append("[0:a:0]volume=0.8[orig];[orig][mus]amix=inputs=2:duration=first:normalize=0[aout]")
+            a_map = "[aout]"
+        elif mode == "music":
+            filters.append(mus.replace("[mus]", "[aout]"))
+            a_map = "[aout]"
+    if subs_file and not burn:
+        cmd += ["-i", subs_file]
+    if filters:
+        cmd += ["-filter_complex", ";".join(filters)]
+    if subs_file and burn:
+        style = "FontName=Arial,FontSize=20,Outline=2,Shadow=0,MarginV=24"
+        cmd += ["-vf", f"subtitles={subs_file}:force_style='{style}'"] + _video_codec_args(ffmpeg)
+    else:
+        cmd += ["-c:v", "copy"]
+    cmd += ["-map", "0:v:0", "-map", a_map]
+    if subs_file and not burn:
+        cmd += ["-map", f"{2 if music else 1}:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=ces"]
+    cmd += ["-c:a", "aac", "-b:a", "128k", "-t", f"{total:.3f}", "-movflags", "+faststart", out]
+    return cmd
+
+
+def render_preview(
+    config: FindexConfig,
+    project: Dict[str, Any],
+    out_path: Path,
+    height: int = 360,
+    subtitles: Optional[str] = None,
+    music: bool = True,
+    progress: Optional[Any] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
     """
     Složí všechny záběry projektu za sebou do jednoho MP4 (nízké rozlišení, rychlé).
+
+    - záběry se kódují souběžně (víc jader CPU, případně NVENC na grafické kartě),
+    - ``music`` — přimíchá hudbu projektu podle jeho režimu zvuku (hudba / mix / původní),
+    - ``subtitles`` — text SRT: vypálí se do obrazu (když ffmpeg umí filtr ``subtitles``),
+      jinak se přidají jako přepínatelná stopa titulků.
     Záběry z odpojeného disku vynechá a vrátí je v ``skipped``.
     """
     ffmpeg = _ffmpeg_or_none()
@@ -284,39 +392,80 @@ def render_preview(config: FindexConfig, project: Dict[str, Any], out_path: Path
     items = list(project.get("items") or [])
     if not items:
         raise ValueError("Projekt je prázdný.")
+    stop_event = stop_event or threading.Event()
     size = preview_size(items, height)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     skipped: List[str] = []
-    total = 0.0
+    music_info = project.get("music") if music else None
+    if music_info and not Path(str(music_info.get("path") or "")).is_file():
+        skipped.append(f"hudba {music_info.get('name')}: soubor nenalezen")
+        music_info = None
+    steps = len(items) + 1
+    done = [0]
+    lock = threading.Lock()
+
+    def tick(label: str) -> None:
+        with lock:
+            done[0] += 1
+            if progress:
+                progress({"done": done[0], "total": steps, "current": label})
+
     with tempfile.TemporaryDirectory(prefix="findex_preview_") as tmp:
-        parts: List[Path] = []
-        for n, it in enumerate(items, start=1):
+        def render_one(n: int, it: Dict[str, Any]) -> Tuple[int, Optional[Path], Optional[str]]:
+            if stop_event.is_set():
+                return n, None, None
             src, exists = resolve_item_path(config, it)
             if not exists:
-                skipped.append(f"#{n} {it['filename']}: disk není připojený")
-                continue
+                tick(it["filename"])
+                return n, None, f"#{n} {it['filename']}: disk není připojený"
             part = Path(tmp) / f"{n:04d}.mp4"
             audio = it.get("media_type") == "video" and _has_audio(ffmpeg, src)
-            res = subprocess.run(_segment_command(ffmpeg, it, src, str(part), size, audio), stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                                 timeout=1800, creationflags=CREATE_NO_WINDOW)
+            res = _run(_segment_command(ffmpeg, it, src, str(part), size, audio))
+            tick(it["filename"])
             if res.returncode != 0 or not part.is_file() or part.stat().st_size == 0:
-                err = (res.stderr or "ffmpeg selhal").strip().splitlines()
-                skipped.append(f"#{n} {it['filename']}: {err[-1][:160] if err else 'ffmpeg selhal'}")
-                continue
-            parts.append(part)
-            total += float(it["length_sec"])
+                return n, None, f"#{n} {it['filename']}: {_last_err(res, 'ffmpeg selhal')}"
+            return n, part, None
+
+        with ThreadPoolExecutor(max_workers=preview_workers()) as pool:
+            results = sorted(pool.map(lambda a: render_one(*a), enumerate(items, start=1)), key=lambda r: r[0])
+        if stop_event.is_set():
+            raise InterruptedError("Náhled byl zastaven.")
+        parts: List[Path] = []
+        total = 0.0
+        for n, part, err in results:
+            if err:
+                skipped.append(err)
+            if part is not None:
+                parts.append(part)
+                total += float(items[n - 1]["length_sec"])
         if not parts:
             raise RuntimeError("Žádný záběr se nepodařilo zpracovat: " + "; ".join(skipped))
         listing = Path(tmp) / "list.txt"
         listing.write_text("".join(f"file '{p.as_posix()}'\n" for p in parts), encoding="utf-8")
-        res = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "concat",
-                              "-safe", "0", "-i", str(listing), "-c", "copy", "-movflags", "+faststart", str(out_path)],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                             errors="replace", timeout=1800, creationflags=CREATE_NO_WINDOW)
-        if res.returncode != 0 or not out_path.is_file():
-            raise RuntimeError((res.stderr or "ffmpeg selhal při spojování").strip()[-300:])
+        need_pass = bool(music_info) or bool(subtitles)
+        joined = Path(tmp) / "joined.mp4" if need_pass else out_path
+        res = _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0",
+                    "-i", str(listing), "-c", "copy", "-movflags", "+faststart", str(joined)])
+        if res.returncode != 0 or not joined.is_file():
+            raise RuntimeError(_last_err(res, "ffmpeg selhal při spojování"))
+        subs_mode = None
+        if need_pass:
+            subs_name = None
+            if subtitles:
+                (Path(tmp) / "subs.srt").write_text(subtitles, encoding="utf-8")
+                subs_name = "subs.srt"  # relativně (cwd=tmp) — žádné escapování cest s dvojtečkou ve Windows
+            burn = bool(subs_name) and _ffmpeg_has(ffmpeg, "filters", "subtitles")
+            res = _run(_mix_command(ffmpeg, str(joined), str(out_path.resolve()), total, music_info, subs_name, burn),
+                       cwd=tmp)
+            if (res.returncode != 0 or not out_path.is_file()) and burn:
+                burn = False  # vypálení selhalo (chybí písma?) — aspoň jako stopa titulků
+                res = _run(_mix_command(ffmpeg, str(joined), str(out_path.resolve()), total, music_info, subs_name,
+                                        False), cwd=tmp)
+            if res.returncode != 0 or not out_path.is_file():
+                raise RuntimeError(_last_err(res, "ffmpeg selhal při míchání hudby a titulků"))
+            subs_mode = ("vypálené" if burn else "stopa") if subs_name else None
+        tick("hotovo")
     return {
         "path": str(out_path),
         "duration_sec": round(total, 3),
@@ -324,7 +473,89 @@ def render_preview(config: FindexConfig, project: Dict[str, Any], out_path: Path
         "height": size[1],
         "clips": len(parts),
         "skipped": skipped,
+        "music": music_info.get("name") if music_info else None,
+        "audio_mode": music_info.get("audio_mode") if music_info else "original",
+        "subtitles": subs_mode,
+        "encoder": "NVENC (grafická karta)" if _nvenc_works(ffmpeg) else "x264 (procesor)",
     }
+
+
+class PreviewJob:
+    """Náhledové MP4 na pozadí (UI ukazuje průběh, agent může počkat)."""
+
+    def __init__(self, config: FindexConfig) -> None:
+        self.config = config
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._state: Dict[str, Any] = self._blank()
+
+    @staticmethod
+    def _blank() -> Dict[str, Any]:
+        return {"running": False, "stage": "idle", "project_id": None, "done": 0, "total": 0, "current": "",
+                "started_at": None, "finished_at": None, "result": None, "error": None}
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return bool(self._state["running"])
+
+    def start(self, project: Dict[str, Any], height: int = 360, subtitles: Optional[str] = None,
+              music: bool = True) -> Dict[str, Any]:
+        with self._lock:
+            if self._state["running"]:
+                raise RuntimeError("Jiný náhled se právě renderuje, zkuste to za chvíli.")
+            self._state = self._blank()
+            self._state.update(running=True, stage="working", project_id=int(project["id"]),
+                               total=len(project.get("items") or []) + 1, started_at=time.time())
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, args=(project, height, subtitles, music),
+                                            name="findex-preview", daemon=True)
+            self._thread.start()
+        return self.status()
+
+    def wait(self, timeout: float = 3600.0) -> Dict[str, Any]:
+        t = self._thread
+        if t is not None:
+            t.join(timeout=timeout)
+        return self.status()
+
+    def stop(self) -> Dict[str, Any]:
+        self._stop.set()
+        return self.status()
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=10)
+
+    def _progress(self, ev: Dict[str, Any]) -> None:
+        with self._lock:
+            self._state.update(done=int(ev["done"]), total=int(ev["total"]), current=str(ev.get("current") or ""))
+
+    def _run(self, project: Dict[str, Any], height: int, subtitles: Optional[str], music: bool) -> None:
+        try:
+            res = render_preview(self.config, project, preview_path(self.config, project), height=height,
+                                 subtitles=subtitles, music=music, progress=self._progress, stop_event=self._stop)
+            res["url"] = f"/api/projects/{project['id']}/preview.mp4?v={int(time.time())}"
+            with self._lock:
+                self._state.update(stage="done", result=res)
+        except InterruptedError as exc:
+            with self._lock:
+                self._state.update(stage="stopped", error=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Náhled střihu selhal")
+            with self._lock:
+                self._state.update(stage="error", error=str(exc)[:400])
+        finally:
+            with self._lock:
+                self._state["running"] = False
+                self._state["finished_at"] = time.time()
 
 
 def preview_path(config: FindexConfig, project: Dict[str, Any]) -> Path:
@@ -332,6 +563,7 @@ def preview_path(config: FindexConfig, project: Dict[str, Any]) -> Path:
 
 
 __all__ = [
+    "PreviewJob",
     "contact_sheet",
     "fmt_tc",
     "frame_image",

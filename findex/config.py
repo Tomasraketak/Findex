@@ -75,6 +75,15 @@ class FindexConfig:
     whisper_model: str = "openai/whisper-large-v3-turbo"
     enable_captions: bool = True
     enable_transcripts: bool = True
+    # Analýza záběrů pro střih: kvalita (ostrost, expozice, roztřesení), pohyb, nejlepší momenty
+    enable_shot_analysis: bool = True
+    analysis_fps: float = 5.0
+    # Rozpoznávání zvuků ve videích (CLAP) — hledání „potlesk“, „motor“, „smích“
+    enable_audio_tags: bool = True
+    audio_model: str = "laion/clap-htsat-unfused"
+    # Akce: nová akce, když mezi záběry uplyne víc hodin / jsou dál než km
+    event_gap_hours: float = 6.0
+    event_max_km: float = 40.0
 
     enable_siglip: bool = True
     enable_objects: bool = True
