@@ -1,0 +1,341 @@
+"""Import z telefonu: kopírování, telefon zůstane beze změny, duplicity se nekopírují / nabídnou ke smazání."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+import tempfile
+import textwrap
+import time
+from pathlib import Path
+
+import pytest
+
+from findex import phone_import as pm
+from findex.db import FindexDB
+
+A = b"\xff\xd8 fotka A " + b"a" * 5000
+B = b"video B " + b"b" * 20000
+C = b"\x89PNG screenshot C " + b"c" * 3000
+D = b"\x89PNG screenshot D " + b"d" * 3000  # stejná velikost jako C, jiný obsah
+
+
+def _write(p: Path, data: bytes, mtime: float = 1723457410.0) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    os.utime(p, (mtime, mtime))
+
+
+def _make_phone(root: Path) -> None:
+    _write(root / "DCIM/Camera/IMG_20240812_101010.jpg", A)
+    _write(root / "DCIM/Camera/VID_20240901_120000.mp4", B)
+    _write(root / "Pictures/WhatsApp/IMG-20240812-WA0001.jpg", A)  # duplicita uvnitř telefonu
+    _write(root / "Pictures/Screenshots/shot.png", C)  # už je na disku
+    _write(root / "Pictures/Screenshots/other.png", D)
+    _write(root / "DCIM/.thumbnails/t1.jpg", b"thumb")
+    _write(root / "Android/data/com.app/cache/x.jpg", b"appdata")
+    _write(root / "DCIM/Camera/.trashed-1700000000-IMG_1.jpg", b"trash")
+    _write(root / "Documents/notes.txt", b"text")
+
+
+def _snapshot(root: Path) -> dict:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            st = p.stat()
+            out[p.relative_to(root).as_posix()] = (hashlib.sha1(p.read_bytes()).hexdigest(), st.st_size, int(st.st_mtime))
+    return out
+
+
+def _wait(job: pm.PhoneImportJob, stages=("ready", "done", "error", "stopped"), timeout: float = 30.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = job.status()
+        if st["stage"] in stages and not st["running"]:
+            return st
+        time.sleep(0.05)
+    raise AssertionError(f"Import nedoběhl: {job.status()}")
+
+
+@pytest.fixture()
+def env():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        phone = tmp / "phone"
+        disk = tmp / "disk"
+        _make_phone(phone)
+        _write(disk / "Stare/existing.png", C)
+        _write(disk / "Stare/same_size_other.png", b"\x89PNG jina vec XY " + b"x" * 3000)
+        db = FindexDB(tmp / "findex.db")
+        calls = {"source": [], "index": []}
+
+        def ensure_source(dest):
+            calls["source"].append(Path(dest))
+            return 7
+
+        def start_index(sid):
+            calls["index"].append(sid)
+            return True
+
+        job = pm.PhoneImportJob(db, ensure_source=ensure_source, start_index=start_index)
+        yield {"tmp": tmp, "phone": phone, "disk": disk, "dest": disk / "Fotky" / "Z telefonu", "db": db, "job": job, "calls": calls}
+        job.shutdown()
+
+
+def test_import_skips_duplicates_and_keeps_phone_intact(env):
+    job, phone, dest = env["job"], env["phone"], env["dest"]
+    before = _snapshot(phone)
+
+    st = job.scan({"kind": "fs", "path": str(phone), "device_name": "Pixel"})
+    st = _wait(job)
+    assert st["stage"] == "ready", st
+    assert st["summary"]["files"] == 5 and st["summary"]["photos"] == 4 and st["summary"]["videos"] == 1
+    folders = {g["folder"]: g["files"] for g in st["folders"]}
+    assert folders == {"DCIM/Camera": 2, "Pictures/WhatsApp": 1, "Pictures/Screenshots": 2}
+
+    job.start(str(dest), layout="date", skip_duplicates=True, scan_root=str(env["disk"]))
+    st = _wait(job)
+    assert st["stage"] == "done", st
+    assert st["copied"] == 3 and st["skipped_duplicates"] == 2 and st["errors"] == 0
+    assert st["safe_to_disconnect"] is True
+    assert st["duplicates_after"] == 0
+
+    # Telefon beze změny (obsah, velikosti i časy)
+    assert _snapshot(phone) == before
+
+    got = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
+    assert got == ["2024/2024-08/IMG_20240812_101010.jpg", "2024/2024-08/other.png", "2024/2024-09/VID_20240901_120000.mp4"]
+    assert (dest / "2024/2024-08/IMG_20240812_101010.jpg").read_bytes() == A
+    assert int((dest / "2024/2024-09/VID_20240901_120000.mp4").stat().st_mtime) == 1723457410
+    assert not (dest / pm.STAGING_DIR_NAME).exists()
+    assert env["calls"]["source"] == [dest] and env["calls"]["index"] == [7]
+    assert st["index_started"] is True
+
+    hist = pm.list_imports(env["db"])
+    assert hist[0]["status"] == "done" and hist[0]["stats"]["copied"] == 3
+    dups = pm.import_duplicates(env["db"], st["import_id"])
+    assert dups["items"] == [] and dups["skipped_duplicates"] == 2
+
+    # Druhý import ze stejného telefonu: nic se nepřenáší ani nekopíruje
+    job.scan({"kind": "fs", "path": str(phone), "device_name": "Pixel"})
+    st = _wait(job)
+    assert st["summary"]["known"] == 5
+    fetches = []
+    orig_fetch = job._backend.fetch
+    job._backend.fetch = lambda *a, **k: fetches.append(a[0]) or orig_fetch(*a, **k)
+    job.start(str(dest), skip_duplicates=True, scan_root=str(env["disk"]))
+    st = _wait(job)
+    assert st["copied"] == 0 and st["skipped_known"] == 5 and fetches == []
+    assert _snapshot(phone) == before
+
+
+def test_copy_all_then_offer_duplicates_and_delete_only_new_copies(env):
+    job, phone, dest, db = env["job"], env["phone"], env["dest"], env["db"]
+    before = _snapshot(phone)
+    job.scan({"kind": "fs", "path": str(phone), "device_name": "Pixel"})
+    _wait(job)
+    job.start(str(dest), layout="phone", skip_duplicates=False, scan_root=str(env["disk"]))
+    st = _wait(job)
+    assert st["stage"] == "done" and st["copied"] == 5 and st["skipped_duplicates"] == 0
+    assert st["duplicates_after"] == 2
+    assert (dest / "DCIM/Camera/IMG_20240812_101010.jpg").is_file()
+
+    dups = pm.import_duplicates(db, st["import_id"])
+    by_name = {Path(i["dest_path"]).name: i for i in dups["items"]}
+    assert set(by_name) == {"IMG-20240812-WA0001.jpg", "shot.png"}
+    assert by_name["shot.png"]["dup_of"] == str(env["disk"] / "Stare/existing.png")
+    assert by_name["IMG-20240812-WA0001.jpg"]["dup_of"] == str(dest / "DCIM/Camera/IMG_20240812_101010.jpg")
+
+    forgotten = []
+    res = pm.delete_import_duplicates(db, st["import_id"], [i["id"] for i in dups["items"]], forget_media=forgotten.append)
+    assert res["deleted"] == 2 and res["errors"] == []
+    assert not (dest / "Pictures/WhatsApp/IMG-20240812-WA0001.jpg").exists()
+    assert not (dest / "Pictures/Screenshots/shot.png").exists()
+    # Původní soubory zůstaly
+    assert (env["disk"] / "Stare/existing.png").read_bytes() == C
+    assert (dest / "DCIM/Camera/IMG_20240812_101010.jpg").read_bytes() == A
+    assert len(forgotten) == 2
+    assert pm.import_duplicates(db, st["import_id"])["items"] == []
+    assert _snapshot(phone) == before
+
+
+def test_delete_refuses_when_original_changed(env):
+    job, dest, db = env["job"], env["dest"], env["db"]
+    job.scan({"kind": "fs", "path": str(env["phone"]), "device_name": "Pixel"})
+    _wait(job)
+    job.start(str(dest), layout="phone", skip_duplicates=False, scan_root=str(env["disk"]))
+    st = _wait(job)
+    dups = pm.import_duplicates(db, st["import_id"])["items"]
+    shot = next(i for i in dups if i["filename"] == "shot.png")
+    # Původní soubor se mezitím změnil → novou kopii nemazat (mohla by být jediná)
+    (env["disk"] / "Stare/existing.png").write_bytes(b"\x89PNG upraveno" + b"z" * 3005)
+    res = pm.delete_import_duplicates(db, st["import_id"], [shot["id"]])
+    assert res["deleted"] == 0 and res["errors"]
+    assert (dest / "Pictures/Screenshots/shot.png").read_bytes() == C
+
+
+def test_stop_midway_keeps_phone_and_partial_results(env):
+    job, phone, dest = env["job"], env["phone"], env["dest"]
+    for i in range(30):
+        _write(phone / f"DCIM/Burst/IMG_20240101_0000{i:02d}.jpg", bytes([i]) * 4000)
+    before = _snapshot(phone)
+    job.scan({"kind": "fs", "path": str(phone), "device_name": "Pixel"})
+    _wait(job)
+    orig = job._backend.fetch
+
+    def slow(*a, **k):
+        time.sleep(0.03)
+        return orig(*a, **k)
+
+    job._backend.fetch = slow
+    job.start(str(dest), scan_root=str(env["disk"]))
+    while job.status()["copied"] < 3:
+        time.sleep(0.01)
+    job.stop()
+    st = _wait(job)
+    assert st["stage"] == "stopped" and st["safe_to_disconnect"]
+    assert 3 <= st["copied"] < 33
+    assert _snapshot(phone) == before
+    assert not (dest / pm.STAGING_DIR_NAME).exists()
+    assert env["calls"]["index"] == []  # po zastavení se neindexuje
+    assert pm.list_imports(env["db"])[0]["status"] == "stopped"
+
+
+FAKE_HELPER = r'''
+import json, os, shutil, sys, threading, time
+root = os.environ["FAKE_PHONE_DIR"]
+items = {}
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+send({"ready": True})
+for line in sys.stdin:
+    cmd = json.loads(line)
+    c = cmd["cmd"]
+    if c == "devices":
+        send({"done": True, "devices": {"name": "Galaxy S23", "path": "::{20D04FE0}\\\\?\\usb#vid_04e8", "type": "Mobile Phone",
+              "storages": {"name": "Interní úložiště"}}})
+    elif c == "scan":
+        if cmd["storage"] != "Interní úložiště":
+            send({"done": True, "error": "STORAGE_NOT_FOUND"}); continue
+        batch = []
+        for dp, dn, fn in os.walk(root):
+            for f in fn:
+                full = os.path.join(dp, f)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                i = str(len(items)); items[i] = full
+                batch.append({"i": i, "p": rel, "s": os.path.getsize(full), "t": int(os.path.getmtime(full))})
+        send({"dirs": 3, "n": len(batch)})
+        send({"f": batch, "dirs": 5, "n": len(batch)})
+        send({"done": True, "n": len(batch)})
+    elif c == "copy":
+        src = items[cmd["id"]]; dst = os.path.join(cmd["dest"], os.path.basename(src))
+        def worker():
+            data = open(src, "rb").read()
+            with open(dst, "wb") as fo:
+                for k in range(0, len(data), 1000):
+                    fo.write(data[k:k+1000]); fo.flush(); time.sleep(0.002)
+        threading.Thread(target=worker).start()
+        send({"done": True})
+    elif c == "quit":
+        send({"done": True}); break
+'''
+
+
+def test_mtp_backend_protocol_with_fake_helper(env, monkeypatch):
+    script = env["tmp"] / "fake_helper.py"
+    script.write_text(textwrap.dedent(FAKE_HELPER), encoding="utf-8")
+    monkeypatch.setenv("FAKE_PHONE_DIR", str(env["phone"]))
+
+    def factory():
+        return pm.PsHelper(cmd=[sys.executable, "-u", str(script)], start_timeout=20)
+
+    devs = pm.list_devices(helper_factory=factory)
+    mtp = [d for d in devs["devices"] if d["kind"] == "mtp"]
+    assert mtp and mtp[0]["name"] == "Galaxy S23" and mtp[0]["storages"] == [{"id": "Interní úložiště", "name": "Interní úložiště"}]
+
+    job = pm.PhoneImportJob(env["db"], helper_factory=factory)
+    try:
+        before = _snapshot(env["phone"])
+        job.scan({"kind": "mtp", "device_path": mtp[0]["device_path"], "device_name": "Galaxy S23", "storage": "Interní úložiště"})
+        st = _wait(job)
+        assert st["stage"] == "ready", st
+        assert st["summary"]["files"] == 5  # skryté složky, data aplikací a .txt vynechány
+        job.start(str(env["dest"]), skip_duplicates=True, scan_root=str(env["disk"]))
+        st = _wait(job)
+        assert st["stage"] == "done", st
+        assert st["copied"] == 3 and st["skipped_duplicates"] == 2
+        assert (env["dest"] / "2024/2024-09/VID_20240901_120000.mp4").read_bytes() == B
+        assert _snapshot(env["phone"]) == before
+        assert job._backend is None  # spojení s telefonem zavřené → jde odpojit
+
+        # Špatné úložiště → srozumitelná chyba
+        job.scan({"kind": "mtp", "device_path": "x", "device_name": "Galaxy S23", "storage": "SD karta"})
+        st = _wait(job)
+        assert st["stage"] == "error" and "Úložiště telefonu" in st["error"]
+    finally:
+        job.shutdown()
+
+
+def test_layout_and_skip_rules():
+    f = pm.PhoneFile("k", "DCIM/Camera/PXL_20231224_183000123.jpg", 10, 0)
+    assert pm.target_rel_dir(f, "date") == "2023/2023-12"
+    assert pm.target_rel_dir(pm.PhoneFile("k", "a/b/x.jpg", 1, 0), "date") == "Bez data"
+    assert pm.target_rel_dir(pm.PhoneFile("k", "a/b:c/x.jpg", 1, 0), "phone") == "a/b_c"
+    assert pm.skip_phone_dir("DCIM/.thumbnails") and pm.skip_phone_dir("Android/data/com.x")
+    assert not pm.skip_phone_dir("Android/media/com.whatsapp/WhatsApp/Media")
+
+
+def test_import_api_adds_source_and_starts_indexing():
+    from fastapi.testclient import TestClient
+
+    from findex.config import FindexConfig
+    from findex.server import create_app
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        phone = tmp / "phone"
+        _make_phone(phone)
+        arch = tmp / "archive"
+        arch.mkdir()
+        cfg = FindexConfig(archive_root=str(arch), data_dir=str(tmp / "data"))
+        cfg._config_path = str(tmp / "config.json")
+        dest = tmp / "PC" / "Mobil"
+        with TestClient(create_app(cfg, mock_ai=True)) as c:
+            assert c.get("/api/import/config").json()["layout"] == "date"
+            r = c.post("/api/import/start", json={"dest_root": str(dest)})
+            assert r.status_code == 409  # nejdřív sken
+            assert c.post("/api/import/scan", json={"kind": "fs", "path": str(phone)}).status_code == 200
+            for _ in range(200):
+                st = c.get("/api/import/status").json()
+                if st["stage"] == "ready":
+                    break
+                time.sleep(0.05)
+            assert st["summary"]["files"] == 5
+            r = c.post("/api/import/start", json={"dest_root": str(dest), "folders": ["DCIM/Camera", "Pictures/Screenshots"]})
+            assert r.status_code == 200, r.text
+            for _ in range(400):
+                st = c.get("/api/import/status").json()
+                if st["stage"] in ("done", "error") and not st["running"]:
+                    break
+                time.sleep(0.05)
+            assert st["stage"] == "done", st
+            assert st["copied"] == 4 and st["total"] == 4
+            srcs = c.get("/api/sources").json()["sources"]
+            new = [s for s in srcs if Path(s["root"]) == dest]
+            assert new and new[0]["alias"] == "Mobil"
+            assert st["index_source_id"] == new[0]["id"]
+            for _ in range(400):
+                ist = c.get("/api/index/status").json()
+                if not ist.get("running"):
+                    break
+                time.sleep(0.05)
+            # Indexace proběhla nad novým zdrojem (testovací soubory nejsou skutečné obrázky → chyby čtení jsou v pořádku)
+            assert ist["result"]["sources_indexed"] == ["Mobil"]
+            assert ist["photos_total"] == 3 and ist["videos_total"] == 1
+            imps = c.get("/api/imports").json()["imports"]
+            assert imps[0]["status"] == "done"
+            d = c.get(f"/api/imports/{imps[0]['id']}/duplicates").json()
+            assert d["items"] == []
+            assert c.post(f"/api/imports/{imps[0]['id']}/delete-duplicates", json={"file_ids": []}).status_code == 400
+            assert FindexConfig.load(cfg._config_path).import_dest_root == str(dest)

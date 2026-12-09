@@ -57,6 +57,7 @@ from findex import subtitles as subs_mod
 from findex.analysis import SHOT_TYPES, SOUND_LABELS, ShotAnalyzer, flag_counts
 from findex.shot_info import describe_shot
 from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
+from findex import phone_import as phone_mod
 from findex.search import SearchEngine, SearchQuery
 from findex.vectors import VectorStore
 
@@ -142,6 +143,27 @@ class SourceCreate(BaseModel):
     volume_label: str = ""
     subpath: str = ""
     marker_file: str = ""
+
+
+class PhoneScanRequest(BaseModel):
+    kind: str = "mtp"  # "mtp" (telefon ve Windows) | "fs" (karta, disk, složka)
+    device_path: str = ""
+    device_name: str = ""
+    storage: str = ""
+    storage_name: str = ""
+    path: str = ""
+
+
+class PhoneImportStart(BaseModel):
+    dest_root: str
+    layout: str = "date"
+    skip_duplicates: bool = True
+    index_after: bool = True
+    folders: Optional[List[str]] = None
+
+
+class PhoneDuplicatesDelete(BaseModel):
+    file_ids: List[int] = Field(default_factory=list)
 
 
 class SourceUpdate(BaseModel):
@@ -430,6 +452,79 @@ def create_app(
     analysis_jobs = AnalysisJobManager(analyzer, busy=lambda: index_jobs.is_running or custom_jobs.is_running)
     cut_job = ClipExportJob(cfg)
     preview_job = storyboard.PreviewJob(cfg)
+
+    # --- Import z telefonu ---
+    def _source_for_path(path: Path) -> Optional[tuple]:
+        """(id zdroje, relativní cesta) pro soubor uvnitř některého připojeného zdroje."""
+        try:
+            p = Path(os.path.abspath(path))
+        except OSError:
+            return None
+        for src, st in source_statuses(cfg):
+            if not (st.connected and st.resolved_path):
+                continue
+            try:
+                rel = p.relative_to(Path(os.path.abspath(st.resolved_path)))
+            except ValueError:
+                continue
+            return int(src["id"]), rel.as_posix()
+        return None
+
+    def _ensure_import_source(dest: Path) -> Optional[int]:
+        hit = _source_for_path(dest)
+        if hit is not None:
+            return hit[0]
+        info = describe_picked_folder(str(dest))
+        base = Path(os.path.abspath(dest)).name or "Z telefonu"
+        alias, n = base, 2
+        while any(s["alias"].lower() == alias.lower() for s in cfg.get_sources()):
+            alias, n = f"{base} {n}", n + 1
+        src = cfg.add_source(str(dest), alias=alias, volume_label=info.get("volume_label", ""),
+                             subpath=info.get("subpath", ""))
+        _sources_changed()
+        return int(src["id"])
+
+    def _start_index_after_import(source_id: int) -> bool:
+        def attempt() -> bool:
+            try:
+                index_jobs.start(source_ids=[int(source_id)])
+                return True
+            except JobBusyError:
+                return False
+
+        if attempt():
+            return True
+
+        def retry() -> None:  # indexace (nebo učení předmětů) právě běží → zkusit, až skončí
+            for _ in range(720):
+                threading.Event().wait(10)
+                if attempt():
+                    return
+        threading.Thread(target=retry, daemon=True, name="findex-import-index-retry").start()
+        return False
+
+    def _forget_media(path: Path) -> None:
+        hit = _source_for_path(path)
+        if hit is None:
+            return
+        for rel in db.delete_media_by_path(hit[0], hit[1]):
+            conn = db._get_conn()
+            used = conn.execute(
+                "SELECT 1 FROM media_files WHERE thumb_rel_path = ? UNION ALL SELECT 1 FROM video_frames WHERE thumb_rel_path = ? LIMIT 1",
+                (rel, rel),
+            ).fetchone()
+            if not used:
+                try:
+                    (cfg.thumbs_dir / rel).unlink()
+                except OSError:
+                    pass
+
+    phone_job = phone_mod.PhoneImportJob(
+        db,
+        ensure_source=_ensure_import_source,
+        start_index=_start_index_after_import,
+        skip_paths=lambda: [cfg.data_path],
+    )
     ai_jobs.paused_by_user = db.get_meta("ai_text_paused", "0") == "1"
     analysis_jobs.paused_by_user = db.get_meta("analysis_paused", "0") == "1"
 
@@ -462,6 +557,7 @@ def create_app(
             threading.Thread(target=lambda: (_rebuild_events(), db.set_meta("events_built", "1")), daemon=True).start()
         yield
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
+        await run_in_threadpool(phone_job.shutdown)
         await run_in_threadpool(preview_job.shutdown)
         await run_in_threadpool(analysis_jobs.shutdown)
         await run_in_threadpool(ai_jobs.shutdown)
@@ -488,6 +584,7 @@ def create_app(
     app.state.analyzer = analyzer
     app.state.analysis_jobs = analysis_jobs
     app.state.preview_job = preview_job
+    app.state.phone_job = phone_job
 
     def _ensure_no_job() -> None:
         if index_jobs.is_running:
@@ -691,6 +788,94 @@ def create_app(
                     except OSError:
                         pass
         return {"deleted_files": deleted, "sources": _sources_payload()}
+
+    # --- Import z telefonu (kabel, režim Přenos souborů) ---
+
+    def _phone_call(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except phone_mod.PhoneImportError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/import/devices")
+    def api_import_devices() -> Dict[str, Any]:
+        return phone_mod.list_devices()
+
+    @app.get("/api/import/config")
+    def api_import_config() -> Dict[str, Any]:
+        dest = cfg.import_dest_root or ""
+        free = None
+        if dest and Path(dest).is_dir():
+            try:
+                free = phone_mod.shutil.disk_usage(dest).free
+            except OSError:
+                free = None
+        return {
+            "dest_root": dest,
+            "dest_free_human": phone_mod.format_bytes_human(free) if free is not None else None,
+            "layout": cfg.import_layout if cfg.import_layout in phone_mod.LAYOUTS else "date",
+            "skip_duplicates": bool(cfg.import_skip_duplicates),
+            "index_after": bool(cfg.import_index_after),
+            "layouts": phone_mod.LAYOUTS,
+            **phone_mod.phone_import_available(),
+        }
+
+    @app.get("/api/import/status")
+    def api_import_status() -> Dict[str, Any]:
+        return phone_job.status()
+
+    @app.post("/api/import/scan")
+    def api_import_scan(payload: PhoneScanRequest) -> Dict[str, Any]:
+        spec = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
+        if spec["kind"] == "fs" and not (spec["path"] or spec["storage"]):
+            raise HTTPException(status_code=400, detail="Vyberte složku nebo kartu.")
+        if spec["kind"] == "fs":
+            spec["path"] = spec["path"] or spec["storage"]
+            spec["device_name"] = spec["device_name"] or Path(spec["path"]).name or spec["path"]
+        return _phone_call(phone_job.scan, spec)
+
+    @app.post("/api/import/start")
+    def api_import_start(payload: PhoneImportStart) -> Dict[str, Any]:
+        dest = payload.dest_root.strip()
+        if not dest:
+            raise HTTPException(status_code=400, detail="Vyberte cílovou složku.")
+        st = _phone_call(phone_job.start, dest, layout=payload.layout, skip_duplicates=payload.skip_duplicates,
+                         folders=payload.folders, index_after=payload.index_after)
+        cfg.import_dest_root = dest
+        cfg.import_layout = payload.layout if payload.layout in phone_mod.LAYOUTS else "date"
+        cfg.import_skip_duplicates = bool(payload.skip_duplicates)
+        cfg.import_index_after = bool(payload.index_after)
+        cfg.save()
+        return st
+
+    @app.post("/api/import/stop")
+    def api_import_stop() -> Dict[str, Any]:
+        return phone_job.stop()
+
+    @app.post("/api/import/reset")
+    def api_import_reset() -> Dict[str, Any]:
+        return phone_job.reset()
+
+    @app.get("/api/imports")
+    def api_imports(limit: int = Query(default=10, ge=1, le=100)) -> Dict[str, Any]:
+        return {"imports": phone_mod.list_imports(db, limit=limit)}
+
+    @app.get("/api/imports/{import_id}/duplicates")
+    def api_import_duplicates(import_id: int) -> Dict[str, Any]:
+        try:
+            return phone_mod.import_duplicates(db, import_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Import nebyl nalezen.") from exc
+
+    @app.post("/api/imports/{import_id}/delete-duplicates")
+    def api_import_delete_duplicates(import_id: int, payload: PhoneDuplicatesDelete) -> Dict[str, Any]:
+        if not payload.file_ids:
+            raise HTTPException(status_code=400, detail="Nevybrali jste žádné soubory.")
+        if phone_job.busy:
+            raise HTTPException(status_code=409, detail="Import ještě běží — počkejte na dokončení.")
+        res = phone_mod.delete_import_duplicates(db, import_id, payload.file_ids, forget_media=_forget_media)
+        res["duplicates"] = phone_mod.import_duplicates(db, import_id)
+        return res
 
     @app.post("/api/config/archive")
     def api_update_archive_config(payload: ArchiveConfigUpdate) -> Dict[str, Any]:

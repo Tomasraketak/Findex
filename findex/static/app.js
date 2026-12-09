@@ -5562,10 +5562,435 @@
     pollPreview();
   }
 
+  // --- Import z telefonu (kabel, Přenos souborů) ---
+  const phoneUi = { devices: [], timer: null, status: null, readyKey: null, dupsFor: null, history: [] };
+
+  function pluralWord(n, one, few, many) {
+    return n === 1 ? one : n >= 2 && n <= 4 ? few : many;
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return `${n.toLocaleString("cs-CZ", { maximumFractionDigits: i === 0 || n >= 100 ? 0 : 1 })} ${units[i]}`;
+  }
+
+  function phoneShow(step) {
+    ["device", "scan", "ready", "copy", "done"].forEach((s) => $(`#ph-step-${s}`).classList.toggle("hidden", s !== step));
+    $("#ph-start").classList.toggle("hidden", step !== "ready");
+    $("#ph-stop").classList.toggle("hidden", !(step === "copy" || step === "scan"));
+    $("#ph-back").classList.toggle("hidden", !(step === "ready" || step === "done"));
+    phoneUi.step = step;
+  }
+
+  async function openPhoneModal() {
+    $("#settings-modal").classList.add("hidden");
+    $("#phone-modal").classList.remove("hidden");
+    loadPhoneConfig();
+    let st = null;
+    try { st = await apiJson("/api/import/status"); } catch (_) {}
+    if (st && st.stage !== "idle") {
+      phoneUi.status = null;
+      phoneUi.readyKey = null;
+      renderPhoneStatus(st, null);
+      if (st.running) pollPhone();
+    } else {
+      phoneShow("device");
+      loadPhoneDevices();
+    }
+    loadPhoneHistory();
+  }
+
+  function closePhoneModal() {
+    $("#phone-modal").classList.add("hidden");
+  }
+
+  async function loadPhoneConfig() {
+    try {
+      const c = await apiJson("/api/import/config");
+      if (!$("#ph-dest").value) $("#ph-dest").value = c.dest_root || "";
+      $("#ph-layout").value = c.layout || "date";
+      $("#ph-skip-dup").checked = c.skip_duplicates !== false;
+      $("#ph-index-after").checked = c.index_after !== false;
+      $("#ph-dest-info").textContent = c.dest_root && c.dest_free_human ? `Volné místo: ${c.dest_free_human}` : "";
+    } catch (_) {}
+  }
+
+  async function loadPhoneDevices() {
+    const ul = $("#ph-devices");
+    ul.innerHTML = `<li class="muted-sm">Hledám telefony…</li>`;
+    let res;
+    try {
+      res = await apiJson("/api/import/devices");
+    } catch (e) {
+      ul.innerHTML = `<li class="muted-sm">${escHtml(e.message)}</li>`;
+      return;
+    }
+    phoneUi.devices = res.devices || [];
+    $("#ph-notes").textContent = (res.notes || []).join(" ");
+    if (!phoneUi.devices.length) {
+      ul.innerHTML = `<li class="ph-device"><span class="muted-sm">Žádný telefon nenalezen. Zkontrolujte kabel, odemkněte telefon
+        a v oznámení zvolte <strong>Přenos souborů</strong>. Pak klikněte na <em>Hledat znovu</em>.</span></li>`;
+      return;
+    }
+    ul.innerHTML = phoneUi.devices.map((d, i) => `
+      <li class="ph-device">
+        <div class="ph-device-head">${icon(d.kind === "mtp" ? "phone" : "hdd")}
+          <div><div class="ph-device-name">${escHtml(d.name)}</div><div class="ph-device-detail">${escHtml(d.detail || "")}</div></div>
+        </div>
+        ${d.locked
+          ? `<div class="ph-locked">Telefon je zamčený nebo se jen nabíjí — odemkněte ho, zvolte Přenos souborů a klikněte na Hledat znovu.</div>`
+          : `<div class="ph-storages">${(d.storages || []).map((s, j) =>
+              `<button type="button" class="btn-primary btn-xs" data-dev="${i}" data-st="${j}">${icon("scan")}${escHtml(s.name)}</button>`).join("")}</div>`}
+      </li>`).join("");
+  }
+
+  async function startPhoneScan(spec, btn) {
+    await withBusy(btn, async () => {
+      try {
+        const st = await apiJson("/api/import/scan", { method: "POST", body: JSON.stringify(spec) });
+        phoneUi.readyKey = null;
+        renderPhoneStatus(st, null);
+        pollPhone();
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+  }
+
+  async function pollPhone() {
+    clearTimeout(phoneUi.timer);
+    let st;
+    try {
+      st = await apiJson("/api/import/status");
+    } catch (_) {
+      phoneUi.timer = setTimeout(pollPhone, 2000);
+      return;
+    }
+    const prev = phoneUi.status;
+    phoneUi.status = st;
+    renderPhoneStatus(st, prev);
+    if (st.running) {
+      phoneUi.timer = setTimeout(pollPhone, $("#phone-modal").classList.contains("hidden") ? 1500 : 500);
+    }
+  }
+
+  function phoneSelectedFolders() {
+    return $$("#ph-folders input[type=checkbox]").filter((cb) => cb.checked).map((cb) => cb.value);
+  }
+
+  function updatePhoneStartText() {
+    const st = phoneUi.status;
+    if (!st || !st.folders) return;
+    const chosen = new Set(phoneSelectedFolders());
+    let n = 0, bytes = 0;
+    st.folders.forEach((g) => { if (chosen.has(g.folder)) { n += g.files; bytes += g.bytes; } });
+    $("#ph-start-text").textContent = n ? `Kopírovat ${n.toLocaleString("cs-CZ")} ${pluralWord(n, "soubor", "soubory", "souborů")} (${fmtBytes(bytes)})` : "Kopírovat";
+    $("#ph-start").disabled = !n;
+    $("#ph-folders-count").textContent = `· vybráno ${chosen.size} z ${st.folders.length}`;
+  }
+
+  function updatePhoneKnownNote() {
+    const el = $("#ph-known-note");
+    if (el) el.textContent = $("#ph-skip-dup").checked ? "už dříve zkopírováno — přeskočí se" : "už dříve zkopírováno — zkopíruje se znovu";
+  }
+
+  function renderPhoneReady(st) {
+    const s = st.summary || {};
+    $("#ph-summary").innerHTML = `
+      <div><b>${(s.photos || 0).toLocaleString("cs-CZ")}</b><span>fotek</span></div>
+      <div><b>${(s.videos || 0).toLocaleString("cs-CZ")}</b><span>videí</span></div>
+      <div><b>${fmtBytes(s.bytes)}</b><span>celkem · ${escHtml(st.device || "telefon")}</span></div>
+      ${s.known ? `<div><b class="ph-known">${s.known.toLocaleString("cs-CZ")}</b><span id="ph-known-note">už dříve zkopírováno</span></div>` : ""}`;
+    updatePhoneKnownNote();
+    $("#ph-folders").innerHTML = (st.folders || []).map((g) => {
+      const parts = [];
+      if (g.photos) parts.push(`${g.photos} ${pluralWord(g.photos, "fotka", "fotky", "fotek")}`);
+      if (g.videos) parts.push(`${g.videos} ${pluralWord(g.videos, "video", "videa", "videí")}`);
+      parts.push(fmtBytes(g.bytes));
+      return `<li><input type="checkbox" value="${escHtml(g.folder)}" checked aria-label="${escHtml(g.label)}" />
+        <span class="ph-f-name" title="${escHtml(g.label)}">${escHtml(g.label)}</span>
+        ${g.known ? `<span class="ph-f-meta ph-known">✓ ${g.known} už zkopírováno</span>` : ""}
+        <span class="ph-f-meta">${escHtml(parts.join(" · "))}</span></li>`;
+    }).join("");
+    $("#ph-folders-box").open = (st.folders || []).length <= 8;
+    updatePhoneStartText();
+  }
+
+  function renderPhoneStatus(st, prev) {
+    const stage = st.stage;
+    if (stage === "idle") {
+      phoneShow("device");
+      return;
+    }
+    if (stage === "connecting" || stage === "scanning") {
+      phoneShow("scan");
+      $("#ph-scan-title").textContent = st.stage_label;
+      $("#ph-scan-line").textContent = stage === "connecting"
+        ? `Připojuji se k: ${st.device || "telefon"}${st.storage ? " · " + st.storage : ""}`
+        : `Nalezeno ${st.found.toLocaleString("cs-CZ")} fotek a videí · prošlo ${st.dirs.toLocaleString("cs-CZ")} složek`;
+      return;
+    }
+    if (stage === "ready") {
+      const key = `${st.started_at}`;
+      if (phoneUi.readyKey !== key) {
+        phoneUi.readyKey = key;
+        renderPhoneReady(st);
+      }
+      phoneShow("ready");
+      return;
+    }
+    if ((stage === "error" || stage === "stopped") && !st.import_id) {
+      // chyba při připojování / procházení telefonu
+      phoneShow("device");
+      if (stage === "error") $("#ph-notes").textContent = st.error || "";
+      loadPhoneDevices();
+      if (stage === "error" && (!prev || prev.stage !== "error")) showToast(st.error || "Telefon se nepodařilo načíst", "err");
+      return;
+    }
+    if (prev && !prev.safe_to_disconnect && st.safe_to_disconnect) {
+      showToast("Kopírování dokončeno — telefon můžete odpojit", "ok");
+    }
+    if (!st.safe_to_disconnect) {
+      phoneShow("copy");
+      const frac = st.bytes_total > 0 ? st.bytes_done / st.bytes_total : (st.total ? st.done / st.total : 0);
+      const pct = stage === "disk_scan" ? 0 : Math.min(100, Math.round(frac * 100));
+      $("#ph-stage").textContent = st.stage_label;
+      $("#ph-percent").textContent = stage === "disk_scan" ? "" : `${pct} %`;
+      $("#ph-fill").style.width = `${pct}%`;
+      $("#ph-current").textContent = stage === "disk_scan"
+        ? `${st.disk_root || ""} — zatím ${st.disk_files.toLocaleString("cs-CZ")} fotek a videí`
+        : `${st.done.toLocaleString("cs-CZ")} / ${st.total.toLocaleString("cs-CZ")}${st.current ? " · " + st.current : ""}`;
+      $("#ph-stat-copied").textContent = st.copied.toLocaleString("cs-CZ");
+      $("#ph-stat-dup").textContent = (st.skipped_duplicates + st.skipped_known).toLocaleString("cs-CZ");
+      $("#ph-stat-errors").textContent = st.errors.toLocaleString("cs-CZ");
+      $("#ph-stat-bytes").textContent = st.bytes_total ? `${fmtBytes(st.bytes_done)} / ${fmtBytes(st.bytes_total)}` : "–";
+      $("#ph-stat-speed").textContent = st.speed_bps ? `${fmtBytes(st.speed_bps)}/s` : "–";
+      $("#ph-stat-eta").textContent = st.eta_sec != null && stage === "copying" ? fmtDuration(st.eta_sec) : "–";
+      return;
+    }
+    renderPhoneDone(st, prev);
+  }
+
+  function renderPhoneDone(st, prev) {
+    phoneShow("done");
+    const stage = st.stage;
+    const ok = stage === "done" || st.running;
+    $("#ph-disconnect").classList.toggle("warn", !ok);
+    $("#ph-done-title").textContent = stage === "done" || st.running
+      ? "Hotovo — telefon můžete odpojit"
+      : stage === "stopped" ? "Zastaveno — telefon můžete odpojit" : "Import se nedokončil — telefon můžete odpojit";
+    const skipped = st.skipped_duplicates + st.skipped_known;
+    const parts = [`Zkopírováno ${st.copied.toLocaleString("cs-CZ")} ${pluralWord(st.copied, "soubor", "soubory", "souborů")} do ${st.dest_root || "cílové složky"}.`];
+    if (skipped) parts.push(`${skipped.toLocaleString("cs-CZ")} už na disku bylo — nekopírovalo se.`);
+    if (st.errors) parts.push(`${st.errors} se nepodařilo zkopírovat.`);
+    if (stage === "error" && st.error) parts.push(st.error);
+    if (stage === "stopped" && st.stop_message) parts.push(st.stop_message);
+    $("#ph-done-line").textContent = parts.join(" ");
+    let idx = "";
+    if (stage === "verifying") idx = "Kontroluji, jestli nové soubory nejsou na disku dvakrát…";
+    else if (stage === "indexing") idx = "Spouštím indexaci nových souborů…";
+    else if (st.index_started) idx = "Nové fotky a videa se indexují — průběh uvidíte v horní liště.";
+    else if (st.index_source_id) idx = "Indexace nových souborů se spustí, jakmile doběhne ta, která právě běží.";
+    else if (stage === "done" && st.copied && !$("#ph-index-after").checked) idx = "Indexace je vypnutá — spusťte ji tlačítkem Indexovat, až budete chtít.";
+    $("#ph-index-line").textContent = idx;
+    const errs = st.error_list || [];
+    $("#ph-errors").classList.toggle("hidden", !errs.length);
+    $("#ph-errors").innerHTML = errs.map((e) => `<li>${escHtml(e)}</li>`).join("");
+    if (!st.running && (!prev || prev.running)) {
+      loadStatus().catch(() => {});
+      pollIndexStatus();
+      loadPhoneHistory();
+    }
+    if (!st.running && st.import_id && phoneUi.dupsFor !== st.import_id) {
+      loadPhoneDups(st.import_id);
+    }
+  }
+
+  async function loadPhoneDups(importId) {
+    phoneUi.dupsFor = importId;
+    let d;
+    try {
+      d = await apiJson(`/api/imports/${importId}/duplicates`);
+    } catch (_) {
+      return;
+    }
+    const items = (d.items || []).filter((i) => i.exists);
+    $("#ph-dups").classList.toggle("hidden", !items.length);
+    $("#ph-dup-list").innerHTML = items.map((i) => `
+      <li><input type="checkbox" class="ph-dup-cb" value="${i.id}" aria-label="Vybrat ${escHtml(i.filename)}" />
+        <span class="ph-f-name" title="${escHtml(i.dest_path)}">${escHtml(i.dest_rel || i.dest_path)}<small title="${escHtml(i.dup_of)}">stejný obsah jako: ${escHtml(i.dup_rel || i.dup_of)}</small></span>
+        <span class="ph-f-meta">${escHtml(i.size_human)}</span></li>`).join("");
+    $("#ph-dups h4").textContent = `Duplicity mezi nově zkopírovanými soubory (${items.length})`;
+    updatePhoneDupButton();
+  }
+
+  function updatePhoneDupButton() {
+    const n = $$("#ph-dup-list .ph-dup-cb").filter((cb) => cb.checked).length;
+    $("#ph-dups-delete").disabled = !n;
+    $("#ph-dups-delete").lastChild.textContent = n ? `Smazat vybrané nové kopie (${n})` : "Smazat vybrané nové kopie";
+  }
+
+  async function deletePhoneDups(btn) {
+    const ids = $$("#ph-dup-list .ph-dup-cb").filter((cb) => cb.checked).map((cb) => Number(cb.value));
+    if (!ids.length || !phoneUi.dupsFor) return;
+    const ok = window.confirm(
+      `Smazat ${ids.length} ${pluralWord(ids.length, "novou kopii", "nové kopie", "nových kopií")}?\n\n` +
+      "Původní soubory na disku zůstanou. Ve Windows se soubory přesunou do Koše (u některých USB disků Windows maže rovnou)."
+    );
+    if (!ok) return;
+    await withBusy(btn, async () => {
+      try {
+        const res = await apiJson(`/api/imports/${phoneUi.dupsFor}/delete-duplicates`, { method: "POST", body: JSON.stringify({ file_ids: ids }) });
+        showToast(`Smazáno ${res.deleted} ${pluralWord(res.deleted, "soubor", "soubory", "souborů")} · uvolněno ${res.freed_human}`);
+        if ((res.errors || []).length) showToast(res.errors.slice(0, 2).join(" · "), "err");
+        phoneUi.dupsFor = null;
+        await loadPhoneDups(res.duplicates.import_id);
+        loadStatus().catch(() => {});
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+  }
+
+  async function loadPhoneHistory() {
+    let res;
+    try { res = await apiJson("/api/imports?limit=5"); } catch (_) { return; }
+    phoneUi.history = res.imports || [];
+    const last = phoneUi.history.find((i) => i.status !== "running");
+    const box = $("#ph-last");
+    if (!last) { box.classList.add("hidden"); return; }
+    const when = new Date(last.started_at).toLocaleString("cs-CZ", { day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit" });
+    const s = last.stats || {};
+    box.innerHTML = `<span>Poslední import (${escHtml(when)}, ${escHtml(last.device || "telefon")}): zkopírováno ${s.copied || 0},
+      přeskočeno ${(s.skipped_duplicates || 0) + (s.skipped_known || 0)}.</span>
+      ${last.duplicates_offered ? `<button type="button" class="btn-link" id="ph-last-dups" data-id="${last.id}">Duplicity k vyřešení: ${last.duplicates_offered}</button>` : ""}`;
+    box.classList.remove("hidden");
+  }
+
+  function showPastDuplicates(importId) {
+    const imp = phoneUi.history.find((i) => i.id === importId) || {};
+    phoneShow("done");
+    $("#ph-disconnect").classList.remove("warn");
+    $("#ph-done-title").textContent = "Poslední import";
+    $("#ph-done-line").textContent = `${imp.device || "Telefon"} → ${imp.dest_root || ""}`;
+    $("#ph-index-line").textContent = "";
+    $("#ph-errors").classList.add("hidden");
+    phoneUi.dupsFor = null;
+    loadPhoneDups(importId);
+  }
+
+  async function startPhoneImport(btn) {
+    const dest = $("#ph-dest").value.trim();
+    if (!dest) {
+      showToast("Vyberte, kam se mají fotky a videa zkopírovat", "err");
+      $("#ph-dest").focus();
+      return;
+    }
+    const st = phoneUi.status || {};
+    const chosen = phoneSelectedFolders();
+    const all = chosen.length === (st.folders || []).length;
+    await withBusy(btn, async () => {
+      try {
+        const res = await apiJson("/api/import/start", {
+          method: "POST",
+          body: JSON.stringify({
+            dest_root: dest,
+            layout: $("#ph-layout").value,
+            skip_duplicates: $("#ph-skip-dup").checked,
+            index_after: $("#ph-index-after").checked,
+            folders: all ? null : chosen,
+          }),
+        });
+        phoneUi.dupsFor = null;
+        renderPhoneStatus(res, phoneUi.status);
+        pollPhone();
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+  }
+
+  async function pickPhoneFolder(btn, forDest) {
+    await withBusy(btn, async () => {
+      try {
+        const res = await apiJson("/api/config/pick-folder", {
+          method: "POST", body: JSON.stringify({ initial_dir: forDest ? $("#ph-dest").value : "" }),
+        });
+        if (!res.selected) return;
+        if (forDest) {
+          $("#ph-dest").value = res.path;
+          $("#ph-dest-info").textContent = "";
+        } else {
+          const name = res.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || res.path;
+          startPhoneScan({ kind: "fs", path: res.path, device_name: name }, null);
+        }
+      } catch (e) {
+        showToast(`${e.message} — zadejte cestu ručně.`, "err");
+      }
+    });
+  }
+
+  function bindPhoneEvents() {
+    $("#btn-open-phone").addEventListener("click", openPhoneModal);
+    $("#btn-settings-phone").addEventListener("click", openPhoneModal);
+    $("#phone-close").addEventListener("click", closePhoneModal);
+    $("#ph-cancel").addEventListener("click", closePhoneModal);
+    $("#phone-modal").addEventListener("keydown", (e) => { if (e.key === "Escape") closePhoneModal(); });
+    $("#ph-refresh").addEventListener("click", (e) => withBusy(e.currentTarget, loadPhoneDevices));
+    $("#ph-pick-folder").addEventListener("click", (e) => pickPhoneFolder(e.currentTarget, false));
+    $("#ph-dest-pick").addEventListener("click", (e) => pickPhoneFolder(e.currentTarget, true));
+    $("#ph-devices").addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-dev]");
+      if (!b) return;
+      const d = phoneUi.devices[Number(b.dataset.dev)];
+      const s = d && d.storages[Number(b.dataset.st)];
+      if (!d || !s) return;
+      startPhoneScan({
+        kind: d.kind, device_path: d.device_path || "", device_name: d.name,
+        storage: s.id, storage_name: s.name, path: d.kind === "fs" ? s.id : "",
+      }, b);
+    });
+    $("#ph-folders").addEventListener("change", updatePhoneStartText);
+    $("#ph-skip-dup").addEventListener("change", updatePhoneKnownNote);
+    $("#ph-all").addEventListener("click", () => { $$("#ph-folders input").forEach((cb) => { cb.checked = true; }); updatePhoneStartText(); });
+    $("#ph-none").addEventListener("click", () => { $$("#ph-folders input").forEach((cb) => { cb.checked = false; }); updatePhoneStartText(); });
+    $("#ph-start").addEventListener("click", (e) => startPhoneImport(e.currentTarget));
+    $("#ph-stop").addEventListener("click", async (e) => {
+      await withBusy(e.currentTarget, async () => {
+        try { await apiJson("/api/import/stop", { method: "POST" }); } catch (_) {}
+        pollPhone();
+      });
+    });
+    $("#ph-back").addEventListener("click", async (e) => {
+      await withBusy(e.currentTarget, async () => {
+        try { await apiJson("/api/import/reset", { method: "POST" }); } catch (_) {}
+        phoneUi.status = null;
+        phoneUi.readyKey = null;
+        phoneShow("device");
+        loadPhoneDevices();
+        loadPhoneHistory();
+      });
+    });
+    $("#ph-dup-list").addEventListener("change", updatePhoneDupButton);
+    $("#ph-dups-all").addEventListener("click", () => { $$("#ph-dup-list .ph-dup-cb").forEach((cb) => { cb.checked = true; }); updatePhoneDupButton(); });
+    $("#ph-dups-none").addEventListener("click", () => { $$("#ph-dup-list .ph-dup-cb").forEach((cb) => { cb.checked = false; }); updatePhoneDupButton(); });
+    $("#ph-dups-delete").addEventListener("click", (e) => deletePhoneDups(e.currentTarget));
+    $("#ph-last").addEventListener("click", (e) => {
+      const b = e.target.closest("#ph-last-dups");
+      if (b) showPastDuplicates(Number(b.dataset.id));
+    });
+    // Import mohl běžet už před otevřením stránky
+    apiJson("/api/import/status").then((st) => { if (st.running) { phoneUi.status = st; pollPhone(); } }).catch(() => {});
+  }
+
   async function init() {
     bindEvents();
     bindEditEvents();
     bindStrihAiEvents();
+    bindPhoneEvents();
     loadScopes().catch(() => {});
     bindCustomObjectEvents();
     loadEditProjects().catch(() => {});

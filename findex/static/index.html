@@ -47,6 +47,7 @@
     <symbol id="i-target" viewBox="0 0 20 20"><path d="M3 6.5V4.5A1.5 1.5 0 014.5 3h2M13.5 3h2A1.5 1.5 0 0117 4.5v2M17 13.5v2a1.5 1.5 0 01-1.5 1.5h-2M6.5 17h-2A1.5 1.5 0 013 15.5v-2"/><rect x="7" y="7" width="6" height="6" rx="1"/></symbol>
     <symbol id="i-trash" viewBox="0 0 20 20"><path d="M4 6h12M8 6V4.5h4V6M5.5 6l.8 10h7.4l.8-10"/></symbol>
     <symbol id="i-pin" viewBox="0 0 20 20"><path d="M10 17.5s-5.5-4.9-5.5-9a5.5 5.5 0 0 1 11 0c0 4.1-5.5 9-5.5 9z"/><circle cx="10" cy="8.5" r="2"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 20 20"><rect x="5.5" y="2" width="9" height="16" rx="2"/><path d="M8.5 15h3"/></symbol>
     <symbol id="i-hdd" viewBox="0 0 20 20"><rect x="2.5" y="5" width="15" height="10" rx="2"/><path d="M5.5 12h5"/><circle cx="14" cy="12" r=".6"/></symbol>
   </svg>
   <!-- Horní lišta -->
@@ -104,6 +105,10 @@
       <button type="button" class="btn-primary index-btn" id="btn-open-index" title="Zaindexovat nové fotky a videa z připojeného disku">
         <svg class="icon"><use href="#i-scan"/></svg>
         <span id="index-btn-text">Indexovat</span>
+      </button>
+      <button type="button" class="btn-secondary index-btn" id="btn-open-phone" title="Zkopírovat fotky a videa z telefonu připojeného kabelem">
+        <svg class="icon"><use href="#i-phone"/></svg>
+        <span>Z telefonu</span>
       </button>
       <button class="hdd-pill disconnected" id="hdd-status-btn" title="Klikněte pro nastavení cesty k externímu disku">
         <span class="hdd-dot" aria-hidden="true"></span>
@@ -975,6 +980,14 @@
             </div>
           </form>
 
+          <button type="button" class="pick-folder-btn" id="btn-settings-phone">
+            <span class="pick-folder-icon"><svg class="icon"><use href="#i-phone"/></svg></span>
+            <span class="pick-folder-text">
+              <strong>Importovat z telefonu…</strong>
+              <span>Zkopíruje fotky a videa z telefonu na kabelu do složky na PC nebo disku (v telefonu zůstanou)</span>
+            </span>
+          </button>
+
           <details class="advanced-box" id="cfg-advanced">
             <summary>Zadat cestu ručně</summary>
             <form class="advanced-fields" id="src-manual">
@@ -1007,6 +1020,128 @@
           <button type="button" class="btn-primary" id="settings-index">
             <svg class="icon"><use href="#i-scan"/></svg>Indexovat nové soubory
           </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: IMPORT Z TELEFONU -->
+  <div class="modal-backdrop hidden" id="phone-modal" role="dialog" aria-modal="true" aria-labelledby="phone-title">
+    <div class="dialog-card dialog-wide">
+      <div class="dialog-header">
+        <div>
+          <span class="kicker">Telefon se jen čte · fotky a videa v něm zůstanou</span>
+          <h3 id="phone-title">Import z telefonu</h3>
+        </div>
+        <button type="button" class="icon-btn" id="phone-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="dialog-body">
+
+        <!-- 1) Výběr telefonu -->
+        <section id="ph-step-device">
+          <ol class="ph-howto">
+            <li>Připojte telefon kabelem k počítači a <strong>odemkněte ho</strong>.</li>
+            <li>Android: v oznámení „Nabíjení přes USB“ zvolte <strong>Přenos souborů</strong>. iPhone: potvrďte <strong>Důvěřovat</strong>.</li>
+            <li>Vyberte níže úložiště telefonu (obvykle <em>Interní úložiště</em>).</li>
+          </ol>
+          <div class="ph-devices-head">
+            <span class="muted-xs">Připojená zařízení</span>
+            <button type="button" class="btn-ghost btn-xs" id="ph-refresh"><svg class="icon"><use href="#i-refresh"/></svg>Hledat znovu</button>
+          </div>
+          <ul class="ph-devices" id="ph-devices" aria-live="polite"><li class="muted-sm">Hledám telefony…</li></ul>
+          <p class="muted-xs" id="ph-notes"></p>
+          <button type="button" class="btn-link" id="ph-pick-folder">Telefon se nezobrazuje? Vybrat složku nebo paměťovou kartu ručně…</button>
+          <div class="ph-last hidden" id="ph-last"></div>
+        </section>
+
+        <!-- Připojování / procházení telefonu -->
+        <section id="ph-step-scan" class="hidden">
+          <div class="ph-big"><span class="ph-spinner" aria-hidden="true"></span><strong id="ph-scan-title">Hledám fotky a videa v telefonu…</strong></div>
+          <p class="muted-sm" id="ph-scan-line">–</p>
+          <p class="muted-xs">U telefonu s desítkami tisíc fotek to může trvat několik minut. Telefon nechte odemčený.</p>
+        </section>
+
+        <!-- 2) Co a kam -->
+        <section id="ph-step-ready" class="hidden">
+          <div class="ph-summary" id="ph-summary"></div>
+          <details class="ph-folders-box" id="ph-folders-box">
+            <summary>Složky v telefonu <span class="muted-xs" id="ph-folders-count"></span></summary>
+            <div class="ph-folder-tools">
+              <button type="button" class="btn-link" id="ph-all">Vybrat vše</button>
+              <button type="button" class="btn-link" id="ph-none">Zrušit výběr</button>
+            </div>
+            <ul class="ph-folders" id="ph-folders"></ul>
+          </details>
+
+          <div class="ph-dest">
+            <span class="field-label-text">Kam zkopírovat</span>
+            <div class="ph-dest-row">
+              <input type="text" id="ph-dest" class="input-md" placeholder="např. E:\Fotky\Telefon" />
+              <button type="button" class="btn-secondary" id="ph-dest-pick"><svg class="icon"><use href="#i-folder"/></svg>Vybrat…</button>
+            </div>
+            <span class="muted-xs" id="ph-dest-info"></span>
+          </div>
+          <label class="field-label">
+            <span>Uspořádání</span>
+            <select id="ph-layout" class="select-sm">
+              <option value="date">Podle data — 2025 / 2025-08</option>
+              <option value="phone">Zachovat složky z telefonu (DCIM/Camera, WhatsApp…)</option>
+            </select>
+          </label>
+          <div class="index-options">
+            <label class="checkbox-label"><input type="checkbox" id="ph-skip-dup" checked /><span>Nekopírovat to, co už na cílovém disku je (porovná obsah s celým diskem)</span></label>
+            <label class="checkbox-label"><input type="checkbox" id="ph-index-after" checked /><span>Po zkopírování nové soubory zaindexovat</span></label>
+          </div>
+        </section>
+
+        <!-- 3) Kopírování -->
+        <section id="ph-step-copy" class="hidden">
+          <div class="index-stage-row">
+            <strong id="ph-stage">–</strong>
+            <span id="ph-percent">0 %</span>
+          </div>
+          <div class="progress-track"><span class="progress-fill" id="ph-fill"></span></div>
+          <div class="index-current" id="ph-current">&nbsp;</div>
+          <dl class="index-stats">
+            <div><dt>Zkopírováno</dt><dd id="ph-stat-copied">0</dd></div>
+            <div><dt>Už na disku</dt><dd id="ph-stat-dup">0</dd></div>
+            <div><dt>Chyby</dt><dd id="ph-stat-errors">0</dd></div>
+            <div><dt>Přeneseno</dt><dd id="ph-stat-bytes">–</dd></div>
+            <div><dt>Rychlost</dt><dd id="ph-stat-speed">–</dd></div>
+            <div><dt>Zbývá</dt><dd id="ph-stat-eta">–</dd></div>
+          </dl>
+          <p class="muted-xs">Telefon neodpojujte, dokud se neobjeví „Telefon můžete odpojit“. Soubory v telefonu se nemění.</p>
+        </section>
+
+        <!-- 4) Hotovo -->
+        <section id="ph-step-done" class="hidden">
+          <div class="ph-disconnect" id="ph-disconnect">
+            <svg class="icon"><use href="#i-check"/></svg>
+            <div>
+              <strong id="ph-done-title">Hotovo — telefon můžete odpojit</strong>
+              <span id="ph-done-line">–</span>
+            </div>
+          </div>
+          <p class="muted-sm" id="ph-index-line"></p>
+          <ul class="ph-errors hidden" id="ph-errors"></ul>
+          <div class="ph-dups hidden" id="ph-dups">
+            <h4>Duplicity mezi nově zkopírovanými soubory</h4>
+            <p class="muted-sm">Tyto nové soubory už na disku jsou (stejný obsah). Nic se nesmaže samo — vyberte, co chcete smazat.
+              Smaže se vždy jen <strong>nová kopie</strong>, původní soubor zůstane.</p>
+            <div class="ph-folder-tools">
+              <button type="button" class="btn-link" id="ph-dups-all">Vybrat vše</button>
+              <button type="button" class="btn-link" id="ph-dups-none">Zrušit výběr</button>
+            </div>
+            <ul class="ph-dup-list" id="ph-dup-list"></ul>
+            <button type="button" class="btn-danger" id="ph-dups-delete"><svg class="icon"><use href="#i-trash"/></svg>Smazat vybrané nové kopie</button>
+          </div>
+        </section>
+
+        <div class="dialog-footer">
+          <button type="button" class="btn-ghost" id="ph-cancel">Zavřít</button>
+          <button type="button" class="btn-ghost hidden" id="ph-back">Zpět na výběr telefonu</button>
+          <button type="button" class="btn-secondary hidden" id="ph-stop"><svg class="icon"><use href="#i-stop"/></svg>Zastavit</button>
+          <button type="button" class="btn-primary hidden" id="ph-start"><svg class="icon"><use href="#i-download"/></svg><span id="ph-start-text">Kopírovat</span></button>
         </div>
       </div>
     </div>
