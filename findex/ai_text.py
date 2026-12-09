@@ -70,6 +70,7 @@ class AiTextEngine:
         self._transcriber: Any = None
         self._lock = threading.RLock()
         self.last_model_error: Optional[str] = None
+        self.last_item_error: Optional[str] = None  # poslední chyba jednoho souboru (pro UI)
 
     # --- Modely (líně) ---
 
@@ -150,7 +151,8 @@ class AiTextEngine:
             "video_sec": float(r["video_sec"] or 0.0),
         }
 
-    def pending_ids(self, limit: int = 200) -> List[int]:
+    def pending_ids(self, limit: Optional[int] = 200) -> List[int]:
+        """ID čekajících souborů (nejnovější první); ``limit=None`` = všechny."""
         where, params = self._pending_sql()
         if not where:
             return []
@@ -161,7 +163,7 @@ class AiTextEngine:
             ORDER BY COALESCE(m.taken_at, '') DESC, m.id DESC
             LIMIT ?
             """,
-            params + [int(limit)],
+            params + [-1 if limit is None else int(limit)],
         ).fetchall()
         return [int(r["id"]) for r in rows]
 
@@ -267,6 +269,7 @@ class AiTextEngine:
             raise
         except Exception as exc:
             logger.warning("Popis fotky %s selhal: %s", row["rel_path"], exc)
+            self.last_item_error = f"{row['filename']}: {exc}"[:300]
             self._upsert(int(row["id"]), caption_error=str(exc)[:300])
             return
         self._upsert(int(row["id"]), caption=text, caption_model=self.caption_model_name, caption_at=utc_now_iso(), caption_error=None)
@@ -338,6 +341,7 @@ class AiTextEngine:
             except Exception as exc:
                 failed += 1
                 logger.warning("Popis fotky %s selhal: %s", row["rel_path"], exc)
+                self.last_item_error = f"{row['filename']}: {exc}"[:300]
                 self._upsert(mid, caption_error=str(exc)[:300])
         if ok_ids:
             self.db.sync_fts_for_media_ids(ok_ids)
@@ -358,7 +362,8 @@ class AiTextEngine:
         except ModelUnavailableError:
             raise
         except Exception as exc:
-            logger.warning("Přepis videa %s selhal: %s", row["rel_path"], exc)
+            logger.warning("Přepis videa %s selhal: %s", row["rel_path"], exc, exc_info=True)
+            self.last_item_error = f"{row['filename']}: přepis řeči: {exc}"[:300]
             self._upsert(int(row["id"]), transcript_error=str(exc)[:300])
             return ""
         self._upsert(
@@ -435,7 +440,8 @@ class AiTextEngine:
         except ModelUnavailableError:
             raise
         except Exception as exc:
-            logger.warning("Popis videa %s selhal: %s", row["rel_path"], exc)
+            logger.warning("Popis videa %s selhal: %s", row["rel_path"], exc, exc_info=True)
+            self.last_item_error = f"{row['filename']}: {exc}"[:300]
             self._upsert(int(row["id"]), caption_error=str(exc)[:300])
             return
         if not images:
@@ -536,6 +542,9 @@ class AiTextEngine:
 
         done = 0
         failed = 0
+        skipped = 0  # originál není k dispozici (přesunutý/smazaný soubor nebo odpojený disk)
+        last_error: Optional[str] = None
+        self.last_item_error = None
         photos_done = 0
         videos_done = 0
         video_sec_done = 0.0
@@ -581,7 +590,7 @@ class AiTextEngine:
                 "photos_total": max(photos_total, photos_done),
                 "videos_done": videos_done,
                 "videos_total": max(videos_total, videos_done),
-                "skipped": 0,
+                "skipped": skipped,
                 "errors": failed,
                 "work_done": round(work_done, 2),
                 "work_total": round(max(work_total, work_done), 2),
@@ -591,7 +600,9 @@ class AiTextEngine:
         try:
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="findex-ai-prep") as prep_pool:
                 while not stop_event.is_set():
-                    batch_ids = [i for i in self.pending_ids(100) if i not in seen]
+                    # Vždy celá fronta bez už zkusených souborů: co nejde zpracovat (chybí originál, chyba),
+                    # zůstává čekat na příští běh, ale nesmí zablokovat zbytek fronty.
+                    batch_ids = [i for i in self.pending_ids(None) if i not in seen][:100]
                     if not batch_ids:
                         break
                     for i in batch_ids:
@@ -644,13 +655,24 @@ class AiTextEngine:
                                 else p_rows[0]["filename"]
                             )
                             _emit(label)
-                            preloaded_imgs = cur_fut.result() if cur_fut is not None else [self._photo_image(r) for r in p_rows]
+                            try:
+                                preloaded_imgs = cur_fut.result() if cur_fut is not None else [self._photo_image(r) for r in p_rows]
+                            except Exception as exc:  # noqa: BLE001 — jedna vadná fotka nesmí zastavit celou úlohu
+                                logger.warning("Načtení fotek pro AI popis selhalo: %s", exc, exc_info=True)
+                                preloaded_imgs = [None] * len(p_rows)
                             if stop_event.is_set():
                                 break
                             had_cap = self.captioner.is_loaded
                             t0 = time.monotonic()
-                            with self._lock:
-                                err_n = self._caption_photo_batch(p_rows, preloaded_imgs)
+                            try:
+                                with self._lock:
+                                    err_n = self._caption_photo_batch(p_rows, preloaded_imgs)
+                            except ModelUnavailableError:
+                                raise
+                            except Exception as exc:  # noqa: BLE001
+                                err_n = len(p_rows)
+                                last_error = f"{p_rows[0]['filename']}: {exc}"[:300]
+                                logger.exception("AI popis dávky fotek selhal")
                             dt = max(0.01, time.monotonic() - t0)
                             failed += err_n
                             done += len(p_rows)
@@ -664,9 +686,19 @@ class AiTextEngine:
                             v_row, need_asr, need_cap, _frames = payload
                             dur = max(1.0, float(v_row.get("duration_sec") or 10.0))
                             _emit(str(v_row["filename"] or ""))
-                            pre_audio, pre_scenes = cur_fut.result() if cur_fut is not None else (_UNSET, None)
+                            try:
+                                pre_audio, pre_scenes = cur_fut.result() if cur_fut is not None else (_UNSET, None)
+                            except Exception as exc:  # noqa: BLE001 — vadné video nesmí zastavit celou úlohu
+                                logger.warning("Příprava videa %s selhala: %s", v_row["filename"], exc, exc_info=True)
+                                pre_audio, pre_scenes = _UNSET, None
                             if stop_event.is_set():
                                 break
+                            if need_asr and pre_audio is _UNSET and resolve_media_abs_path(
+                                self.config, str(v_row["rel_path"]), v_row["source_id"]
+                            ) is None:
+                                # Přepis řeči potřebuje originál — zkusí se znovu, až bude soubor k dispozici
+                                skipped += 1
+                                need_asr = False
                             had_cap = self.captioner.is_loaded
                             had_asr = self.transcriber.is_loaded
                             t0 = time.monotonic()
@@ -680,8 +712,9 @@ class AiTextEngine:
                                 self.db.sync_fts_for_media_ids([int(v_row["id"])])
                             except ModelUnavailableError:
                                 raise
-                            except Exception:
+                            except Exception as exc:  # noqa: BLE001
                                 failed += 1
+                                last_error = f"{v_row['filename']}: {exc}"[:300]
                                 logger.exception("AI popis %s selhal", v_row["id"])
                             dt = max(0.01, time.monotonic() - t0)
                             done += 1
@@ -697,7 +730,13 @@ class AiTextEngine:
                     _emit("")
         finally:
             self.release_vram()
-        return {"processed": done, "failed": failed, "interrupted": stop_event.is_set()}
+        return {
+            "processed": done,
+            "failed": failed,
+            "skipped": skipped,
+            "last_error": last_error or self.last_item_error,
+            "interrupted": stop_event.is_set(),
+        }
 
 
 def clean_existing_transcripts(db: FindexDB) -> int:

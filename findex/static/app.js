@@ -3857,6 +3857,25 @@
   // --- AI popisy a přepisy řeči (úloha na pozadí) ---
   const aiUi = { timer: null, st: null };
 
+  // Shrnutí posledního doběhnutého běhu úlohy na pozadí (přeskočené soubory bez originálu, chyby)
+  function bgLastRunNote(st) {
+    const r = st && st.result;
+    if (!r || st.running) return null;
+    const skipped = Number(r.skipped || 0);
+    const failed = Number(r.failed || 0);
+    if (!skipped && !failed) return null;
+    const pending = Number((st.totals && st.totals.pending) || 0);
+    const fmt = (n) => n.toLocaleString("cs-CZ");
+    const parts = [];
+    if (skipped) parts.push(`${fmt(skipped)} přeskočeno — originál není na disku (soubor přesunutý/smazaný nebo odpojený disk)`);
+    if (failed) parts.push(`${fmt(failed)} s chybou${r.last_error ? ` (${r.last_error})` : ""}`);
+    return {
+      blocked: pending > 0 && skipped + failed >= pending,
+      pending,
+      text: `Poslední běh: ${parts.join(" · ")}`,
+    };
+  }
+
   function renderAiStatus(st) {
     const prevEnabled = aiUi.st && aiUi.st.enabled;
     aiUi.st = st;
@@ -3875,6 +3894,7 @@
     $("#ai-line").textContent = parts.join(" · ") || "–";
     const running = !!st.running;
     const done = !t.pending;
+    const aiNote = bgLastRunNote(st);
     let title = "Popisy fotek a přepis řeči";
     let cls = "";
     if (running) {
@@ -3886,6 +3906,9 @@
     } else if (done) {
       title = "Popisy a přepisy jsou hotové";
       cls = "ok";
+    } else if (aiNote && aiNote.blocked) {
+      title = `${aiNote.pending} souborů nejde zpracovat`;
+      cls = "warn";
     } else if (st.paused_by_user) {
       title = `Pozastaveno — čeká ${t.pending} souborů`;
     } else {
@@ -3910,6 +3933,8 @@
       if (st.eta_sec != null) info.push(`zbývá ≈ ${fmtDuration(st.eta_sec)}`);
       else if (st.total > 0) info.push("zbývá: počítám…");
       curText = info.join(" · ");
+    } else if (aiNote) {
+      curText = aiNote.text;
     }
     $("#ai-current").textContent = curText;
     renderIndexStatus(lastIndexStatus || { running: false, stage: "idle" });
@@ -3966,6 +3991,7 @@
     $("#analysis-line").textContent = parts.join(" · ");
     const running = !!st.running;
     const done = !t.pending;
+    const anNote = bgLastRunNote(st);
     let title = "Analýza záběrů a zvuků";
     let cls = "";
     if (running) {
@@ -3977,6 +4003,9 @@
     } else if (done) {
       title = "Analýza záběrů je hotová";
       cls = "ok";
+    } else if (anNote && anNote.blocked) {
+      title = `${anNote.pending} souborů nejde zpracovat`;
+      cls = "warn";
     } else if (st.paused_by_user) {
       title = `Pozastaveno — čeká ${t.pending} souborů`;
     } else {
@@ -4001,6 +4030,8 @@
       if (st.eta_sec != null) info.push(`zbývá ≈ ${fmtDuration(st.eta_sec)}`);
       else if (st.total > 0) info.push("zbývá: počítám…");
       curText = info.join(" · ");
+    } else if (anNote) {
+      curText = anNote.text;
     }
     $("#analysis-current").textContent = curText;
     renderIndexStatus(lastIndexStatus || { running: false, stage: "idle" });
