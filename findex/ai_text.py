@@ -13,6 +13,7 @@ po indexaci (dá se zastavit a příště naváže) a pro otevřenou fotku i hne
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import re
 import logging
@@ -24,11 +25,12 @@ from PIL import Image, ImageOps
 
 from findex.config import FindexConfig, resolve_media_abs_path
 from findex.db import FindexDB, utc_now_iso
-from findex.hf_models import ModelUnavailableError
+from findex.hf_models import ModelUnavailableError, extract_audio, recommended_caption_batch_size
 
 logger = logging.getLogger(__name__)
 
 SCENE_FRAMES_FOR_SUMMARY = 6
+_UNSET = object()
 
 
 _GENERIC_FOLDER = re.compile(
@@ -254,8 +256,8 @@ class AiTextEngine:
         self.db.sync_fts_for_media_ids([int(media_id)])
         return self.media_ai(media_id)
 
-    def _caption_photo(self, row: Any) -> None:
-        img = self._photo_image(row)
+    def _caption_photo(self, row: Any, preloaded_img: Any = _UNSET) -> None:
+        img = self._photo_image(row) if preloaded_img is _UNSET else preloaded_img
         if img is None:
             self._upsert(int(row["id"]), caption_error="Obrázek nejde načíst (odpojený disk a chybí náhled).")
             return
@@ -269,12 +271,90 @@ class AiTextEngine:
             return
         self._upsert(int(row["id"]), caption=text, caption_model=self.caption_model_name, caption_at=utc_now_iso(), caption_error=None)
 
-    def _transcribe(self, row: Any) -> str:
+    def _caption_photo_batch(
+        self,
+        rows: Sequence[Dict[str, Any]],
+        preloaded_imgs: Sequence[Optional[Image.Image]],
+    ) -> int:
+        """Popíše dávku fotek v jednom průchodu na GPU a uloží najednou. Vrací počet chyb."""
+        valid: List[Tuple[Dict[str, Any], Image.Image, str]] = []
+        missing_ids: List[int] = []
+        for row, img in zip(rows, preloaded_imgs):
+            if img is None:
+                missing_ids.append(int(row["id"]))
+            else:
+                valid.append((row, img, folder_context(row["folder"])))
+
+        for mid in missing_ids:
+            self._upsert(mid, caption_error="Obrázek nejde načíst (odpojený disk a chybí náhled).")
+
+        failed = len(missing_ids)
+        if not valid:
+            return failed
+
+        batch_fn = getattr(self.captioner, "describe_photos_batch", None)
+        texts: Optional[List[str]] = None
+        if batch_fn is not None and len(valid) > 1:
+            try:
+                texts = batch_fn([(img, ctx) for _row, img, ctx in valid])
+            except ModelUnavailableError:
+                raise
+            except Exception as exc:
+                logger.warning("Dávkový popis fotek selhal (%s) — zkouším po jedné", exc)
+                texts = None
+
+        now = utc_now_iso()
+        ok_ids: List[int] = []
+        if texts is not None and len(texts) == len(valid):
+            with self.db.transaction() as tx:
+                for (row, _img, _ctx), text in zip(valid, texts):
+                    mid = int(row["id"])
+                    tx.execute(
+                        """
+                        INSERT INTO media_ai_text(media_id, caption, caption_model, caption_at, caption_error)
+                        VALUES (?, ?, ?, ?, NULL)
+                        ON CONFLICT(media_id) DO UPDATE SET
+                            caption = excluded.caption,
+                            caption_model = excluded.caption_model,
+                            caption_at = excluded.caption_at,
+                            caption_error = NULL
+                        """,
+                        (mid, text, self.caption_model_name, now),
+                    )
+                    ok_ids.append(mid)
+            if ok_ids:
+                self.db.sync_fts_for_media_ids(ok_ids)
+            return failed
+
+        # Fallback po jedné fotce (při chybě jedné fotky nespadne celá dávka)
+        for row, img, ctx in valid:
+            mid = int(row["id"])
+            try:
+                text = self.captioner.describe_photo(img, context=ctx)
+                self._upsert(mid, caption=text, caption_model=self.caption_model_name, caption_at=utc_now_iso(), caption_error=None)
+                ok_ids.append(mid)
+            except ModelUnavailableError:
+                raise
+            except Exception as exc:
+                failed += 1
+                logger.warning("Popis fotky %s selhal: %s", row["rel_path"], exc)
+                self._upsert(mid, caption_error=str(exc)[:300])
+        if ok_ids:
+            self.db.sync_fts_for_media_ids(ok_ids)
+        return failed
+
+    def _transcribe(self, row: Any, preloaded_audio: Any = _UNSET) -> str:
         abs_path = resolve_media_abs_path(self.config, str(row["rel_path"]), row["source_id"])
-        if abs_path is None:
+        if abs_path is None and preloaded_audio is _UNSET:
             return ""  # přepis potřebuje originál — zkusí se příště, až bude disk připojený
         try:
-            res = self.transcriber.transcribe(str(abs_path))
+            transcribe_audio = getattr(self.transcriber, "transcribe_audio", None)
+            if preloaded_audio is not _UNSET and transcribe_audio is not None:
+                res = transcribe_audio(preloaded_audio)
+            else:
+                if abs_path is None:
+                    return ""
+                res = self.transcriber.transcribe(str(abs_path))
         except ModelUnavailableError:
             raise
         except Exception as exc:
@@ -292,27 +372,61 @@ class AiTextEngine:
         )
         return str(res.get("text") or "")
 
-    def _caption_video(self, row: Any, transcript: str, stop_event: Optional[threading.Event]) -> None:
-        conn = self.db._get_conn()
-        frames = conn.execute(
+    def _video_scene_frames(self, media_id: int) -> List[Dict[str, Any]]:
+        rows = self.db._get_conn().execute(
             """
             SELECT id, timestamp_sec, end_timestamp_sec, thumb_rel_path FROM video_frames
             WHERE media_id = ? AND (scene_rep_frame_id IS NULL OR scene_rep_frame_id = id) ORDER BY timestamp_sec
             """,
-            (int(row["id"]),),
+            (int(media_id),),
         ).fetchall()
-        chosen = pick_evenly(frames, max(1, int(self.config.caption_max_video_scenes)))
-        images: List[Image.Image] = []
+        chosen = pick_evenly(rows, max(1, int(self.config.caption_max_video_scenes)))
+        return [dict(r) for r in chosen]
+
+    def _load_video_scenes(
+        self,
+        row: Dict[str, Any],
+        chosen: Sequence[Dict[str, Any]],
+        stop_event: Optional[threading.Event] = None,
+    ) -> List[Tuple[Dict[str, Any], Image.Image]]:
+        loaded: List[Tuple[Dict[str, Any], Image.Image]] = []
+        for fr in chosen:
+            if stop_event is not None and stop_event.is_set():
+                return loaded
+            img = self._scene_image(row, fr)
+            if img is not None:
+                loaded.append((fr, img))
+        return loaded
+
+    def _caption_video(
+        self,
+        row: Any,
+        transcript: str,
+        stop_event: Optional[threading.Event],
+        preloaded_scenes: Optional[Sequence[Tuple[Dict[str, Any], Image.Image]]] = None,
+    ) -> None:
+        if preloaded_scenes is not None:
+            loaded = list(preloaded_scenes)
+        else:
+            chosen = self._video_scene_frames(int(row["id"]))
+            loaded = self._load_video_scenes(dict(row), chosen, stop_event=stop_event)
+        if stop_event is not None and stop_event.is_set():
+            return
+        images = [img for _fr, img in loaded]
         scene_rows: List[Tuple[int, float, Optional[float], str]] = []
         try:
-            for fr in chosen:
-                if stop_event is not None and stop_event.is_set():
-                    return
-                img = self._scene_image(row, fr)
-                if img is None:
-                    continue
-                images.append(img)
-                scene_rows.append((int(fr["id"]), float(fr["timestamp_sec"]), fr["end_timestamp_sec"], self.captioner.describe_scene(img)))
+            if images:
+                batch_scenes = getattr(self.captioner, "describe_scenes_batch", None)
+                if batch_scenes is not None and len(images) > 1:
+                    caps = batch_scenes(images)
+                else:
+                    caps = []
+                    for img in images:
+                        if stop_event is not None and stop_event.is_set():
+                            return
+                        caps.append(self.captioner.describe_scene(img))
+                for (fr, _img), cap in zip(loaded, caps):
+                    scene_rows.append((int(fr["id"]), float(fr["timestamp_sec"]), fr["end_timestamp_sec"], cap))
             summary = ""
             if images or transcript:
                 frames_for_summary = pick_evenly(images, SCENE_FRAMES_FOR_SUMMARY)
@@ -367,12 +481,49 @@ class AiTextEngine:
             "enabled": {"captions": bool(self.config.enable_captions), "transcripts": bool(self.config.enable_transcripts)},
         }
 
+    def _prefetch_unit(
+        self,
+        unit: Tuple[str, Any],
+        stop_event: threading.Event,
+    ) -> Any:
+        """Běží na CPU vlákně, zatímco GPU zpracovává předchozí dávku / video."""
+        kind, payload = unit
+        if kind == "photos":
+            return [self._photo_image(r) if not stop_event.is_set() else None for r in payload]
+        row, need_asr, need_cap, frames = payload
+        audio: Any = _UNSET
+        if need_asr and not stop_event.is_set() and hasattr(self.transcriber, "transcribe_audio"):
+            abs_path = resolve_media_abs_path(self.config, str(row["rel_path"]), row["source_id"])
+            if abs_path is not None:
+                audio = extract_audio(str(abs_path))
+        scenes: Optional[List[Tuple[Dict[str, Any], Image.Image]]] = None
+        if need_cap and not stop_event.is_set():
+            scenes = self._load_video_scenes(row, frames, stop_event=stop_event)
+        return audio, scenes
+
+    def _fetch_pending_rows(self, ids: Sequence[int]) -> List[Dict[str, Any]]:
+        if not ids:
+            return []
+        ph = ",".join("?" for _ in ids)
+        rows = self.db._get_conn().execute(
+            f"""
+            SELECT m.id, m.filename, m.rel_path, m.source_id, m.folder, m.thumb_rel_path,
+                   m.media_type, m.duration_sec,
+                   a.caption_at, a.transcript_at, a.transcript
+            FROM media_files m LEFT JOIN media_ai_text a ON a.media_id = m.id
+            WHERE m.id IN ({ph})
+            """,
+            [int(i) for i in ids],
+        ).fetchall()
+        by_id = {int(r["id"]): dict(r) for r in rows}
+        return [by_id[int(i)] for i in ids if int(i) in by_id]
+
     def run_pending(
         self,
         progress: Optional[Callable[[Dict[str, Any]], None]] = None,
         stop_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
-        """Projde všechno, co ještě nemá popis / přepis (nejnovější fotky první)."""
+        """Projde všechno, co ještě nemá popis / přepis (s GPU dávkováním a CPU přednačítáním)."""
         stop_event = stop_event or threading.Event()
         wl = self.pending_workload()
         photos_total = int(wl["photos"])
@@ -381,6 +532,7 @@ class AiTextEngine:
         total = photos_total + videos_total
         video_work_total = 2.0 * videos_total + video_sec_total
         work_total = float(photos_total) + 0.35 * video_work_total
+        photo_bs = max(1, recommended_caption_batch_size(self.config))
 
         done = 0
         failed = 0
@@ -437,52 +589,112 @@ class AiTextEngine:
             })
 
         try:
-            while not stop_event.is_set():
-                batch = [i for i in self.pending_ids(100) if i not in seen]
-                if not batch:
-                    break
-                for mid in batch:
-                    if stop_event.is_set():
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="findex-ai-prep") as prep_pool:
+                while not stop_event.is_set():
+                    batch_ids = [i for i in self.pending_ids(100) if i not in seen]
+                    if not batch_ids:
                         break
-                    seen.add(mid)
-                    row = self.db._get_conn().execute(
-                        "SELECT filename, media_type, duration_sec FROM media_files WHERE id = ?",
-                        (mid,),
-                    ).fetchone()
-                    fname = row["filename"] if row else ""
-                    is_video = bool(row and row["media_type"] == "video")
-                    dur = max(1.0, float((row["duration_sec"] if row else None) or 10.0)) if is_video else 0.0
-                    _emit(fname)
-                    had_cap = self.captioner.is_loaded
-                    had_asr = self.transcriber.is_loaded
-                    t0 = time.monotonic()
-                    try:
-                        self.process_media(mid, stop_event=stop_event)
-                    except ModelUnavailableError:
-                        raise
-                    except Exception:
-                        failed += 1
-                        logger.exception("AI popis %s selhal", mid)
-                    dt = max(0.01, time.monotonic() - t0)
-                    done += 1
-                    if is_video:
-                        videos_done += 1
-                        video_sec_done += dur
-                        w_vid = 2.0 + dur
-                        video_work_done += w_vid
-                        if (had_asr or not self.config.enable_transcripts) and (had_cap or not self.config.enable_captions):
-                            video_time += dt
-                            video_work_sampled += w_vid
-                        elif first_video_rate is None:
-                            first_video_rate = min(2.0, max(0.05, dt / w_vid))
-                    else:
-                        photos_done += 1
-                        if had_cap or not self.config.enable_captions:
-                            photo_time += dt
-                            photo_samples += 1
-                        elif first_photo_rate is None:
-                            first_photo_rate = min(5.0, max(0.1, dt))
-                _emit("")
+                    for i in batch_ids:
+                        seen.add(i)
+                    rows = self._fetch_pending_rows(batch_ids)
+                    if not rows:
+                        break
+
+                    # Seskupit fotky do GPU dávek (např. 6 fotek najednou) a videa do připravených úloh
+                    units: List[Tuple[str, Any]] = []
+                    photo_buf: List[Dict[str, Any]] = []
+                    video_units: List[Tuple[str, Any]] = []
+                    for r in rows:
+                        if r["media_type"] == "photo":
+                            if self.config.enable_captions and r.get("caption_at") is None:
+                                photo_buf.append(r)
+                                if len(photo_buf) >= photo_bs:
+                                    units.append(("photos", photo_buf))
+                                    photo_buf = []
+                        else:
+                            need_asr = bool(self.config.enable_transcripts and r.get("transcript_at") is None)
+                            need_cap = bool(self.config.enable_captions and r.get("caption_at") is None)
+                            frames = self._video_scene_frames(int(r["id"])) if need_cap else []
+                            video_units.append(("video", (r, need_asr, need_cap, frames)))
+                    if photo_buf:
+                        units.append(("photos", photo_buf))
+                    units.extend(video_units)
+                    if not units:
+                        break
+
+                    # 1-krokové přednačítání na CPU, zatímco GPU běží předchozí dávku / video
+                    next_fut: Optional[Future[Any]] = prep_pool.submit(self._prefetch_unit, units[0], stop_event)
+                    for idx, unit in enumerate(units):
+                        if stop_event.is_set():
+                            if next_fut is not None:
+                                next_fut.cancel()
+                            break
+                        cur_fut = next_fut
+                        if idx + 1 < len(units):
+                            next_fut = prep_pool.submit(self._prefetch_unit, units[idx + 1], stop_event)
+                        else:
+                            next_fut = None
+
+                        kind, payload = unit
+                        if kind == "photos":
+                            p_rows: List[Dict[str, Any]] = payload
+                            label = (
+                                f"{p_rows[0]['filename']} (+{len(p_rows) - 1})"
+                                if len(p_rows) > 1
+                                else p_rows[0]["filename"]
+                            )
+                            _emit(label)
+                            preloaded_imgs = cur_fut.result() if cur_fut is not None else [self._photo_image(r) for r in p_rows]
+                            if stop_event.is_set():
+                                break
+                            had_cap = self.captioner.is_loaded
+                            t0 = time.monotonic()
+                            with self._lock:
+                                err_n = self._caption_photo_batch(p_rows, preloaded_imgs)
+                            dt = max(0.01, time.monotonic() - t0)
+                            failed += err_n
+                            done += len(p_rows)
+                            photos_done += len(p_rows)
+                            if had_cap or not self.config.enable_captions:
+                                photo_time += dt
+                                photo_samples += len(p_rows)
+                            elif first_photo_rate is None:
+                                first_photo_rate = min(5.0, max(0.1, dt / max(1, len(p_rows))))
+                        else:
+                            v_row, need_asr, need_cap, _frames = payload
+                            dur = max(1.0, float(v_row.get("duration_sec") or 10.0))
+                            _emit(str(v_row["filename"] or ""))
+                            pre_audio, pre_scenes = cur_fut.result() if cur_fut is not None else (_UNSET, None)
+                            if stop_event.is_set():
+                                break
+                            had_cap = self.captioner.is_loaded
+                            had_asr = self.transcriber.is_loaded
+                            t0 = time.monotonic()
+                            try:
+                                with self._lock:
+                                    transcript_text = str(v_row.get("transcript") or "")
+                                    if need_asr:
+                                        transcript_text = self._transcribe(v_row, preloaded_audio=pre_audio)
+                                    if not stop_event.is_set() and need_cap:
+                                        self._caption_video(v_row, transcript_text, stop_event, preloaded_scenes=pre_scenes)
+                                self.db.sync_fts_for_media_ids([int(v_row["id"])])
+                            except ModelUnavailableError:
+                                raise
+                            except Exception:
+                                failed += 1
+                                logger.exception("AI popis %s selhal", v_row["id"])
+                            dt = max(0.01, time.monotonic() - t0)
+                            done += 1
+                            videos_done += 1
+                            video_sec_done += dur
+                            w_vid = 2.0 + dur
+                            video_work_done += w_vid
+                            if (had_asr or not self.config.enable_transcripts) and (had_cap or not self.config.enable_captions):
+                                video_time += dt
+                                video_work_sampled += w_vid
+                            elif first_video_rate is None:
+                                first_video_rate = min(2.0, max(0.05, dt / w_vid))
+                    _emit("")
         finally:
             self.release_vram()
         return {"processed": done, "failed": failed, "interrupted": stop_event.is_set()}

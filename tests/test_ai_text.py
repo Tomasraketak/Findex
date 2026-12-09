@@ -287,4 +287,114 @@ def test_index_job_manager_weights_video_size_in_eta(monkeypatch, tmp_path):
     assert ai.status()["eta_sec"] == 105.0
 
 
+def test_vision_captioner_batch_and_oom_halving(monkeypatch, tmp_path):
+    import contextlib
+    import sys
+    import types
+    import numpy as np
+    from findex.hf_models import VisionCaptioner
+
+    batch_sizes_seen = []
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self._arr = np.asarray(arr)
+            self.shape = self._arr.shape
+
+        def to(self, _dev):
+            return self
+
+        def __getitem__(self, item):
+            return _FakeTensor(self._arr[item])
+
+    class _FakeTokenizer:
+        padding_side = "right"
+        pad_token_id = None
+        eos_token_id = 2
+
+    class _FakeProcessor:
+        tokenizer = _FakeTokenizer()
+
+        def apply_chat_template(self, messages, **kwargs):
+            n = len(messages)
+            assert kwargs.get("padding") is True
+            assert self.tokenizer.padding_side == "left"
+            return {"input_ids": _FakeTensor(np.zeros((n, 5), dtype=np.int64))}
+
+        def batch_decode(self, new_tokens, skip_special_tokens=True):
+            return [f"Popis #{i}" for i in range(new_tokens.shape[0])]
+
+    class _FakeModel:
+        def generate(self, **kwargs):
+            n = kwargs["input_ids"].shape[0]
+            batch_sizes_seen.append(n)
+            if n > 2:
+                raise RuntimeError("CUDA out of memory")
+            return _FakeTensor(np.zeros((n, 8), dtype=np.int64))
+
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(inference_mode=contextlib.nullcontext))
+    monkeypatch.setattr("findex.hf_models._release_cuda", lambda: None)
+
+    cfg = FindexConfig(data_dir=str(tmp_path / "data"), caption_batch_size=4)
+    cap = VisionCaptioner(cfg)
+    cap._model = _FakeModel()
+    cap._processor = _FakeProcessor()
+    cap.device = "cuda"
+
+    imgs = [(Image.new("RGB", (64, 64), (i * 50, 20, 20)), "") for i in range(4)]
+    out = cap.describe_photos_batch(imgs)
+    assert len(out) == 4
+    # Zkusilo 4 -> OOM -> rozpůlilo na 2 + 2 a obě uspěly
+    assert batch_sizes_seen == [4, 2, 2]
+    assert cap._batch_supported is True
+
+
+def test_ai_text_engine_batches_photos_and_video_scenes(tmp_path):
+    from findex.ai_text import AiTextEngine
+    from findex.hf_models import MockCaptioner
+
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    for i, color in enumerate([(200, 40, 40), (40, 160, 60), (40, 70, 200), (230, 210, 40)]):
+        Image.new("RGB", (320, 240), color).save(archive / f"img_{i}.jpg")
+    _create_test_video_mp4(archive / "clip.mp4")
+
+    cfg = FindexConfig(
+        archive_root=str(archive),
+        data_dir=str(tmp_path / "data"),
+        cpu_workers=2,
+        enable_ocr=False,
+        caption_batch_size=3,
+    )
+    app = create_app(cfg, mock_ai=True)
+    app.state.ai_engine._transcriber = FakeTranscriber()
+
+    photo_batches = []
+    scene_batches = []
+
+    class _SpyCaptioner(MockCaptioner):
+        def describe_photos_batch(self, items):
+            photo_batches.append(len(items))
+            return super().describe_photos_batch(items)
+
+        def describe_scenes_batch(self, images):
+            scene_batches.append(len(images))
+            return super().describe_scenes_batch(images)
+
+    app.state.ai_engine._captioner = _SpyCaptioner()
+    client = TestClient(app)
+    client.post("/api/index/start", json={"with_post": False})
+    assert _wait(client, "/api/index/status")["stage"] == "done"
+
+    engine: AiTextEngine = app.state.ai_engine
+    res = engine.run_pending()
+    assert res["failed"] == 0
+    assert engine.pending_count() == 0
+    # 4 fotky při caption_batch_size=3 -> jedna dávka 3 fotky (a 1 samostatná fotka)
+    assert 3 in photo_batches
+    # Scény videa zpracovány dávkově jedním voláním
+    assert len(scene_batches) >= 1 and scene_batches[0] >= 2
+
+
+
 

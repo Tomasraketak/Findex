@@ -72,6 +72,7 @@ class FindexConfig:
     caption_model: str = "Qwen/Qwen3-VL-2B-Instruct"
     caption_language: str = "cs"
     caption_max_video_scenes: int = 12
+    caption_batch_size: int = 0  # 0 = automaticky podle VRAM (6 na 16 GB, 4 na 12 GB, 2 na 8 GB, 1 na CPU)
     whisper_model: str = "openai/whisper-large-v3-turbo"
     enable_captions: bool = True
     enable_transcripts: bool = True

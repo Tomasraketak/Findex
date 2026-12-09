@@ -218,6 +218,30 @@ def _fit(img: Image.Image, max_side: int) -> Image.Image:
     return img
 
 
+def recommended_caption_batch_size(config: FindexConfig) -> int:
+    """Optimální velikost GPU dávky pro Qwen-VL podle dostupné VRAM (případně ruční nastavení)."""
+    configured = int(getattr(config, "caption_batch_size", 0) or 0)
+    if configured > 0:
+        return max(1, min(16, configured))
+    if (config.device or "auto").lower().strip() == "cpu":
+        return 1
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return 1
+        total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        if total_gb >= 14.0:
+            return 6
+        if total_gb >= 10.0:
+            return 4
+        if total_gb >= 6.0:
+            return 2
+        return 1
+    except Exception:
+        return 1
+
+
 class VisionCaptioner:
     def __init__(self, config: FindexConfig) -> None:
         self.config = config
@@ -228,6 +252,7 @@ class VisionCaptioner:
         self._lock = threading.RLock()
         self.device = "cpu"
         self.dtype = None
+        self._batch_supported = True
 
     @property
     def is_loaded(self) -> bool:
@@ -243,6 +268,11 @@ class VisionCaptioner:
             loader = getattr(transformers, "AutoModelForImageTextToText", None) or getattr(transformers, "AutoModelForVision2Seq")
             self.device, self.dtype = _device_and_dtype(self.config)
             self._processor = hf_from_pretrained(AutoProcessor.from_pretrained, self.model_id, self.config)
+            tok = getattr(self._processor, "tokenizer", None)
+            if tok is not None:
+                tok.padding_side = "left"
+                if getattr(tok, "pad_token_id", None) is None and getattr(tok, "eos_token_id", None) is not None:
+                    tok.pad_token_id = tok.eos_token_id
             model = hf_from_pretrained(
                 loader.from_pretrained, self.model_id, self.config,
                 dtype=self.dtype if self.device == "cuda" else None,
@@ -276,6 +306,61 @@ class VisionCaptioner:
             text = self._processor.batch_decode(new_tokens, skip_special_tokens=True)[0]
         return clean_caption(text)
 
+    def _generate_batch(
+        self,
+        items: Sequence[tuple[Sequence[Image.Image], str]],
+        max_new_tokens: int,
+    ) -> List[str]:
+        if not items:
+            return []
+        self.load()
+        if len(items) == 1 or not self._batch_supported or self.device == "cpu":
+            return [self._generate(imgs, prompt, max_new_tokens) for imgs, prompt in items]
+
+        import torch
+
+        assert self._model is not None and self._processor is not None
+        batch_messages = [
+            [{"role": "user", "content": [{"type": "image", "image": im} for im in imgs] + [{"type": "text", "text": prompt}]}]
+            for imgs, prompt in items
+        ]
+        try:
+            with self._lock:
+                tok = getattr(self._processor, "tokenizer", None)
+                if tok is not None:
+                    tok.padding_side = "left"
+                inputs = self._processor.apply_chat_template(
+                    batch_messages,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    padding=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                )
+                inputs = {k: (v.to(self.device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+                with torch.inference_mode():
+                    out = self._model.generate(
+                        **inputs, max_new_tokens=max_new_tokens, do_sample=False, repetition_penalty=1.05
+                    )
+                prompt_len = inputs["input_ids"].shape[1]
+                new_tokens = out[:, prompt_len:]
+                texts = self._processor.batch_decode(new_tokens, skip_special_tokens=True)
+            if len(texts) != len(items):
+                raise RuntimeError(f"Batched decode returned {len(texts)} != {len(items)}")
+            return [clean_caption(t) for t in texts]
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "out of memory" in msg or "cuda" in msg and "memory" in msg:
+                _release_cuda()
+                if len(items) > 1:
+                    mid = len(items) // 2
+                    logger.info("Qwen-VL batch OOM (n=%d) — půlím dávku", len(items))
+                    return self._generate_batch(items[:mid], max_new_tokens) + self._generate_batch(items[mid:], max_new_tokens)
+                raise
+            logger.info("Qwen-VL dávkový režim nepodporován (%s) — přepínám na jednotlivé snímky", exc)
+            self._batch_supported = False
+            return [self._generate(imgs, prompt, max_new_tokens) for imgs, prompt in items]
+
     def _context(self, context: str) -> str:
         context = re.sub(r"\s+", " ", context or "").strip()
         return PROMPTS[self.lang]["context"].format(path=context[:160]) if context else ""
@@ -283,8 +368,29 @@ class VisionCaptioner:
     def describe_photo(self, img: Image.Image, context: str = "") -> str:
         return self._generate([_fit(img, 896)], PROMPTS[self.lang]["photo"] + self._context(context), 180)
 
+    def describe_photos_batch(self, items: Sequence[tuple[Image.Image, str]]) -> List[str]:
+        if not items:
+            return []
+        prepared = [([_fit(img, 896)], PROMPTS[self.lang]["photo"] + self._context(ctx)) for img, ctx in items]
+        bs = recommended_caption_batch_size(self.config)
+        out: List[str] = []
+        for i in range(0, len(prepared), bs):
+            out.extend(self._generate_batch(prepared[i : i + bs], 180))
+        return out
+
     def describe_scene(self, img: Image.Image) -> str:
         return self._generate([_fit(img, 640)], PROMPTS[self.lang]["scene"], 70)
+
+    def describe_scenes_batch(self, images: Sequence[Image.Image]) -> List[str]:
+        if not images:
+            return []
+        prompt = PROMPTS[self.lang]["scene"]
+        prepared = [([_fit(img, 640)], prompt) for img in images]
+        bs = min(8, max(2, recommended_caption_batch_size(self.config)))
+        out: List[str] = []
+        for i in range(0, len(prepared), bs):
+            out.extend(self._generate_batch(prepared[i : i + bs], 70))
+        return out
 
     def describe_video(self, frames: Sequence[Image.Image], speech: str = "", context: str = "") -> str:
         p = PROMPTS[self.lang]
@@ -318,8 +424,14 @@ class MockCaptioner:
     def describe_photo(self, img: Image.Image, context: str = "") -> str:
         return f"Obrázek, ve kterém převládá {self._color(img)} barva."
 
+    def describe_photos_batch(self, items: Sequence[tuple[Image.Image, str]]) -> List[str]:
+        return [self.describe_photo(img, ctx) for img, ctx in items]
+
     def describe_scene(self, img: Image.Image) -> str:
         return f"Scéna s převahou barvy: {self._color(img)}."
+
+    def describe_scenes_batch(self, images: Sequence[Image.Image]) -> List[str]:
+        return [self.describe_scene(img) for img in images]
 
     def describe_video(self, frames: Sequence[Image.Image], speech: str = "", context: str = "") -> str:
         cols = ", ".join(dict.fromkeys(self._color(f) for f in frames))
@@ -452,8 +564,7 @@ class SpeechTranscriber:
             self._pipe = None
         _release_cuda()
 
-    def transcribe(self, path: str) -> Dict[str, Any]:
-        audio = extract_audio(path)
+    def transcribe_audio(self, audio: Optional[np.ndarray]) -> Dict[str, Any]:
         if not has_audible_sound(audio):
             return {"segments": [], "text": "", "has_audio": audio is not None, "language": None}
         self.load()
@@ -482,6 +593,9 @@ class SpeechTranscriber:
             "language": None,
         }
 
+    def transcribe(self, path: str) -> Dict[str, Any]:
+        return self.transcribe_audio(extract_audio(path))
+
 
 class MockTranscriber:
     model_id = "mock-whisper"
@@ -492,6 +606,9 @@ class MockTranscriber:
 
     def unload(self) -> None:
         pass
+
+    def transcribe_audio(self, audio: Optional[np.ndarray]) -> Dict[str, Any]:
+        return {"segments": [], "text": "", "has_audio": False, "language": None}
 
     def transcribe(self, path: str) -> Dict[str, Any]:
         return {"segments": [], "text": "", "has_audio": False, "language": None}
