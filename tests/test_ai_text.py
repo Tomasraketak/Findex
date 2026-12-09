@@ -128,3 +128,49 @@ def test_old_database_gets_ai_text_column():
         db = FindexDB(str(p))
         cols = [r[1] for r in db._get_conn().execute("PRAGMA table_info(media_fts)")]
         assert "ai_text" in cols
+
+
+def test_ai_text_job_manager_computes_elapsed_and_eta(monkeypatch):
+    from findex.jobs import AiTextJobManager
+
+    class _DummyEngine:
+        def totals(self):
+            return {"pending": 10}
+
+        def pending_count(self):
+            return 10
+
+    now = [1000.0]
+    monkeypatch.setattr("findex.jobs.time.time", lambda: now[0])
+
+    mgr = AiTextJobManager(_DummyEngine())
+    assert mgr.status()["eta_sec"] is None
+    assert mgr.status()["elapsed_sec"] == 0.0
+
+    # Simulujeme běžící úlohu: start v t=1000, načtení modelu 15 s, pak 1 položka / 2 s
+    mgr._state.update(running=True, stage="starting", started_at=1000.0)
+    now[0] = 1005.0
+    mgr._on_progress({"done": 0, "total": 10, "current": "a.jpg"})
+    assert mgr.status()["eta_sec"] is None
+
+    # První dokončená položka (t=1020) nastaví referenční bod po načtení modelu
+    now[0] = 1020.0
+    mgr._on_progress({"done": 1, "total": 10, "current": "b.jpg"})
+    # Fallback z work_started_at: 15s / 1 * 9 = 135s
+    assert mgr.status()["eta_sec"] == 135.0
+    assert mgr.status()["elapsed_sec"] == 20.0
+
+    # Další 3 položky za 6 s -> rychlost 2 s/položka, zbývá 6 položek -> ETA = 12 s
+    now[0] = 1026.0
+    mgr._on_progress({"done": 4, "total": 10, "current": "e.jpg"})
+    st = mgr.status()
+    assert st["eta_sec"] == 12.0
+    assert st["elapsed_sec"] == 26.0
+
+    # Po dokončení je ETA None a elapsed_sec zafixované na finished_at - started_at
+    mgr._state.update(running=False, stage="done", finished_at=1038.0)
+    now[0] = 1100.0
+    st_done = mgr.status()
+    assert st_done["eta_sec"] is None
+    assert st_done["elapsed_sec"] == 38.0
+

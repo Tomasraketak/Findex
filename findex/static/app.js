@@ -3102,6 +3102,7 @@
       const pct = total > 0 ? Math.min(99, Math.floor((100 * done) / total)) : null;
       btn.classList.add("running");
       txt.textContent = pct === null ? "Popisuji…" : `Popisuji ${pct} %`;
+      btn.title = aiSt.eta_sec != null ? `AI popisy a přepisy · zbývá ≈ ${fmtDuration(aiSt.eta_sec)}` : "AI popisy a přepisy běží na pozadí";
       bar.classList.remove("hidden");
       bar.classList.toggle("indeterminate", pct === null);
       fill.style.width = `${pct || 0}%`;
@@ -3109,6 +3110,7 @@
     }
 
     btn.classList.remove("running");
+    btn.title = "";
     txt.textContent = "Indexovat";
     bar.classList.add("hidden");
     bar.classList.remove("indeterminate");
@@ -3122,13 +3124,14 @@
     const running = Boolean(st.running);
     const finished = !running && ["done", "stopped", "error"].includes(st.stage);
     const indeterminate = running && ["starting", "scanning"].includes(st.stage);
-    const aiRunning = Boolean(typeof aiUi !== "undefined" && aiUi.st && aiUi.st.running);
+    const aiSt = typeof aiUi !== "undefined" ? aiUi.st : null;
+    const aiRunning = Boolean(aiSt && aiSt.running);
     const phase1DoneAiRunning = !running && st.stage === "done" && aiRunning;
 
     let frac = indexFraction(st);
     if (st.stage === "faces" || st.stage === "duplicates" || st.stage === "done") frac = 1;
 
-    // Odhad zbývajícího času z rychlosti od začátku vlastního zpracování (bez procházení disku)
+    // Odhad zbývajícího času: ve Fázi 1 z rychlosti zpracování, ve Fázi 2 z AI popisů/přepisů
     let eta = "–";
     if (running && frac !== null && !indeterminate) {
       if (indexUi.procStart === null) {
@@ -3137,7 +3140,19 @@
       }
       const spent = st.elapsed_sec - indexUi.procStart;
       const gained = frac - indexUi.procDone0;
-      if (spent > 5 && gained > 0.005 && frac < 1) eta = "≈ " + fmtDuration((spent / gained) * (1 - frac));
+      if (spent > 3 && gained > 0.0005 && frac < 1) {
+        eta = "≈ " + fmtDuration((spent / gained) * (1 - frac));
+      } else if (frac < 1) {
+        eta = "počítám…";
+      }
+    } else if (phase1DoneAiRunning) {
+      eta = aiSt.eta_sec != null ? "≈ " + fmtDuration(aiSt.eta_sec) : "počítám…";
+    }
+
+    let elapsedSec = st.elapsed_sec;
+    if (phase1DoneAiRunning) {
+      const chained = aiSt.started_at && st.finished_at && Math.abs(aiSt.started_at - st.finished_at) <= 60;
+      elapsedSec = chained ? Number(st.elapsed_sec || 0) + Number(aiSt.elapsed_sec || 0) : Number(aiSt.elapsed_sec || st.elapsed_sec || 0);
     }
 
     // Lišta nahoře (zohledňuje i běžící AI popisy a přepisy řeči)
@@ -3177,7 +3192,7 @@
       ? Number(st.result.photos_errors || 0) + Number(st.result.videos_errors || 0)
       : Number(st.errors || 0);
     $("#index-stat-errors").textContent = n(totalErrors);
-    $("#index-stat-elapsed").textContent = fmtDuration(st.elapsed_sec);
+    $("#index-stat-elapsed").textContent = fmtDuration(elapsedSec);
     $("#index-stat-eta").textContent = eta;
 
     const resBox = $("#index-result");
@@ -3740,7 +3755,18 @@
     btn.textContent = running ? "Pozastavit" : "Spustit";
     $("#ai-track").classList.toggle("hidden", !running);
     if (running && st.total) $("#ai-fill").style.width = `${Math.min(100, (100 * st.done) / st.total).toFixed(1)}%`;
-    $("#ai-current").textContent = st.stage === "error" && st.error ? st.error : running && st.current ? st.current : "";
+    let curText = "";
+    if (st.stage === "error" && st.error) {
+      curText = st.error;
+    } else if (running) {
+      const info = [];
+      if (st.current) info.push(st.current);
+      if (st.total > 0) info.push(`${Math.min(99, Math.floor((100 * (st.done || 0)) / st.total))} %`);
+      if (st.eta_sec != null) info.push(`zbývá ≈ ${fmtDuration(st.eta_sec)}`);
+      else if (st.total > 0) info.push("zbývá: počítám…");
+      curText = info.join(" · ");
+    }
+    $("#ai-current").textContent = curText;
     if (lastIndexStatus) renderIndexStatus(lastIndexStatus);
     else syncTopbarJobIndicator();
   }

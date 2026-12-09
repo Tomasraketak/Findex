@@ -459,6 +459,9 @@ class AiTextJobManager:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._state: Dict[str, Any] = self._blank()
+        self._work_started_at: Optional[float] = None
+        self._first_done_at: Optional[float] = None
+        self._first_done: int = 0
         self.paused_by_user = False
 
     @staticmethod
@@ -472,6 +475,8 @@ class AiTextJobManager:
             "current": "",
             "started_at": None,
             "finished_at": None,
+            "elapsed_sec": 0.0,
+            "eta_sec": None,
             "result": None,
             "error": None,
         }
@@ -482,8 +487,33 @@ class AiTextJobManager:
             return bool(self._state["running"])
 
     def status(self) -> Dict[str, Any]:
+        now = time.time()
         with self._lock:
             st = dict(self._state)
+            work_started = self._work_started_at
+            first_done_at = self._first_done_at
+            first_done = self._first_done
+        started_at = st.get("started_at")
+        if started_at:
+            end = now if st["running"] else (st.get("finished_at") or now)
+            st["elapsed_sec"] = round(max(0.0, end - started_at), 1)
+        else:
+            st["elapsed_sec"] = 0.0
+        eta: Optional[float] = None
+        done = int(st.get("done") or 0)
+        total = int(st.get("total") or 0)
+        if st["running"] and total > 0 and done < total:
+            rem = total - done
+            # Preferujeme rychlost až po dokončení první položky (nezkreslí ji načítání modelu)
+            if first_done_at is not None and done > first_done:
+                dt = now - first_done_at
+                if dt >= 2.0:
+                    eta = round((dt / (done - first_done)) * rem, 1)
+            if eta is None and work_started is not None and done >= 1:
+                dt = now - work_started
+                if dt >= 3.0:
+                    eta = round((dt / done) * rem, 1)
+        st["eta_sec"] = eta
         st["paused_by_user"] = self.paused_by_user
         try:
             st["totals"] = self.engine.totals()
@@ -507,6 +537,9 @@ class AiTextJobManager:
             if not user and self.engine.pending_count() == 0:
                 return dict(self._state)
             self._state = self._blank()
+            self._work_started_at = None
+            self._first_done_at = None
+            self._first_done = 0
             self._state.update(running=True, stage="starting", stage_label=self.labels["starting"], started_at=time.time())
             self._stop.clear()
             self._thread = threading.Thread(target=self._run, name="findex-ai-text", daemon=True)
@@ -542,13 +575,20 @@ class AiTextJobManager:
             t.join(timeout=timeout)
 
     def _on_progress(self, ev: Dict[str, Any]) -> None:
+        now = time.time()
         with self._lock:
             if self._stop.is_set():
                 return
+            done = int(ev.get("done") or 0)
+            if self._work_started_at is None:
+                self._work_started_at = now
+            if done > 0 and self._first_done_at is None:
+                self._first_done_at = now
+                self._first_done = done
             self._state.update(
                 stage="working",
                 stage_label=self.labels["working"],
-                done=int(ev.get("done") or 0),
+                done=done,
                 total=int(ev.get("total") or 0),
                 current=str(ev.get("current") or ""),
             )
