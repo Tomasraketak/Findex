@@ -396,5 +396,50 @@ def test_ai_text_engine_batches_photos_and_video_scenes(tmp_path):
     assert len(scene_batches) >= 1 and scene_batches[0] >= 2
 
 
+def test_whisper_cleanup_kills_intra_segment_loops_and_cleans_db(tmp_path):
+    import json
+    from findex.ai_text import clean_existing_transcripts
+
+    crazy_loop = (
+        "Köszönöm, " + "hogy megtaláltad, " * 30 + "Sorry. " * 6
+    ).strip()
+    segs = [
+        {"start": 2.0, "end": 5.0, "text": "Tady jsme dorazili na kopec, je krásný výhled."},
+        {"start": 25.0, "end": 26.0, "text": crazy_loop},
+        {"start": 26.0, "end": 26.5, "text": "Sorry."},
+        {"start": 30.0, "end": 33.0, "text": "Tak jedem dál dolů."},
+    ]
+    cleaned = clean_segments(segs, None)
+    assert [s["text"] for s in cleaned] == [
+        "Tady jsme dorazili na kopec, je krásný výhled.",
+        "Tak jedem dál dolů.",
+    ]
+
+    # Také musí vyhodit čisté opakování jednoho slova v jednom segmentu
+    assert clean_segments([{"start": 0.0, "end": 3.0, "text": "Sorry. Sorry. Sorry. Sorry."}], None) == []
+
+    # Pročištění už uložených přepisů v SQLite DB
+    db = FindexDB(str(tmp_path / "findex.db"))
+    mid = db.upsert_media({
+        "rel_path": "v.mp4",
+        "filename": "v.mp4",
+        "folder": "",
+        "media_type": "video",
+        "file_size": 100,
+        "mtime": 1.0,
+        "status": "ok",
+    })
+    with db.transaction() as tx:
+        tx.execute(
+            "INSERT INTO media_ai_text(media_id, transcript, transcript_json, transcript_at) VALUES (?, ?, ?, '2025-01-01')",
+            (mid, crazy_loop + " Sorry.", json.dumps(segs[1:3], ensure_ascii=False)),
+        )
+    assert clean_existing_transcripts(db) == 1
+    row = db._get_conn().execute("SELECT transcript, transcript_json FROM media_ai_text WHERE media_id = ?", (mid,)).fetchone()
+    assert row["transcript"] == ""
+    assert json.loads(row["transcript_json"]) == []
+
+
+
 
 

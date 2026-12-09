@@ -698,3 +698,37 @@ class AiTextEngine:
         finally:
             self.release_vram()
         return {"processed": done, "failed": failed, "interrupted": stop_event.is_set()}
+
+
+def clean_existing_transcripts(db: FindexDB) -> int:
+    """Pročistí už uložené přepisy řeči v DB od zacyklených Whisper halucinací (rychlé, bez AI)."""
+    from findex.hf_models import clean_segments
+
+    conn = db._get_conn()
+    rows = conn.execute(
+        "SELECT media_id, transcript, transcript_json FROM media_ai_text WHERE transcript IS NOT NULL AND transcript != ''"
+    ).fetchall()
+    updated_ids: List[int] = []
+    updates: List[Tuple[str, str, int]] = []
+    for r in rows:
+        mid = int(r["media_id"])
+        old_text = str(r["transcript"] or "")
+        try:
+            segs = json.loads(r["transcript_json"] or "[]")
+        except Exception:
+            segs = []
+        if not isinstance(segs, list):
+            continue
+        cleaned = clean_segments(segs, None)
+        new_text = " ".join(s["text"] for s in cleaned)
+        if new_text != old_text or len(cleaned) != len(segs):
+            updates.append((new_text, json.dumps(cleaned, ensure_ascii=False), mid))
+            updated_ids.append(mid)
+    if updates:
+        with db.transaction() as tx:
+            tx.executemany(
+                "UPDATE media_ai_text SET transcript = ?, transcript_json = ? WHERE media_id = ?",
+                updates,
+            )
+        db.sync_fts_for_media_ids(updated_ids)
+    return len(updated_ids)

@@ -563,6 +563,18 @@ def create_app(
         threading.Thread(target=_warm_vectors, name="findex-warm-vectors", daemon=True).start()
         if db.get_meta("events_built", "0") != "2":
             threading.Thread(target=lambda: (_rebuild_events(), db.set_meta("events_built", "2")), daemon=True).start()
+        if db.get_meta("transcripts_cleaned", "0") != "1":
+            def _clean_old_transcripts() -> None:
+                try:
+                    from findex.ai_text import clean_existing_transcripts
+
+                    n = clean_existing_transcripts(db)
+                    if n:
+                        logger.info("Pročištěno %d uložených přepisů od Whisper smyček", n)
+                    db.set_meta("transcripts_cleaned", "1")
+                except Exception:
+                    logger.debug("Pročištění přepisů selhalo", exc_info=True)
+            threading.Thread(target=_clean_old_transcripts, name="findex-clean-transcripts", daemon=True).start()
         yield
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
         await run_in_threadpool(phone_job.shutdown)

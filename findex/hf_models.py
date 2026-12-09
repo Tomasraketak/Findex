@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import threading
+import zlib
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import numpy as np
@@ -444,12 +445,63 @@ class MockCaptioner:
 
 SAMPLE_RATE = 16000
 
-# Typické „halucinace“ Whisperu na tichu nebo hudbě (hlavně z titulků, na kterých se učil)
+# Typické „halucinace“ Whisperu na tichu, větru nebo hudbě (hlavně z YouTube titulků v různých jazycích)
 _HALLUCINATIONS = re.compile(
     r"(titulky vytvořil|titulky (pro|od)|www\.|\.cz\b|\.com\b|děkuji za pozornost|díky za sledování|"
-    r"thanks? (you )?for watching|subtitles? by|amara\.org|odebírejte|subscribe|♪|\[hudba\]|\[music\])",
+    r"thanks? (you )?for watching|thank you for listening|subtitles? by|amara\.org|odebírejte|subscribe|"
+    r"♪|\[hudba\]|\[music\]|\[applause\]|\[potlesk\]|köszönöm,?\s*hogy|köszönöm a figyelmet|"
+    r"feliratot készítette|untertitel von|sous-titres|ご視聴ありがとう|请不吝点赞|mbc\s*뉴스)",
     re.IGNORECASE,
 )
+
+# Krátké výplně, které Whisper sype po zacyklení nebo do šumu/hudby
+_TRAILING_NOISE = re.compile(
+    r"^(sorry|thank you|thanks|thank you very much|bye|bye-bye|okay|ok|oh|ah|uh|um|hmm|hm|huh|"
+    r"köszönöm|köszönöm szépen|danke|vielen dank|merci|gracias|obrigado|спасибо|you)[.!?,…\s]*$",
+    re.IGNORECASE,
+)
+
+_WORD_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
+
+
+def _is_looping_text(text: str) -> bool:
+    """Detekuje zacyklený výstup Whisperu uvnitř jednoho segmentu (např. „hogy megtaláltad“ × 50)."""
+    raw = text.strip()
+    if not raw:
+        return True
+    # 1. Vysoký kompresní poměr = text je z většiny opakující se smyčka
+    raw_bytes = raw.encode("utf-8", errors="ignore")
+    if len(raw_bytes) >= 48:
+        ratio = len(raw_bytes) / max(1, len(zlib.compress(raw_bytes, level=6)))
+        if ratio >= 2.2:
+            return True
+
+    words = [w.lower() for w in _WORD_RE.findall(raw)]
+    n = len(words)
+    if n < 3:
+        return False
+
+    # 2. Stejná 1–6slovná fráze opakovaná těsně za sebou (>= 4× pro 1 slovo, >= 3× pro víceslovnou)
+    max_k = min(6, n // 3)
+    for k in range(1, max_k + 1):
+        need = 4 if k == 1 else 3
+        run = 1
+        i = 0
+        while i + 2 * k <= n:
+            if words[i : i + k] == words[i + k : i + 2 * k]:
+                run += 1
+                if run >= need:
+                    return True
+                i += k
+            else:
+                run = 1
+                i += 1
+
+    # 3. Extrémně nízká pestrost slov v delším segmentu (např. „Sorry. Sorry. ...“ promíchané s dalším slovem)
+    if n >= 8 and len(set(words)) / n <= 0.30:
+        return True
+
+    return False
 
 
 def extract_audio(path: str, max_seconds: Optional[float] = None) -> Optional[np.ndarray]:
@@ -490,17 +542,31 @@ def has_audible_sound(audio: Optional[np.ndarray], db_threshold: float = -45.0, 
 
 
 def clean_segments(segments: List[Dict[str, Any]], audio: Optional[np.ndarray] = None) -> List[Dict[str, Any]]:
-    """Vyhodí halucinace na tichu, známé fráze z titulků a zacyklená opakování."""
+    """Vyhodí halucinace na tichu/hudbě, známé fráze z titulků a zacyklená opakování."""
     levels = speech_activity(audio) if audio is not None and audio.size else None
     out: List[Dict[str, Any]] = []
+    dropped_loop_at: Optional[float] = None
     for seg in segments:
         text = re.sub(r"\s+", " ", str(seg.get("text") or "")).strip()
-        if len(text) < 2 or _HALLUCINATIONS.search(text):
-            continue
         start = float(seg.get("start") or 0.0)
         end = float(seg.get("end") or start)
         if end < start:
             end = start
+        if len(text) < 2 or _HALLUCINATIONS.search(text):
+            dropped_loop_at = end
+            continue
+        if _is_looping_text(text):
+            dropped_loop_at = end
+            continue
+        # Fyzikálně nemožná rychlost řeči (zkolabovaný timestamp Whisperu: např. 40 slov za 1 s)
+        dur = max(0.5, end - start)
+        words = _WORD_RE.findall(text)
+        if len(words) >= 12 and (len(words) / dur) > 10.0:
+            dropped_loop_at = end
+            continue
+        # Dozvuková krátká halucinace hned za vyhozenou smyčkou (např. [0:26] Sorry.)
+        if dropped_loop_at is not None and (start - dropped_loop_at) <= 5.0 and _TRAILING_NOISE.match(text):
+            continue
         if levels is not None and levels.size:
             a, b = int(start / 0.5), max(int(start / 0.5) + 1, int(np.ceil(end / 0.5)))
             window = levels[a:b]
@@ -510,9 +576,18 @@ def clean_segments(segments: List[Dict[str, Any]], audio: Optional[np.ndarray] =
             out[-1]["end"] = max(out[-1]["end"], end)
             continue
         out.append({"start": round(start, 2), "end": round(end, 2), "text": text})
-    # celý přepis z jedné opakované fráze = halucinace
+    # Celý přepis jen z jednoho opakovaného šumu („Sorry.“ × 3) nebo dominantní opakující se fráze
+    if len(out) >= 2 and all(_TRAILING_NOISE.match(s["text"]) for s in out):
+        return []
     if len(out) >= 4 and len({s["text"].lower() for s in out}) == 1:
         return []
+    if len(out) >= 5:
+        from collections import Counter
+
+        counts = Counter(s["text"].lower() for s in out)
+        top_text, top_n = counts.most_common(1)[0]
+        if top_n >= 4 and top_n / len(out) >= 0.55:
+            out = [s for s in out if s["text"].lower() != top_text]
     return out
 
 
@@ -569,14 +644,47 @@ class SpeechTranscriber:
             return {"segments": [], "text": "", "has_audio": audio is not None, "language": None}
         self.load()
         assert self._pipe is not None
+        base_gen: Dict[str, Any] = {"task": "transcribe"}
+        lang = getattr(self.config, "whisper_language", None)
+        if lang:
+            base_gen["language"] = str(lang).strip()
+        # Ochrana proti zacyklení a halucinacím Whisperu na hudbě/šumu (s fallbackem pro starší transformers)
+        gen_candidates = [
+            {
+                **base_gen,
+                "condition_on_prev_tokens": False,
+                "compression_ratio_threshold": 1.6,
+                "logprob_threshold": -1.0,
+                "no_speech_threshold": 0.6,
+                "no_repeat_ngram_size": 6,
+                "repetition_penalty": 1.08,
+            },
+            {
+                **base_gen,
+                "no_repeat_ngram_size": 6,
+                "repetition_penalty": 1.08,
+            },
+            base_gen,
+        ]
         with self._lock:
-            res = self._pipe(
-                {"raw": audio, "sampling_rate": SAMPLE_RATE},
-                return_timestamps=True,
-                chunk_length_s=30,
-                batch_size=8,
-                generate_kwargs={"task": "transcribe"},
-            )
+            res = None
+            last_err: Optional[Exception] = None
+            for gen_kw in gen_candidates:
+                try:
+                    res = self._pipe(
+                        {"raw": audio, "sampling_rate": SAMPLE_RATE},
+                        return_timestamps=True,
+                        chunk_length_s=30,
+                        batch_size=8,
+                        generate_kwargs=gen_kw,
+                    )
+                    break
+                except (TypeError, ValueError) as exc:
+                    last_err = exc
+                    continue
+            if res is None:
+                assert last_err is not None
+                raise last_err
         raw = []
         for ch in res.get("chunks") or []:
             ts = ch.get("timestamp") or (0.0, None)

@@ -74,6 +74,7 @@ class FindexConfig:
     caption_max_video_scenes: int = 12
     caption_batch_size: int = 0  # 0 = automaticky podle VRAM (6 na 16 GB, 4 na 12 GB, 2 na 8 GB, 1 na CPU)
     whisper_model: str = "openai/whisper-large-v3-turbo"
+    whisper_language: Optional[str] = None  # None = automatická detekce jazyka (nebo např. "cs")
     enable_captions: bool = True
     enable_transcripts: bool = True
     # Analýza záběrů pro střih: kvalita (ostrost, expozice, roztřesení), pohyb, nejlepší momenty
