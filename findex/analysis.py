@@ -412,7 +412,8 @@ class ClapAudioEncoder:
         with torch.inference_mode():
             out = fn(**inputs)
         if not isinstance(out, torch.Tensor):  # novější transformers vrací objekt
-            out = getattr(out, "pooler_output", None) or out[0]
+            pool = getattr(out, "pooler_output", None)
+            out = pool if pool is not None else out[0]
         return l2_normalize(out.float().cpu().numpy())
 
     def encode_audio(self, clips: Sequence[np.ndarray]) -> np.ndarray:
@@ -682,6 +683,9 @@ class ShotAnalyzer:
         except ModelUnavailableError as exc:
             self._audio_failed = str(exc)
             logger.warning("Zvuky se nerozpoznávají: %s", exc)
+            return out, False
+        except Exception as exc:  # noqa: BLE001 — chyba CLAPu nesmí shodit analýzu obrazu a highlightů
+            logger.warning("Rozpoznání zvuků selhalo (analýza obrazu pokračuje): %s", exc, exc_info=True)
             return out, False
         sims = emb @ labels.T
         logits = sims * float(getattr(self.audio_encoder, "logit_scale", 30.0))

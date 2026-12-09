@@ -1452,6 +1452,9 @@ def create_app(
             res = analyzer.process_media(media_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Analýza média %s selhala", media_id)
+            raise HTTPException(status_code=500, detail=f"Analýza selhala: {exc}")
         if res.get("skipped"):
             raise HTTPException(status_code=503, detail=f"Nejde analyzovat: {res['skipped']}.")
         return {"result": res, "analysis": analyzer.media_analysis(media_id)}

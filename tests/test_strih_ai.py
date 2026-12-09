@@ -453,3 +453,46 @@ def test_mcp_tools_for_new_features(env):
     assert "in_sec=2.0" in call("get_collection", {"collection_id": cid})
     assert "event_id=" in call("list_events", {})
     assert "kvalita" in call("get_media", {"media_id": ids["shaky"]})
+
+
+def test_clap_feats_handles_pooler_output_tensor_object(monkeypatch, tmp_path):
+    import contextlib
+    import sys
+    import types
+    from findex.analysis import ClapAudioEncoder
+    from findex.config import FindexConfig
+
+    class _Tensor:
+        def __init__(self, arr):
+            self._arr = np.asarray(arr, dtype=np.float32)
+
+        def __bool__(self):
+            raise RuntimeError("Boolean value of Tensor with more than one value is ambiguous")
+
+        def to(self, _dev):
+            return self
+
+        def float(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    class _Output:
+        def __init__(self, pool):
+            self.pooler_output = pool
+
+        def __getitem__(self, idx):
+            raise AssertionError("fallback out[0] should not be touched when pooler_output is not None")
+
+    fake_torch = types.SimpleNamespace(Tensor=_Tensor, inference_mode=contextlib.nullcontext)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    enc = ClapAudioEncoder(FindexConfig(data_dir=str(tmp_path / "data")))
+    vecs = enc._feats(lambda **kw: _Output(_Tensor([[3.0, 4.0]])), {"x": _Tensor([[1.0]])})
+    assert vecs.shape == (1, 2)
+    assert abs(float(vecs[0, 0]) - 0.6) < 1e-5
+
