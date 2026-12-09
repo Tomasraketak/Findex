@@ -610,11 +610,66 @@
   }
 
 
+  let loadingMore = false;
+
+  async function loadMoreGallery() {
+    if (loadingMore || state.tab !== "gallery") return;
+    if (state.search.items.length >= state.search.total) return;
+    const wrap = $("#load-more-wrap");
+    if (!wrap || wrap.classList.contains("hidden")) return;
+    const btn = $("#btn-load-more");
+    loadingMore = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Načítám další…";
+    }
+    try {
+      state.search.offset = state.search.items.length;
+      await runSearch(false);
+    } finally {
+      loadingMore = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Načíst další výsledky";
+      }
+      // Pokud je spodní okraj na velké obrazovce pořád v dohledu, načti plynule další stránku
+      requestAnimationFrame(maybeAutoLoadMore);
+    }
+  }
+
+  function maybeAutoLoadMore() {
+    if (loadingMore || state.tab !== "gallery") return;
+    if (state.search.items.length >= state.search.total) return;
+    const wrap = $("#load-more-wrap");
+    if (!wrap || wrap.classList.contains("hidden")) return;
+    const rect = wrap.getBoundingClientRect();
+    if (rect.top <= window.innerHeight + 700) {
+      loadMoreGallery();
+    }
+  }
+
+  function setupGalleryInfiniteScroll() {
+    const wrap = $("#load-more-wrap");
+    if (!wrap) return;
+    if ("IntersectionObserver" in window) {
+      const io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) loadMoreGallery();
+        },
+        { rootMargin: "700px 0px" }
+      );
+      io.observe(wrap);
+    }
+    window.addEventListener("scroll", maybeAutoLoadMore, { passive: true });
+    window.addEventListener("resize", maybeAutoLoadMore, { passive: true });
+  }
+
   async function runSearch(reset = true) {
     const seq = ++searchSeq;
     if (reset) {
       state.search.offset = 0;
       state.search.items = [];
+      loadingMore = false;
     }
     renderActiveFilterChips();
 
@@ -662,6 +717,7 @@
         aiFlag;
       $("#load-more-wrap").classList.toggle("hidden", shown >= data.total);
       $("#gallery-empty").classList.toggle("hidden", data.total > 0 || Boolean(state.status && !state.status.stats.total_files));
+      if (reset && shown < data.total) requestAnimationFrame(maybeAutoLoadMore);
     } catch (e) {
       if (seq === searchSeq) showToast(`Chyba vyhledávání: ${e.message}`, "err");
     }
@@ -4862,12 +4918,8 @@
       renderSidebarObjects();
       runSearch(true);
     });
-    $("#btn-load-more").addEventListener("click", (e) =>
-      withBusy(e.currentTarget, () => {
-        state.search.offset = state.search.items.length;
-        return runSearch(false);
-      })
-    );
+    $("#btn-load-more").addEventListener("click", () => loadMoreGallery());
+    setupGalleryInfiniteScroll();
     $("#btn-toggle-sidebar").addEventListener("click", () => {
       $("#filter-sidebar").classList.toggle("open");
     });

@@ -18,9 +18,11 @@ Fotky dostanou ostrost a expozici. Originály se jen čtou (FFmpeg / Pillow).
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import json
 import logging
 import math
+import os
 import subprocess
 import threading
 import time
@@ -34,6 +36,32 @@ from findex.db import FindexDB, utc_now_iso
 from findex.env_check import CREATE_NO_WINDOW, find_ffmpeg_executable
 from findex.hf_models import ModelUnavailableError
 from findex.vectors import VectorStore, l2_normalize
+
+# Nižší priorita pro FFmpeg na pozadí, aby počítač zůstal plynulý pro běžnou práci
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000 if os.name == "nt" else 0
+BG_CREATION_FLAGS = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+
+
+def _bg_popen_kwargs() -> Dict[str, Any]:
+    kw: Dict[str, Any] = {"creationflags": BG_CREATION_FLAGS}
+    if os.name != "nt":
+        def _nice() -> None:
+            try:
+                os.nice(10)
+            except OSError:
+                pass
+        kw["preexec_fn"] = _nice
+    return kw
+
+
+def recommended_analysis_workers(config: FindexConfig) -> int:
+    """Počet CPU vláken pro analýzu záběrů — šetrný, aby zůstal výkon pro kancelářskou práci."""
+    configured = int(getattr(config, "analysis_cpu_workers", 0) or 0)
+    if configured > 0:
+        return max(1, min(8, configured))
+    cpus = os.cpu_count() or 4
+    # Na 16vláknovém Ryzenu 9700X = 4 vlákna (~35–50 % CPU), na 8vláknovém = 2 vlákna
+    return max(2, min(4, cpus // 4)) if cpus >= 6 else 1
 
 logger = logging.getLogger(__name__)
 
@@ -314,12 +342,12 @@ def decode_gray_frames(path: str, fps: float, max_seconds: Optional[float] = Non
     ffmpeg = find_ffmpeg_executable()
     if not ffmpeg:
         raise RuntimeError("Nenašel jsem ffmpeg")
-    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", path, "-an", "-sn", "-dn"]
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "2", "-i", path, "-an", "-sn", "-dn"]
     if max_seconds:
         cmd += ["-t", f"{float(max_seconds):.2f}"]
     cmd += ["-vf", f"fps={fps},scale={FRAME_W}:{FRAME_H},format=gray", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
     frame_bytes = FRAME_W * FRAME_H
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **_bg_popen_kwargs())
     frames: List[np.ndarray] = []
     try:
         assert proc.stdout is not None
@@ -340,10 +368,10 @@ def decode_audio(path: str, sr: int = AUDIO_SR) -> Optional[np.ndarray]:
     ffmpeg = find_ffmpeg_executable()
     if not ffmpeg:
         return None
-    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", path, "-vn", "-sn", "-dn",
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "2", "-i", path, "-vn", "-sn", "-dn",
            "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1"]
     try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3600, creationflags=CREATE_NO_WINDOW)
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3600, **_bg_popen_kwargs())
     except Exception:
         return None
     if not res.stdout:
@@ -612,16 +640,23 @@ class ShotAnalyzer:
         row = conn.execute("SELECT * FROM media_files WHERE id = ?", (int(media_id),)).fetchone()
         if row is None:
             raise KeyError(media_id)
+        row_d = dict(row)
+        abs_path = resolve_media_abs_path(self.config, str(row_d["rel_path"]), row_d["source_id"])
+        if abs_path is None:
+            # Bez originálu nejde měřit — zkusí se příště, až bude disk připojený
+            return {"skipped": "disk není připojený"}
+        if row_d["media_type"] == "video":
+            fps = max(1.0, min(15.0, float(self.config.analysis_fps or 5.0)))
+            measured = self._measure_video(str(abs_path), fps, bool(self.config.enable_audio_tags), stop_event)
+            with self._lock:
+                return self._finalize_video(row_d, measured)
+        measured = self._measure_photo(str(abs_path))
         with self._lock:
-            abs_path = resolve_media_abs_path(self.config, str(row["rel_path"]), row["source_id"])
-            if abs_path is None:
-                # Bez originálu nejde měřit — zkusí se příště, až bude disk připojený
-                return {"skipped": "disk není připojený"}
-            if row["media_type"] == "video":
-                return self._process_video(row, str(abs_path), stop_event)
-            return self._process_photo(row, str(abs_path))
+            return self._finalize_photo(row_d, measured)
 
-    def _process_photo(self, row: Any, path: str) -> Dict[str, Any]:
+    @staticmethod
+    def _measure_photo(path: str) -> Dict[str, Any]:
+        """Čistý CPU výpočet ostrosti/expozice fotky (bez DB/GPU — bezpečně paralelizovatelný)."""
         import cv2
         from PIL import Image, ImageOps
 
@@ -631,33 +666,42 @@ class ShotAnalyzer:
                 img = ImageOps.exif_transpose(im).convert("L")
             img.thumbnail((FRAME_W * 2, FRAME_W * 2))
             arr = np.asarray(img, dtype=np.uint8)
-            # stejné měřítko ostrosti jako u videa (320 px na šířku)
             scale = FRAME_W / max(1, arr.shape[1])
             g = cv2.resize(arr, (FRAME_W, max(1, int(arr.shape[0] * scale))), interpolation=cv2.INTER_AREA)
             sec = measure_gray_frames([g], 1.0)[0]
         except Exception as exc:  # noqa: BLE001
-            self._save(int(row["id"]), {"error": str(exc)[:300]}, [], None, None)
             return {"error": str(exc)}
         summary = summarize([sec])
         summary["flags"] = [f for f in summary["flags"] if f not in ("shaky", "static")]
-        self._save(int(row["id"]), summary, [], None, self._media_shot_type(int(row["id"]), None, None))
+        return {"summary": summary}
+
+    def _finalize_photo(self, row: Dict[str, Any], measured: Dict[str, Any]) -> Dict[str, Any]:
+        mid = int(row["id"])
+        if "error" in measured:
+            self._save(mid, {"error": str(measured["error"])[:300]}, [], None, None)
+            return {"error": measured["error"]}
+        summary = measured["summary"]
+        self._save(mid, summary, [], None, self._media_shot_type(mid, None, None))
         return summary
 
-    def _process_video(self, row: Any, path: str, stop_event: Optional[threading.Event]) -> Dict[str, Any]:
-        mid = int(row["id"])
-        fps = max(1.0, min(15.0, float(self.config.analysis_fps or 5.0)))
+    @staticmethod
+    def _measure_video(
+        path: str,
+        fps: float,
+        want_audio: bool,
+        stop_event: Optional[threading.Event],
+    ) -> Dict[str, Any]:
+        """Čistý CPU/FFmpeg výpočet kvality videa + vytažení audia (běží paralelně na více vláknech)."""
         try:
             frames = decode_gray_frames(path, fps, stop_event=stop_event)
         except Exception as exc:  # noqa: BLE001
-            self._save(mid, {"error": str(exc)[:300]}, [], None, None)
             return {"error": str(exc)}
         if stop_event is not None and stop_event.is_set():
             return {"interrupted": True}
         seconds = measure_gray_frames(frames, fps)
         del frames
-        audio_done = False
-        segments: List[Dict[str, Any]] = []
-        if self.config.enable_audio_tags:
+        audio: Optional[np.ndarray] = None
+        if want_audio and not (stop_event is not None and stop_event.is_set()):
             audio = decode_audio(path)
             if audio is not None and audio.size:
                 per_sec = {}
@@ -668,6 +712,21 @@ class ShotAnalyzer:
                 for r in seconds:
                     if int(r["t_sec"]) in per_sec:
                         r["loudness"] = per_sec[int(r["t_sec"])]
+        return {"seconds": seconds, "audio": audio}
+
+    def _finalize_video(self, row: Dict[str, Any], measured: Dict[str, Any]) -> Dict[str, Any]:
+        mid = int(row["id"])
+        if measured.get("interrupted"):
+            return {"interrupted": True}
+        if "error" in measured:
+            self._save(mid, {"error": str(measured["error"])[:300]}, [], None, None)
+            return {"error": measured["error"]}
+        seconds = measured["seconds"]
+        audio = measured.get("audio")
+        audio_done = False
+        segments: List[Dict[str, Any]] = []
+        if self.config.enable_audio_tags:
+            if audio is not None and audio.size:
                 segments, audio_done = self._audio_segments(audio)
             else:
                 audio_done = True  # video bez zvuku — není co dělat
@@ -912,6 +971,17 @@ class ShotAnalyzer:
                                                              "score": round(0.6 + 0.35 * float(s) / max(top, 1e-6), 3)})
         return dict(hits), why
 
+    def _fetch_pending_rows(self, ids: Sequence[int]) -> List[Dict[str, Any]]:
+        if not ids:
+            return []
+        ph = ",".join("?" for _ in ids)
+        rows = self.db._get_conn().execute(
+            f"SELECT id, filename, rel_path, source_id, media_type, duration_sec FROM media_files WHERE id IN ({ph})",
+            [int(i) for i in ids],
+        ).fetchall()
+        by_id = {int(r["id"]): dict(r) for r in rows}
+        return [by_id[int(i)] for i in ids if int(i) in by_id]
+
     def run_pending(self, progress: Optional[Callable[[Dict[str, Any]], None]] = None,
                     stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
         stop_event = stop_event or threading.Event()
@@ -924,14 +994,22 @@ class ShotAnalyzer:
         # 1 fotka ≈ 0,06 s, 1 jednotka videa ≈ 0,25 s -> váha 0,25 pro fotku vs 1,0 pro jednotku videa
         work_total = 0.25 * float(photos_total) + video_work_total
 
+        workers = recommended_analysis_workers(self.config)
+        fps = max(1.0, min(15.0, float(self.config.analysis_fps or 5.0)))
+        want_audio = bool(self.config.enable_audio_tags)
+
         done = failed = skipped = 0
         photos_done = videos_done = 0
         video_work_done = 0.0
-        photo_time = 0.0
-        photo_samples = 0
-        video_time = 0.0
-        video_work_sampled = 0.0
+        # Reálný (wall-clock) čas paralelního průchodu — měří skutečnou rychlost všech CPU vláken dohromady
+        video_phase_t0: Optional[float] = None
+        video_work_at_t0: float = 0.0
+        video_wall_sec: float = 0.0
+        video_work_sampled: float = 0.0
         first_video_rate: Optional[float] = None
+        photo_phase_t0: Optional[float] = None
+        photo_wall_sec: float = 0.0
+        photo_samples: int = 0
         seen: set = set()
 
         def _estimate_eta() -> Optional[float]:
@@ -941,13 +1019,13 @@ class ShotAnalyzer:
                 return 0.0
             if photo_samples == 0 and video_work_sampled <= 0.0 and first_video_rate is None:
                 return None
-            sec_per_photo = (photo_time / photo_samples) if photo_samples > 0 else 0.06
-            if video_work_sampled > 0.0:
-                sec_per_vunit = video_time / video_work_sampled
+            sec_per_photo = (photo_wall_sec / photo_samples) if (photo_samples > 0 and photo_wall_sec > 0.0) else (0.06 / max(1, workers))
+            if video_work_sampled > 0.0 and video_wall_sec > 0.0:
+                sec_per_vunit = video_wall_sec / video_work_sampled
             elif first_video_rate is not None:
                 sec_per_vunit = first_video_rate
             else:
-                sec_per_vunit = 0.25
+                sec_per_vunit = 0.25 / max(1, workers)
             return round(rem_photos * sec_per_photo + rem_vwork * sec_per_vunit, 1)
 
         def _emit(current: str) -> None:
@@ -969,55 +1047,109 @@ class ShotAnalyzer:
                 "eta_sec": _estimate_eta(),
             })
 
+        def _worker_measure(row_d: Dict[str, Any], abs_path: str) -> Dict[str, Any]:
+            if stop_event.is_set():
+                return {"interrupted": True}
+            if row_d["media_type"] == "video":
+                return self._measure_video(abs_path, fps, want_audio, stop_event)
+            return self._measure_photo(abs_path)
+
         try:
-            while not stop_event.is_set():
-                batch = [i for i in self.pending_ids(50) if i not in seen]
-                if not batch:
-                    break
-                for mid in batch:
-                    if stop_event.is_set():
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="findex-analysis") as pool:
+                while not stop_event.is_set():
+                    batch_ids = [i for i in self.pending_ids(64) if i not in seen]
+                    if not batch_ids:
                         break
-                    seen.add(mid)
-                    row = self.db._get_conn().execute(
-                        "SELECT filename, media_type, duration_sec FROM media_files WHERE id = ?",
-                        (mid,),
-                    ).fetchone()
-                    fname = row["filename"] if row else ""
-                    is_video = bool(row and row["media_type"] == "video")
-                    dur = max(1.0, float((row["duration_sec"] if row else None) or 10.0)) if is_video else 0.0
-                    _emit(fname)
-                    had_audio = self._audio is not None
-                    t0 = time.monotonic()
-                    was_skipped = False
-                    try:
-                        res = self.process_media(mid, stop_event=stop_event)
-                        if res.get("skipped"):
-                            skipped += 1
-                            was_skipped = True
-                        elif res.get("error"):
-                            failed += 1
-                    except Exception:
-                        failed += 1
-                        logger.exception("Analýza %s selhala", mid)
-                    dt = max(0.005, time.monotonic() - t0)
-                    done += 1
-                    if is_video:
-                        videos_done += 1
-                        w_vid = 4.0 + dur
-                        video_work_done += w_vid
-                        if not was_skipped:
-                            if had_audio or not self.config.enable_audio_tags:
-                                video_time += dt
-                                video_work_sampled += w_vid
-                            elif first_video_rate is None:
-                                # První video načetlo CLAP: orientační sazba hned, od druhého přesná
-                                first_video_rate = min(2.0, max(0.05, dt / w_vid))
-                    else:
-                        photos_done += 1
-                        if not was_skipped:
-                            photo_time += dt
-                            photo_samples += 1
-                _emit("")
+                    for i in batch_ids:
+                        seen.add(i)
+                    rows = self._fetch_pending_rows(batch_ids)
+                    if not rows:
+                        break
+
+                    queue_idx = 0
+                    in_flight: Dict[Future[Dict[str, Any]], Tuple[Dict[str, Any], float]] = {}
+
+                    def _submit_more() -> None:
+                        nonlocal queue_idx, skipped, done, photos_done, videos_done, video_work_done
+                        nonlocal video_phase_t0, photo_phase_t0
+                        while queue_idx < len(rows) and len(in_flight) < workers and not stop_event.is_set():
+                            r = rows[queue_idx]
+                            queue_idx += 1
+                            abs_path = resolve_media_abs_path(self.config, str(r["rel_path"]), r["source_id"])
+                            if abs_path is None:
+                                skipped += 1
+                                done += 1
+                                if r["media_type"] == "video":
+                                    videos_done += 1
+                                    video_work_done += 4.0 + max(1.0, float(r.get("duration_sec") or 10.0))
+                                else:
+                                    photos_done += 1
+                                continue
+                            now_m = time.monotonic()
+                            if r["media_type"] == "video":
+                                if video_phase_t0 is None:
+                                    video_phase_t0 = now_m
+                            else:
+                                if photo_phase_t0 is None:
+                                    photo_phase_t0 = now_m
+                            fut = pool.submit(_worker_measure, r, str(abs_path))
+                            in_flight[fut] = (r, now_m)
+
+                    _submit_more()
+                    if in_flight:
+                        first_name = next(iter(in_flight.values()))[0]["filename"]
+                        label = f"{first_name} ({len(in_flight)} vlákna)" if len(in_flight) > 1 else first_name
+                        _emit(label)
+
+                    while in_flight:
+                        finished_futs, _ = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+                        for fut in finished_futs:
+                            r, submitted_at = in_flight.pop(fut)
+                            is_video = r["media_type"] == "video"
+                            dur = max(1.0, float(r.get("duration_sec") or 10.0)) if is_video else 0.0
+                            if stop_event.is_set():
+                                continue
+                            had_audio = self._audio is not None
+                            try:
+                                measured = fut.result()
+                                with self._lock:
+                                    res = self._finalize_video(r, measured) if is_video else self._finalize_photo(r, measured)
+                                if res.get("interrupted"):
+                                    continue
+                                if res.get("error"):
+                                    failed += 1
+                            except Exception:
+                                failed += 1
+                                logger.exception("Analýza %s selhala", r["id"])
+                            now_m = time.monotonic()
+                            done += 1
+                            if is_video:
+                                videos_done += 1
+                                w_vid = 4.0 + dur
+                                video_work_done += w_vid
+                                if had_audio or not want_audio:
+                                    if video_phase_t0 is None:
+                                        video_phase_t0 = submitted_at
+                                    video_wall_sec = max(0.05, now_m - video_phase_t0)
+                                    video_work_sampled = max(w_vid, video_work_done - video_work_at_t0)
+                                elif first_video_rate is None:
+                                    # První video načetlo CLAP: orientační sazba hned, od druhého přesná bez load time
+                                    dt_first = max(0.05, now_m - submitted_at)
+                                    first_video_rate = min(2.0, max(0.04, (dt_first / w_vid) / max(1, workers)))
+                                    video_phase_t0 = now_m
+                                    video_work_at_t0 = video_work_done
+                            else:
+                                photos_done += 1
+                                photo_samples += 1
+                                if photo_phase_t0 is None:
+                                    photo_phase_t0 = submitted_at
+                                photo_wall_sec = max(0.01, now_m - photo_phase_t0)
+                        _submit_more()
+                        active_names = [v[0]["filename"] for v in in_flight.values()]
+                        if active_names:
+                            lbl = f"{active_names[0]} (+{len(active_names) - 1} vl.)" if len(active_names) > 1 else active_names[0]
+                            _emit(lbl)
+                    _emit("")
         finally:
             self.release_vram()
         return {"processed": done, "failed": failed, "skipped": skipped, "interrupted": stop_event.is_set(),

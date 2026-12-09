@@ -79,6 +79,7 @@ class FindexConfig:
     # Analýza záběrů pro střih: kvalita (ostrost, expozice, roztřesení), pohyb, nejlepší momenty
     enable_shot_analysis: bool = True
     analysis_fps: float = 5.0
+    analysis_cpu_workers: int = 0  # 0 = šetrně automaticky (max 4 vlákna, nízká priorita pro plynulý PC)
     # Rozpoznávání zvuků ve videích (CLAP) — hledání „potlesk“, „motor“, „smích“
     enable_audio_tags: bool = True
     audio_model: str = "laion/clap-htsat-unfused"
