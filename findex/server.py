@@ -1881,25 +1881,27 @@ def create_app(
         except ModelUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 
-    @app.get("/api/ai-text/status")
-    def api_ai_text_status() -> Dict[str, Any]:
-        st = ai_jobs.status()
+    def _ai_text_payload(st: Dict[str, Any]) -> Dict[str, Any]:
         st["models"] = {"caption": ai_engine.caption_model_name, "asr": ai_engine.asr_model_name}
         st["enabled"] = {"captions": bool(cfg.enable_captions), "transcripts": bool(cfg.enable_transcripts)}
         return st
+
+    @app.get("/api/ai-text/status")
+    def api_ai_text_status() -> Dict[str, Any]:
+        return _ai_text_payload(ai_jobs.status())
 
     @app.post("/api/ai-text/start")
     def api_ai_text_start() -> Dict[str, Any]:
         db.set_meta("ai_text_paused", "0")
         try:
-            return ai_jobs.start(user=True)
+            return _ai_text_payload(ai_jobs.start(user=True))
         except JobBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
 
     @app.post("/api/ai-text/stop")
     def api_ai_text_stop() -> Dict[str, Any]:
         db.set_meta("ai_text_paused", "1")
-        return ai_jobs.stop(user=True)
+        return _ai_text_payload(ai_jobs.stop(user=True))
 
     @app.get("/api/media/{media_id}/original")
     def api_media_original(media_id: int) -> FileResponse:

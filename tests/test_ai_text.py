@@ -102,9 +102,13 @@ def test_captions_transcripts_and_search():
         again = client.post(f"/api/media/{red['id']}/describe", params={"force": True}).json()
         assert again["caption_done"]
 
-        # Pozastavení uživatelem přežije restart (meta)
-        assert client.post("/api/ai-text/stop").json()["paused_by_user"] is True
+        # Pozastavení uživatelem přežije restart (meta) a vrací stejnou strukturu včetně `enabled`
+        stopped = client.post("/api/ai-text/stop").json()
+        assert stopped["paused_by_user"] is True
+        assert "captions" in stopped["enabled"] and "transcripts" in stopped["enabled"]
         assert app.state.db.get_meta("ai_text_paused") == "1"
+        started = client.post("/api/ai-text/start").json()
+        assert "captions" in started["enabled"] and "transcripts" in started["enabled"]
 
 
 def test_whisper_cleanup_drops_hallucinations():

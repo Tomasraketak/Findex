@@ -3717,17 +3717,20 @@
   const aiUi = { timer: null, st: null };
 
   function renderAiStatus(st) {
+    const prevEnabled = aiUi.st && aiUi.st.enabled;
     aiUi.st = st;
     const panel = $("#ai-panel");
-    if (!st || (!st.enabled.captions && !st.enabled.transcripts)) {
+    const enabled = (st && st.enabled) || prevEnabled || { captions: true, transcripts: true };
+    if (!st || (!enabled.captions && !enabled.transcripts)) {
       panel.classList.add("hidden");
       return;
     }
+    if (!st.enabled) st.enabled = enabled;
     panel.classList.remove("hidden");
     const t = st.totals || {};
     const parts = [];
-    if (st.enabled.captions) parts.push(`popsáno ${t.captioned || 0} z ${t.media || 0}`);
-    if (st.enabled.transcripts && t.videos) parts.push(`přepsáno ${t.transcribed || 0} z ${t.videos} videí (${t.with_speech || 0} s řečí)`);
+    if (enabled.captions) parts.push(`popsáno ${t.captioned || 0} z ${t.media || 0}`);
+    if (enabled.transcripts && t.videos) parts.push(`přepsáno ${t.transcribed || 0} z ${t.videos} videí (${t.with_speech || 0} s řečí)`);
     $("#ai-line").textContent = parts.join(" · ") || "–";
     const running = !!st.running;
     const done = !t.pending;
