@@ -275,6 +275,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from findex.mcp_server import main as mcp_main
+
+    return mcp_main(["--no-autostart"] if args.no_autostart else [])
+
+
+def cmd_mcp_setup(args: argparse.Namespace) -> int:
+    from findex.mcp_setup import main as setup_main
+
+    return setup_main(["--print-only"] if args.print_only else [])
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="findex",
@@ -328,6 +340,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--open-browser", action="store_true", help="Automaticky otevřít prohlížeč po startu")
     p_srv.add_argument("--mock-ai", action="store_true", help="Použít testovací mock AI enkodér")
     p_srv.set_defaults(func=cmd_serve)
+
+    p_mcp = sub.add_parser("mcp", help="MCP server (stdio) pro AI agenty — Claude Code, Antigravity…")
+    p_mcp.add_argument("--no-autostart", action="store_true", help="Nespouštět Findex, když neběží")
+    p_mcp.set_defaults(func=cmd_mcp)
+
+    p_mset = sub.add_parser("mcp-setup", help="Zaregistruje Findex MCP v Claude Code a Antigravity")
+    p_mset.add_argument("--print-only", action="store_true", help="Jen vypsat nastavení")
+    p_mset.set_defaults(func=cmd_mcp_setup)
 
     return parser
 

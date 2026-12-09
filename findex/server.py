@@ -48,6 +48,7 @@ from findex.faces import cluster_faces, suggest_person_merges
 from findex.ai_text import AiTextEngine
 from findex.custom_objects import CustomObjectEngine, CustomObjectError
 from findex.edit_export import ClipExportJob, build_csv, build_xmeml, safe_filename
+from findex import storyboard
 from findex.hf_models import ModelUnavailableError
 from findex.jobs import AiTextJobManager, CustomObjectJobManager, IndexJobManager, JobBusyError
 from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
@@ -203,6 +204,20 @@ class ReorderRequest(BaseModel):
 class CutRequest(BaseModel):
     out_dir: str = ""
     precise: bool = False
+
+
+class SheetTile(BaseModel):
+    media_id: int
+    t: float = 0.0
+    label: str = ""
+
+
+class SheetRequest(BaseModel):
+    tiles: List[SheetTile] = Field(default_factory=list)
+    cols: int = 4
+    tile_w: int = 320
+    precise: bool = False
+    title: str = ""
 
 
 class PickFolderRequest(BaseModel):
@@ -790,6 +805,129 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Složku nelze otevřít: {exc}")
         return {"ok": True, "path": out}
+
+    # --- Snímky, storyboardy a náhled střihu („jak to vypadá“ — UI i MCP pro AI agenty) ---
+
+    preview_lock = threading.Lock()
+
+    def _media_row_or_404(media_id: int) -> Dict[str, Any]:
+        row = db._get_conn().execute(
+            "SELECT id, media_type, rel_path, source_id, thumb_rel_path, duration_sec, filename "
+            "FROM media_files WHERE id = ?",
+            (int(media_id),),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
+        return dict(row)
+
+    def _jpeg(img: Any, source: str = "") -> Response:
+        return Response(content=storyboard.image_to_jpeg(img), media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store", "X-Findex-Frame-Source": source})
+
+    @app.get("/api/media/{media_id}/frame.jpg")
+    def api_media_frame(
+        media_id: int,
+        t: float = Query(default=0.0, ge=0),
+        w: int = Query(default=640, ge=64, le=1920),
+        precise: bool = Query(default=True, description="Přesně z originálu (ffmpeg); jinak nejbližší náhled"),
+    ) -> Response:
+        media = _media_row_or_404(media_id)
+        img, source = storyboard.frame_image(cfg, db, media, t, w, precise=precise)
+        if img is None:
+            raise HTTPException(status_code=404, detail="Snímek není k dispozici (disk odpojený a bez náhledu).")
+        return _jpeg(img, source)
+
+    @app.get("/api/media/{media_id}/sheet.jpg")
+    def api_media_sheet(
+        media_id: int,
+        start: float = Query(default=0.0, ge=0),
+        end: Optional[float] = Query(default=None, ge=0),
+        count: int = Query(default=6, ge=1, le=24),
+        cols: int = Query(default=3, ge=1, le=8),
+        w: int = Query(default=320, ge=96, le=640),
+        precise: bool = Query(default=True),
+    ) -> Response:
+        """Průběh záběru: ``count`` snímků rovnoměrně mezi start a end."""
+        media = _media_row_or_404(media_id)
+        dur = float(media.get("duration_sec") or 0.0)
+        stop = end if end is not None else (dur if dur > 0 else start)
+        if dur > 0:
+            stop = min(stop, dur)
+        if media["media_type"] != "video":
+            count = 1
+        tiles = []
+        for t in storyboard.sample_times(start, stop, count):
+            img, _src = storyboard.frame_image(cfg, db, media, t, w, precise=precise)
+            tiles.append((img, storyboard.fmt_tc(t)))
+        title = f"{media['filename']}  {storyboard.fmt_tc(start)}–{storyboard.fmt_tc(stop)}"
+        return _jpeg(storyboard.contact_sheet(tiles, cols=cols, tile_w=w, title=title))
+
+    @app.post("/api/sheet.jpg")
+    def api_sheet(payload: SheetRequest) -> Response:
+        """Libovolná mřížka snímků (např. výsledky hledání s čísly pro AI)."""
+        if not payload.tiles:
+            raise HTTPException(status_code=400, detail="Žádné snímky.")
+        tiles = []
+        for tile in payload.tiles[: storyboard.MAX_SHEET_TILES]:
+            try:
+                media = _media_row_or_404(tile.media_id)
+            except HTTPException:
+                tiles.append((None, tile.label or f"#{tile.media_id} nenalezeno"))
+                continue
+            img, _src = storyboard.frame_image(cfg, db, media, tile.t, payload.tile_w, precise=payload.precise)
+            tiles.append((img, tile.label))
+        return _jpeg(storyboard.contact_sheet(tiles, cols=payload.cols, tile_w=payload.tile_w, title=payload.title))
+
+    @app.get("/api/projects/{project_id}/storyboard.jpg")
+    def api_project_storyboard(
+        project_id: int,
+        per_clip: int = Query(default=3, ge=1, le=6),
+        w: int = Query(default=240, ge=96, le=480),
+        precise: bool = Query(default=True),
+    ) -> Response:
+        proj = _project_or_404(project_id)
+        if not proj["items"]:
+            raise HTTPException(status_code=400, detail="Projekt je prázdný.")
+        return _jpeg(storyboard.project_storyboard(cfg, db, proj, per_clip=per_clip, tile_w=w, precise=precise))
+
+    @app.post("/api/projects/{project_id}/preview")
+    def api_project_preview(project_id: int, height: int = Query(default=360, ge=144, le=1080)) -> Dict[str, Any]:
+        """Vyrenderuje náhledové MP4 celého střihu (nízké rozlišení) do data/exports/previews."""
+        proj = _project_or_404(project_id)
+        if not preview_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="Jiný náhled se právě renderuje, zkuste to za chvíli.")
+        try:
+            result = storyboard.render_preview(cfg, proj, storyboard.preview_path(cfg, proj), height=height)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        finally:
+            preview_lock.release()
+        result["url"] = f"/api/projects/{project_id}/preview.mp4"
+        return result
+
+    @app.get("/api/projects/{project_id}/preview.mp4")
+    def api_project_preview_file(project_id: int) -> FileResponse:
+        proj = _project_or_404(project_id)
+        path = storyboard.preview_path(cfg, proj)
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Náhled ještě nebyl vyrenderován.")
+        return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/projects/{project_id}/export")
+    def api_project_export_file(project_id: int, fmt: str = Query(default="xml")) -> Dict[str, Any]:
+        """Uloží XML (Premiere / DaVinci) nebo CSV do data/exports a vrátí cestu k souboru."""
+        proj = _project_or_404(project_id)
+        if not proj["items"]:
+            raise HTTPException(status_code=400, detail="Projekt je prázdný.")
+        if fmt not in ("xml", "csv"):
+            raise HTTPException(status_code=400, detail="Formát musí být xml nebo csv.")
+        content = build_xmeml(proj, cfg) if fmt == "xml" else build_csv(proj, cfg)
+        out = cfg.data_path / "exports" / f"{safe_filename(proj['name'], 60)}.{fmt}"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(content, encoding="utf-8")
+        return {"path": str(out), "format": fmt, "items": len(proj["items"])}
 
     @app.post("/api/index/stop")
     def api_index_stop() -> Dict[str, Any]:

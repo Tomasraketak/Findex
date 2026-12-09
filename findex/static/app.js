@@ -4011,6 +4011,39 @@
     pollCutStatus();
   }
 
+  /**
+   * Živá aktualizace: když projekt mezitím upraví AI agent (MCP server) nebo jiné okno,
+   * záložka Střih se sama obnoví. Neruší přehrávání ani rozepsané pole.
+   */
+  let editWatchTimer = null;
+  const projectsSig = (list) => list.map((p) => `${p.id}:${p.updated_at}:${p.item_count}`).join("|");
+
+  async function checkEditChanges() {
+    if (state.tab !== "edit" || document.hidden || edit.playAll) return;
+    const player = $("#edit-player");
+    if (player && !player.paused) return;
+    const focus = document.activeElement;
+    if (focus && focus.closest && focus.closest("#view-edit") && focus.matches("input, textarea, select")) return;
+    let data;
+    try {
+      data = await apiJson("/api/projects");
+    } catch {
+      return;
+    }
+    if (projectsSig(data.projects) === projectsSig(edit.projects)) return;
+    const known = new Set(edit.projects.map((p) => p.id));
+    const fresh = data.projects.find((p) => !known.has(p.id));
+    if (fresh && edit.projects.length) {
+      setActiveProject(fresh.id);
+      showToast(`Přibyl projekt „${fresh.name}“ — zobrazuji ho.`);
+    }
+    await loadEdit();
+  }
+
+  function startEditWatch() {
+    if (!editWatchTimer) editWatchTimer = setInterval(checkEditChanges, 4000);
+  }
+
   function renderEdit() {
     const sel = $("#edit-project-select");
     sel.innerHTML = edit.projects.length
@@ -4261,6 +4294,7 @@
   }
 
   function bindEditEvents() {
+    startEditWatch();
     $$("#view-seg .seg-btn").forEach((btn) =>
       btn.addEventListener("click", () => {
         state.search.view = btn.dataset.view;
