@@ -1193,6 +1193,18 @@
           <p class="muted-xs ai-line" id="ai-current"></p>
         </div>
 
+        <!-- Analýza záběrů a zvuků na pozadí (ostrost, stabilita, pohyb, zvuky — používá FFmpeg a GPU) -->
+        <div class="accel-panel ai-panel hidden" id="analysis-panel" aria-live="polite">
+          <div class="accel-head">
+            <span class="accel-dot" id="analysis-dot"></span>
+            <span class="accel-title" id="analysis-title">Analýza záběrů a zvuků</span>
+            <button type="button" class="btn-secondary btn-xs" id="analysis-toggle">Spustit</button>
+          </div>
+          <p class="muted-xs ai-line" id="analysis-line">–</p>
+          <div class="progress-track hidden" id="analysis-track"><span class="progress-fill" id="analysis-fill"></span></div>
+          <p class="muted-xs ai-line" id="analysis-current"></p>
+        </div>
+
         <!-- Připraveno ke spuštění -->
         <div id="index-idle">
           <p class="muted-sm">

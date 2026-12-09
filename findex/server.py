@@ -1402,26 +1402,29 @@ def create_app(
 
     # --- Analýza záběrů: kvalita, nejlepší momenty, zvuky, popisy pro agenta ---
 
-    @app.get("/api/analysis/status")
-    def api_analysis_status() -> Dict[str, Any]:
-        st = analysis_jobs.status()
+    def _analysis_payload(st: Dict[str, Any], include_flags: bool = False) -> Dict[str, Any]:
         st["enabled"] = {"analysis": bool(cfg.enable_shot_analysis), "audio": bool(cfg.enable_audio_tags)}
         st["audio_model"] = analyzer.audio_model_name
-        st["flags"] = flag_counts(db)
+        if include_flags:
+            st["flags"] = flag_counts(db)
         return st
+
+    @app.get("/api/analysis/status")
+    def api_analysis_status() -> Dict[str, Any]:
+        return _analysis_payload(analysis_jobs.status(), include_flags=True)
 
     @app.post("/api/analysis/start")
     def api_analysis_start() -> Dict[str, Any]:
         db.set_meta("analysis_paused", "0")
         try:
-            return analysis_jobs.start(user=True)
+            return _analysis_payload(analysis_jobs.start(user=True))
         except JobBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
 
     @app.post("/api/analysis/stop")
     def api_analysis_stop() -> Dict[str, Any]:
         db.set_meta("analysis_paused", "1")
-        return analysis_jobs.stop(user=True)
+        return _analysis_payload(analysis_jobs.stop(user=True))
 
     @app.get("/api/analysis/vocabulary")
     def api_analysis_vocabulary() -> Dict[str, Any]:

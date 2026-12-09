@@ -3081,12 +3081,17 @@
   }
 
   let lastIndexStatus = null;
+  let lastCustomJobStatus = null;
 
   function syncTopbarJobIndicator() {
     const idxSt = lastIndexStatus;
     const idxRunning = Boolean(idxSt && idxSt.running);
+    const custSt = lastCustomJobStatus;
+    const custRunning = Boolean(custSt && custSt.running);
     const aiSt = typeof aiUi !== "undefined" ? aiUi.st : null;
     const aiRunning = Boolean(aiSt && aiSt.running);
+    const anSt = typeof analysisUi !== "undefined" ? analysisUi.st : null;
+    const anRunning = Boolean(anSt && anSt.running);
 
     const btn = $("#btn-open-index");
     const bar = $("#topbar-progress");
@@ -3107,12 +3112,37 @@
       return;
     }
 
+    if (custRunning) {
+      const total = Number(custSt.total || 0);
+      const done = Number(custSt.done || 0);
+      const pct = total > 0 ? Math.min(99, Math.floor((100 * done) / total)) : null;
+      btn.classList.add("running");
+      txt.textContent = pct === null ? "Hledám předměty…" : `Předměty ${pct} %`;
+      btn.title = custSt.stage_label || "Na pozadí běží hledání vlastních předmětů (GPU)";
+      bar.classList.remove("hidden");
+      bar.classList.toggle("indeterminate", pct === null);
+      fill.style.width = `${pct || 0}%`;
+      return;
+    }
+
     if (aiRunning) {
       const frac = aiProgressFraction(aiSt);
       const pct = frac === null ? null : Math.min(99, Math.floor(frac * 100));
       btn.classList.add("running");
       txt.textContent = pct === null ? "Popisuji…" : `Popisuji ${pct} %`;
       btn.title = aiSt.eta_sec != null ? `AI popisy a přepisy · zbývá ≈ ${fmtDuration(aiSt.eta_sec)}` : "AI popisy a přepisy běží na pozadí";
+      bar.classList.remove("hidden");
+      bar.classList.toggle("indeterminate", pct === null);
+      fill.style.width = `${pct || 0}%`;
+      return;
+    }
+
+    if (anRunning) {
+      const frac = aiProgressFraction(anSt);
+      const pct = frac === null ? null : Math.min(99, Math.floor(frac * 100));
+      btn.classList.add("running");
+      txt.textContent = pct === null ? "Analyzuji…" : `Analyzuji ${pct} %`;
+      btn.title = anSt.eta_sec != null ? `Analýza záběrů a zvuků · zbývá ≈ ${fmtDuration(anSt.eta_sec)}` : "Na pozadí běží analýza záběrů a zvuků";
       bar.classList.remove("hidden");
       bar.classList.toggle("indeterminate", pct === null);
       fill.style.width = `${pct || 0}%`;
@@ -3426,6 +3456,7 @@
     pollIndexStatus();
     loadHardware();
     pollAiStatus();
+    pollAnalysisStatus();
     if (autostart === true) startIndexing($("#index-start"));
   }
 
@@ -3816,6 +3847,129 @@
       btn.disabled = false;
       setTimeout(pollAiStatus, 800);
     }
+  }
+
+  // --- Analýza záběrů a zvuků na pozadí (ostrost, stabilita, pohyb, CLAP zvuky) ---
+  const analysisUi = { timer: null, st: null };
+
+  function renderAnalysisStatus(st) {
+    const prevEnabled = analysisUi.st && analysisUi.st.enabled;
+    analysisUi.st = st;
+    const panel = $("#analysis-panel");
+    if (!panel) return;
+    const enabled = (st && st.enabled) || prevEnabled || { analysis: true, audio: true };
+    if (!st || !enabled.analysis) {
+      panel.classList.add("hidden");
+      syncTopbarJobIndicator();
+      return;
+    }
+    if (!st.enabled) st.enabled = enabled;
+    panel.classList.remove("hidden");
+    const t = st.totals || {};
+    const parts = [`analyzováno ${(t.analyzed || 0).toLocaleString("cs-CZ")} z ${(t.media || 0).toLocaleString("cs-CZ")}`];
+    if (enabled.audio && t.with_audio) parts.push(`zvuků: ${t.with_audio.toLocaleString("cs-CZ")}`);
+    $("#analysis-line").textContent = parts.join(" · ");
+    const running = !!st.running;
+    const done = !t.pending;
+    let title = "Analýza záběrů a zvuků";
+    let cls = "";
+    if (running) {
+      title = st.stage_label || "Hodnotím záběry…";
+      cls = "ok";
+    } else if (st.stage === "error" && st.error) {
+      title = "Analýza záběrů se zastavila";
+      cls = "warn";
+    } else if (done) {
+      title = "Analýza záběrů je hotová";
+      cls = "ok";
+    } else if (st.paused_by_user) {
+      title = `Pozastaveno — čeká ${t.pending} souborů`;
+    } else {
+      title = `Čeká ${t.pending} souborů — naváže na pozadí`;
+    }
+    panel.classList.toggle("ok", cls === "ok");
+    panel.classList.toggle("warn", cls === "warn");
+    $("#analysis-title").textContent = title;
+    const btn = $("#analysis-toggle");
+    btn.classList.toggle("hidden", done && !running);
+    btn.textContent = running ? "Pozastavit" : "Spustit";
+    $("#analysis-track").classList.toggle("hidden", !running);
+    const frac = aiProgressFraction(st);
+    if (running && frac !== null) $("#analysis-fill").style.width = `${Math.min(100, frac * 100).toFixed(1)}%`;
+    let curText = "";
+    if (st.stage === "error" && st.error) {
+      curText = st.error;
+    } else if (running) {
+      const info = [];
+      if (st.current) info.push(st.current);
+      if (frac !== null) info.push(`${Math.min(99, Math.floor(frac * 100))} %`);
+      if (st.eta_sec != null) info.push(`zbývá ≈ ${fmtDuration(st.eta_sec)}`);
+      else if (st.total > 0) info.push("zbývá: počítám…");
+      curText = info.join(" · ");
+    }
+    $("#analysis-current").textContent = curText;
+    syncTopbarJobIndicator();
+  }
+
+  async function pollAnalysisStatus() {
+    clearTimeout(analysisUi.timer);
+    const modalOpen = !$("#index-modal").classList.contains("hidden");
+    try {
+      renderAnalysisStatus(await apiJson("/api/analysis/status"));
+    } catch (_) {
+      const p = $("#analysis-panel");
+      if (p) p.classList.add("hidden");
+    }
+    const running = Boolean(analysisUi.st && analysisUi.st.running);
+    if (modalOpen) {
+      analysisUi.timer = setTimeout(pollAnalysisStatus, running ? 2000 : 5000);
+    } else if (running) {
+      analysisUi.timer = setTimeout(pollAnalysisStatus, 3000);
+    }
+  }
+
+  async function toggleAnalysisJob(btn) {
+    const running = analysisUi.st && analysisUi.st.running;
+    btn.disabled = true;
+    try {
+      renderAnalysisStatus(await apiJson(`/api/analysis/${running ? "stop" : "start"}`, { method: "POST" }));
+    } catch (e) {
+      showToast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+      setTimeout(pollAnalysisStatus, 800);
+    }
+  }
+
+  // Lehké periodické hlídání úloh na pozadí (zachycuje i úlohy spuštěné 25 s po startu serveru nebo z jiného okna)
+  let bgWatchTimer = null;
+  async function pollBgJobsWatch() {
+    clearTimeout(bgWatchTimer);
+    if (document.visibilityState === "visible") {
+      try {
+        const [idxSt, custSt, aiSt, anSt] = await Promise.all([
+          apiJson("/api/index/status").catch(() => null),
+          apiJson("/api/custom-objects/job").catch(() => null),
+          apiJson("/api/ai-text/status").catch(() => null),
+          apiJson("/api/analysis/status").catch(() => null),
+        ]);
+        if (custSt) lastCustomJobStatus = custSt;
+        if (idxSt) {
+          lastIndexStatus = idxSt;
+          if (idxSt.running && !indexUi.timer) pollIndexStatus();
+        }
+        if (aiSt) renderAiStatus(aiSt);
+        if (anSt) renderAnalysisStatus(anSt);
+        syncTopbarJobIndicator();
+      } catch (_) {}
+    }
+    const anyRunning = Boolean(
+      (lastIndexStatus && lastIndexStatus.running)
+      || (lastCustomJobStatus && lastCustomJobStatus.running)
+      || (aiUi.st && aiUi.st.running)
+      || (analysisUi.st && analysisUi.st.running)
+    );
+    bgWatchTimer = setTimeout(pollBgJobsWatch, anyRunning ? 3000 : 10000);
   }
 
   async function startIndexing(btn) {
@@ -4914,6 +5068,8 @@
     $("#accel-refresh").addEventListener("click", () => loadHardware(true));
     $("#accel-repair").addEventListener("click", (e) => repairGpu(e.currentTarget));
     $("#ai-toggle").addEventListener("click", (e) => toggleAiJob(e.currentTarget));
+    const anToggle = $("#analysis-toggle");
+    if (anToggle) anToggle.addEventListener("click", (e) => toggleAnalysisJob(e.currentTarget));
 
     // Mapa
     $$("#map-layer-seg .seg-btn").forEach((b) =>
@@ -6040,8 +6196,10 @@
     loadEditProjects().catch(() => {});
     loadCustomObjects();
     await Promise.all([loadStatus(), loadFacets()]);
-    pollIndexStatus(); // indexace mohla běžet už před otevřením stránky
-    pollAiStatus();    // stejně tak AI popisy a přepis řeči na pozadí
+    pollIndexStatus();    // indexace mohla běžet už před otevřením stránky
+    pollAiStatus();       // stejně tak AI popisy a přepis řeči na pozadí
+    pollAnalysisStatus(); // analýza záběrů a zvuků na pozadí
+    pollBgJobsWatch();    // hlídá i úlohy spuštěné 25 s po startu serveru nebo hledání předmětů
     // První spuštění: archiv ještě není nastavený a nic není zaindexováno → rovnou nabídnout výběr složky.
     const st = state.status;
     if (st && !(st.sources || []).length && !st.stats.total_files) {
