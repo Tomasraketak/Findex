@@ -308,6 +308,54 @@ def test_event_clustering():
     assert [[r["id"] for r in g] for g in groups] == [[1, 2, 3], [4], [5]]
 
 
+def test_event_clustering_multiday_same_place():
+    # Den 1: 5 fotek v Kunovicích; Den 2: 3 ráno + 3 večer (~8 km vedle, v okruhu 30 km) -> 6 celkem;
+    # Den 3: jen 3 fotky na stejném místě (< 5) -> už neslučovat; Den 4: 5 fotek o 60 km jinde -> samostatná akce.
+    rows = []
+    nid = 1
+    for h in (9, 10, 11, 12, 13):
+        rows.append({"id": nid, "t": dt.datetime(2025, 7, 10, h), "lat": 49.04, "lon": 17.47, "country_code": "CZ"})
+        nid += 1
+    for h in (8, 9, 10, 19, 20, 21):  # > 6h pauza během dne 2, ale stejný okruh 30 km
+        rows.append({"id": nid, "t": dt.datetime(2025, 7, 11, h), "lat": 49.07, "lon": 17.55, "country_code": "CZ"})
+        nid += 1
+    for h in (10, 11, 12):  # jen 3 fotky (< 5)
+        rows.append({"id": nid, "t": dt.datetime(2025, 7, 12, h), "lat": 49.04, "lon": 17.47, "country_code": "CZ"})
+        nid += 1
+    for h in (10, 11, 12, 13, 14):  # 5 fotek, ale Brno (~65 km daleko)
+        rows.append({"id": nid, "t": dt.datetime(2025, 7, 13, h), "lat": 49.19, "lon": 16.61, "country_code": "CZ"})
+        nid += 1
+
+    groups = cluster_media(rows, gap_hours=6, max_km=40, same_place_km=30, multiday_min_per_day=5, home_country="CZ")
+    assert [len(g) for g in groups] == [11, 3, 5]
+    assert groups[0][0]["t"].date() == dt.date(2025, 7, 10)
+    assert groups[0][-1]["t"].date() == dt.date(2025, 7, 11)
+
+
+def test_event_clustering_foreign_trip_until_return_home():
+    from findex.events import event_name
+
+    # 20denní trip NL -> (fotky bez GPS) -> FR -> CH; před a po návratu fotky v Česku
+    rows = [
+        {"id": 1, "t": dt.datetime(2025, 7, 1, 10), "lat": 50.08, "lon": 14.43, "city": "Praha", "country": "Česko", "country_code": "CZ"},
+        {"id": 2, "t": dt.datetime(2025, 7, 2, 14), "lat": 52.37, "lon": 4.90, "city": "Amsterdam", "country": "Nizozemsko", "country_code": "NL"},
+        {"id": 3, "t": dt.datetime(2025, 7, 5, 11), "lat": 51.92, "lon": 4.48, "city": "Rotterdam", "country": "Nizozemsko", "country_code": "NL"},
+        {"id": 4, "t": dt.datetime(2025, 7, 8, 16), "lat": None, "lon": None, "city": None, "country": None, "country_code": None},
+        {"id": 5, "t": dt.datetime(2025, 7, 10, 12), "lat": 48.85, "lon": 2.35, "city": "Paříž", "country": "Francie", "country_code": "FR"},
+        {"id": 6, "t": dt.datetime(2025, 7, 16, 15), "lat": 46.02, "lon": 7.75, "city": "Zermatt", "country": "Švýcarsko", "country_code": "CH"},
+        {"id": 7, "t": dt.datetime(2025, 7, 21, 9), "lat": 47.37, "lon": 8.54, "city": "Curych", "country": "Švýcarsko", "country_code": "CH"},
+        {"id": 8, "t": dt.datetime(2025, 7, 22, 18), "lat": 50.08, "lon": 14.43, "city": "Praha", "country": "Česko", "country_code": "CZ"},
+        # Další úplně jiný trip o měsíc později bez mezifotky v CZ (> 10 dní pauza)
+        {"id": 9, "t": dt.datetime(2025, 9, 5, 12), "lat": 45.44, "lon": 12.32, "city": "Benátky", "country": "Itálie", "country_code": "IT"},
+        {"id": 10, "t": dt.datetime(2025, 9, 7, 12), "lat": 43.77, "lon": 11.25, "city": "Florencie", "country": "Itálie", "country_code": "IT"},
+    ]
+    groups = cluster_media(rows, gap_hours=6, max_km=40, home_country="CZ", trip_max_gap_days=10)
+    assert [[r["id"] for r in g] for g in groups] == [[1], [2, 3, 4, 5, 6, 7], [8], [9, 10]]
+    name, _, _ = event_name(groups[1])
+    assert "Nizozemsko, Francie, Švýcarsko" in name
+    assert "2.–21. 7. 2025" in name
+
+
 def test_events_api(env):
     c, ids = env["client"], env["ids"]
     db = env["app"].state.db

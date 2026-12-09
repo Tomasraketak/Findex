@@ -406,7 +406,15 @@ def create_app(
 
     def _rebuild_events() -> None:
         try:
-            events_mod.rebuild_events(db, cfg.event_gap_hours, cfg.event_max_km)
+            events_mod.rebuild_events(
+                db,
+                cfg.event_gap_hours,
+                cfg.event_max_km,
+                same_place_km=cfg.event_same_place_km,
+                multiday_min_per_day=cfg.event_multiday_min_per_day,
+                home_country=cfg.event_home_country,
+                trip_max_gap_days=cfg.event_trip_max_gap_days,
+            )
         except Exception:
             logger.exception("Akce se nepodařilo přepočítat")
 
@@ -553,8 +561,8 @@ def create_app(
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Předehřátí enkodéru selhalo: %s", exc)
         threading.Thread(target=_warm_vectors, name="findex-warm-vectors", daemon=True).start()
-        if db.get_meta("events_built", "0") != "1":
-            threading.Thread(target=lambda: (_rebuild_events(), db.set_meta("events_built", "1")), daemon=True).start()
+        if db.get_meta("events_built", "0") != "2":
+            threading.Thread(target=lambda: (_rebuild_events(), db.set_meta("events_built", "2")), daemon=True).start()
         yield
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
         await run_in_threadpool(phone_job.shutdown)
@@ -1491,7 +1499,15 @@ def create_app(
 
     @app.post("/api/events/rebuild")
     def api_events_rebuild() -> Dict[str, Any]:
-        res = events_mod.rebuild_events(db, cfg.event_gap_hours, cfg.event_max_km)
+        res = events_mod.rebuild_events(
+            db,
+            cfg.event_gap_hours,
+            cfg.event_max_km,
+            same_place_km=cfg.event_same_place_km,
+            multiday_min_per_day=cfg.event_multiday_min_per_day,
+            home_country=cfg.event_home_country,
+            trip_max_gap_days=cfg.event_trip_max_gap_days,
+        )
         return {**res, "events": events_mod.list_events(db)}
 
     @app.get("/api/events/{event_id}")

@@ -81,9 +81,14 @@ class FindexConfig:
     # Rozpoznávání zvuků ve videích (CLAP) — hledání „potlesk“, „motor“, „smích“
     enable_audio_tags: bool = True
     audio_model: str = "laion/clap-htsat-unfused"
-    # Akce: nová akce, když mezi záběry uplyne víc hodin / jsou dál než km
+    # Akce: nová akce, když mezi záběry uplyne víc hodin / jsou dál než km;
+    # vícedenní akce na stejném místě (>= 5 fotek/den v okruhu 30 km) a zahraniční tripy (dokud se nevrátíte do CZ)
     event_gap_hours: float = 6.0
     event_max_km: float = 40.0
+    event_same_place_km: float = 30.0
+    event_multiday_min_per_day: int = 5
+    event_home_country: str = "CZ"
+    event_trip_max_gap_days: float = 10.0
 
     enable_siglip: bool = True
     enable_objects: bool = True
