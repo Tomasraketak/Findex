@@ -3164,14 +3164,86 @@
     const running = Boolean(st.running);
     const finished = !running && ["done", "stopped", "error"].includes(st.stage);
     const indeterminate = running && ["starting", "scanning"].includes(st.stage);
+    const custSt = lastCustomJobStatus;
     const aiSt = typeof aiUi !== "undefined" ? aiUi.st : null;
-    const aiRunning = Boolean(aiSt && aiSt.running);
-    const phase1DoneAiRunning = !running && st.stage === "done" && aiRunning;
+    const anSt = typeof analysisUi !== "undefined" ? analysisUi.st : null;
+
+    // Pokud neběží základní indexace, ale běží jakákoli navazující práce na pozadí,
+    // zobrazíme dole její živý průběh a statistiky místo zavádějícího „Hotovo 100 %“.
+    let activeBg = null;
+    if (!running) {
+      if (custSt && custSt.running) activeBg = { kind: "custom", st: custSt, fallbackLabel: "Hledám vlastní předměty…" };
+      else if (aiSt && aiSt.running) activeBg = { kind: "ai", st: aiSt, fallbackLabel: "Popisuji fotky a přepisuji řeč ve videích" };
+      else if (anSt && anSt.running) activeBg = { kind: "analysis", st: anSt, fallbackLabel: "Hodnotím záběry (ostrost, roztřesení, pohyb, zvuky)" };
+    }
+
+    // Lišta nahoře (zohledňuje všechny běžící úlohy na pozadí)
+    syncTopbarJobIndicator();
+
+    const n = (x) => Number(x || 0).toLocaleString("cs-CZ");
+    const showProgress = running || finished || Boolean(activeBg);
+    $("#index-idle").classList.toggle("hidden", showProgress);
+    $("#index-progress").classList.toggle("hidden", !showProgress);
+    $("#index-start").classList.toggle("hidden", running);
+    $("#index-start").lastChild.textContent = finished ? "Spustit znovu" : "Spustit indexaci";
+    $("#index-stop").classList.toggle("hidden", !running);
+    $("#index-stop").disabled = st.stage === "stopping";
+    $("#index-change-archive").disabled = running;
+    $("#index-bg-note").classList.toggle("hidden", !(running || Boolean(activeBg)));
+
+    const track = $("#index-track");
+    const resBox = $("#index-result");
+    resBox.classList.remove("ok", "err");
+
+    if (activeBg) {
+      const bg = activeBg.st;
+      const bgFrac = activeBg.kind === "custom"
+        ? (Number(bg.total || 0) > 0 ? Math.min(1, Number(bg.done || 0) / Number(bg.total)) : null)
+        : aiProgressFraction(bg);
+      const bgPct = bgFrac === null ? null : Math.min(99, Math.floor(bgFrac * 100));
+      const bgIndet = bgFrac === null;
+
+      $("#index-stage").textContent = bg.stage_label || activeBg.fallbackLabel;
+      $("#index-percent").textContent = bgIndet ? "" : `${bgPct} %`;
+      track.classList.toggle("indeterminate", bgIndet);
+      track.classList.remove("done");
+      $("#index-fill").style.width = `${bgPct || 0}%`;
+      $("#index-current").textContent = bg.current || "\u00a0";
+
+      if (activeBg.kind === "custom") {
+        $("#index-stat-photos").textContent = `${n(bg.done)} / ${n(bg.total)}`;
+        $("#index-stat-videos").textContent = "–";
+        $("#index-stat-skipped").textContent = "0";
+        $("#index-stat-errors").textContent = "0";
+      } else {
+        const hasSplit = Number(bg.photos_total || 0) > 0 || Number(bg.videos_total || 0) > 0;
+        $("#index-stat-photos").textContent = hasSplit
+          ? `${n(bg.photos_done)} / ${n(bg.photos_total)}`
+          : `${n(bg.done)} / ${n(bg.total)}`;
+        $("#index-stat-videos").textContent = hasSplit
+          ? `${n(bg.videos_done)} / ${n(bg.videos_total)}`
+          : "–";
+        $("#index-stat-skipped").textContent = n(bg.skipped);
+        $("#index-stat-errors").textContent = n(bg.errors);
+      }
+      $("#index-stat-elapsed").textContent = fmtDuration(bg.elapsed_sec);
+      $("#index-stat-eta").textContent = bg.eta_sec != null ? "≈ " + fmtDuration(bg.eta_sec) : "počítám…";
+
+      const runningNotes = [];
+      if (custSt && custSt.running) runningNotes.push("hledání vlastních předmětů");
+      if (aiSt && aiSt.running) runningNotes.push("AI popisy a přepis řeči");
+      if (anSt && anSt.running) runningNotes.push("analýza záběrů a zvuků");
+      const baseNote = st.stage === "done"
+        ? "Základní indexace je hotová (hledat už můžete) · "
+        : "";
+      resBox.textContent = `${baseNote}Na pozadí probíhá: ${runningNotes.join(" + ")}. Práci můžete pozastavit výše.`;
+      return;
+    }
 
     let frac = indexFraction(st);
     if (st.stage === "faces" || st.stage === "duplicates" || st.stage === "done") frac = 1;
 
-    // Odhad zbývajícího času: ve Fázi 1 preferujeme serverový výpočet (zvlášť fotky a objem/délka videí), ve Fázi 2 z AI popisů/přepisů
+    // Odhad zbývajícího času ve Fázi 1 (zvlášť fotky a objem/délka videí)
     let eta = "–";
     if (running && !indeterminate) {
       if (st.eta_sec !== undefined && st.eta_sec !== null) {
@@ -3189,46 +3261,19 @@
           eta = "počítám…";
         }
       }
-    } else if (phase1DoneAiRunning) {
-      eta = aiSt.eta_sec != null ? "≈ " + fmtDuration(aiSt.eta_sec) : "počítám…";
     }
-
-    let elapsedSec = st.elapsed_sec;
-    if (phase1DoneAiRunning) {
-      const chained = aiSt.started_at && st.finished_at && Math.abs(aiSt.started_at - st.finished_at) <= 60;
-      elapsedSec = chained ? Number(st.elapsed_sec || 0) + Number(aiSt.elapsed_sec || 0) : Number(aiSt.elapsed_sec || st.elapsed_sec || 0);
-    }
-
-    // Lišta nahoře (zohledňuje i běžící AI popisy a přepisy řeči)
-    syncTopbarJobIndicator();
 
     const pct = frac === null ? null : Math.floor(frac * 100);
 
-    // Dialog
-    const showProgress = running || finished;
-    $("#index-idle").classList.toggle("hidden", showProgress);
-    $("#index-progress").classList.toggle("hidden", !showProgress);
-    $("#index-start").classList.toggle("hidden", running);
-    $("#index-start").lastChild.textContent = finished ? "Spustit znovu" : "Spustit indexaci";
-    $("#index-stop").classList.toggle("hidden", !running);
-    $("#index-stop").disabled = st.stage === "stopping";
-    $("#index-change-archive").disabled = running;
-    $("#index-bg-note").classList.toggle("hidden", !(running || phase1DoneAiRunning));
-
     let stageText = st.stage_label || "–";
     if (st.stage === "scanning" && st.scanned) stageText += ` (${st.scanned.toLocaleString("cs-CZ")} souborů)`;
-    if (phase1DoneAiRunning) stageText = "Základní indexace hotová · probíhají AI popisy a přepisy";
     $("#index-stage").textContent = stageText;
-    $("#index-percent").textContent = phase1DoneAiRunning
-      ? "Fáze 1/2"
-      : (indeterminate || pct === null ? "" : `${pct} %`);
-    const track = $("#index-track");
+    $("#index-percent").textContent = indeterminate || pct === null ? "" : `${pct} %`;
     track.classList.toggle("indeterminate", indeterminate);
-    track.classList.toggle("done", st.stage === "done" && !phase1DoneAiRunning);
+    track.classList.toggle("done", st.stage === "done");
     $("#index-fill").style.width = `${pct || 0}%`;
     $("#index-current").textContent = st.current || "\u00a0";
 
-    const n = (x) => Number(x || 0).toLocaleString("cs-CZ");
     $("#index-stat-photos").textContent = `${n(st.photos_done)} / ${n(st.photos_total)}`;
     $("#index-stat-videos").textContent = `${n(st.videos_done)} / ${n(st.videos_total)}`;
     $("#index-stat-skipped").textContent = n(st.skipped);
@@ -3236,11 +3281,9 @@
       ? Number(st.result.photos_errors || 0) + Number(st.result.videos_errors || 0)
       : Number(st.errors || 0);
     $("#index-stat-errors").textContent = n(totalErrors);
-    $("#index-stat-elapsed").textContent = fmtDuration(elapsedSec);
+    $("#index-stat-elapsed").textContent = fmtDuration(st.elapsed_sec);
     $("#index-stat-eta").textContent = eta;
 
-    const resBox = $("#index-result");
-    resBox.classList.remove("ok", "err");
     if (st.stage === "error") {
       resBox.classList.add("err");
       resBox.textContent = st.error || "Neznámá chyba";
@@ -3253,12 +3296,9 @@
       if (r.photos_errors || r.videos_errors) parts.push(`${n((r.photos_errors || 0) + (r.videos_errors || 0))} souborů nešlo přečíst`);
       if (r.total_persons !== undefined) parts.push(`osob: ${n(r.total_persons)}`);
       if (r.duplicate_groups !== undefined) parts.push(`skupin duplicit: ${n(r.duplicate_groups)}`);
-      resBox.classList.toggle("ok", st.stage === "done" && !phase1DoneAiRunning);
-      const prefix = st.stage === "stopped"
-        ? "Zastaveno. "
-        : (phase1DoneAiRunning ? "Základní indexace hotová (hledat už můžete). " : "Hotovo. ");
-      const suffix = phase1DoneAiRunning ? " · Nahoře na pozadí ještě dobíhají AI popisy a přepis řeči." : "";
-      resBox.textContent = prefix + parts.join(" · ") + suffix;
+      resBox.classList.toggle("ok", st.stage === "done");
+      const prefix = st.stage === "stopped" ? "Zastaveno. " : "Hotovo. ";
+      resBox.textContent = prefix + parts.join(" · ");
     } else {
       resBox.textContent = "";
     }
@@ -3816,8 +3856,7 @@
       curText = info.join(" · ");
     }
     $("#ai-current").textContent = curText;
-    if (lastIndexStatus) renderIndexStatus(lastIndexStatus);
-    else syncTopbarJobIndicator();
+    renderIndexStatus(lastIndexStatus || { running: false, stage: "idle" });
   }
 
   async function pollAiStatus() {
@@ -3860,7 +3899,7 @@
     const enabled = (st && st.enabled) || prevEnabled || { analysis: true, audio: true };
     if (!st || !enabled.analysis) {
       panel.classList.add("hidden");
-      syncTopbarJobIndicator();
+      renderIndexStatus(lastIndexStatus || { running: false, stage: "idle" });
       return;
     }
     if (!st.enabled) st.enabled = enabled;
@@ -3908,7 +3947,7 @@
       curText = info.join(" · ");
     }
     $("#analysis-current").textContent = curText;
-    syncTopbarJobIndicator();
+    renderIndexStatus(lastIndexStatus || { running: false, stage: "idle" });
   }
 
   async function pollAnalysisStatus() {
@@ -3960,7 +3999,7 @@
         }
         if (aiSt) renderAiStatus(aiSt);
         if (anSt) renderAnalysisStatus(anSt);
-        syncTopbarJobIndicator();
+        renderIndexStatus(lastIndexStatus || { running: false, stage: "idle" });
       } catch (_) {}
     }
     const anyRunning = Boolean(

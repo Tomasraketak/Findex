@@ -392,6 +392,8 @@ class AiTextEngine:
         photo_samples = 0
         video_time = 0.0
         video_work_sampled = 0.0
+        first_photo_rate: Optional[float] = None
+        first_video_rate: Optional[float] = None
         seen: set = set()
 
         def _estimate_eta() -> Optional[float]:
@@ -399,10 +401,20 @@ class AiTextEngine:
             rem_vwork = max(0.0, video_work_total - video_work_done)
             if rem_photos == 0 and rem_vwork <= 0.0:
                 return 0.0
-            if photo_samples == 0 and video_work_sampled <= 0.0:
+            if photo_samples == 0 and video_work_sampled <= 0.0 and first_photo_rate is None and first_video_rate is None:
                 return None
-            sec_per_photo = (photo_time / photo_samples) if photo_samples > 0 else 0.6
-            sec_per_vunit = (video_time / video_work_sampled) if video_work_sampled > 0.0 else 0.25
+            if photo_samples > 0:
+                sec_per_photo = photo_time / photo_samples
+            elif first_photo_rate is not None:
+                sec_per_photo = first_photo_rate
+            else:
+                sec_per_photo = 0.6
+            if video_work_sampled > 0.0:
+                sec_per_vunit = video_time / video_work_sampled
+            elif first_video_rate is not None:
+                sec_per_vunit = first_video_rate
+            else:
+                sec_per_vunit = 0.25
             return round(rem_photos * sec_per_photo + rem_vwork * sec_per_vunit, 1)
 
         def _emit(current: str) -> None:
@@ -413,6 +425,12 @@ class AiTextEngine:
                 "done": done,
                 "total": max(total, done),
                 "current": current,
+                "photos_done": photos_done,
+                "photos_total": max(photos_total, photos_done),
+                "videos_done": videos_done,
+                "videos_total": max(videos_total, videos_done),
+                "skipped": 0,
+                "errors": failed,
                 "work_done": round(work_done, 2),
                 "work_total": round(max(work_total, work_done), 2),
                 "eta_sec": _estimate_eta(),
@@ -455,11 +473,15 @@ class AiTextEngine:
                         if (had_asr or not self.config.enable_transcripts) and (had_cap or not self.config.enable_captions):
                             video_time += dt
                             video_work_sampled += w_vid
+                        elif first_video_rate is None:
+                            first_video_rate = min(2.0, max(0.05, dt / w_vid))
                     else:
                         photos_done += 1
                         if had_cap or not self.config.enable_captions:
                             photo_time += dt
                             photo_samples += 1
+                        elif first_photo_rate is None:
+                            first_photo_rate = min(5.0, max(0.1, dt))
                 _emit("")
         finally:
             self.release_vram()

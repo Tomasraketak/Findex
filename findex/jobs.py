@@ -396,6 +396,7 @@ class CustomObjectJobManager:
             "started_at": None,
             "finished_at": None,
             "elapsed_sec": 0.0,
+            "eta_sec": None,
             "result": None,
             "error": None,
         }
@@ -406,10 +407,20 @@ class CustomObjectJobManager:
             return bool(self._state["running"])
 
     def status(self) -> Dict[str, Any]:
+        now = time.time()
         with self._lock:
             st = dict(self._state)
         if st["running"] and st["started_at"]:
-            st["elapsed_sec"] = round(time.time() - st["started_at"], 1)
+            elapsed = max(0.0, now - st["started_at"])
+            st["elapsed_sec"] = round(elapsed, 1)
+            done = int(st.get("done") or 0)
+            total = int(st.get("total") or 0)
+            if total > 0 and done > 0 and done < total and elapsed >= 2.0:
+                st["eta_sec"] = round((elapsed / done) * (total - done), 1)
+            else:
+                st["eta_sec"] = None
+        else:
+            st["eta_sec"] = None
         return st
 
     def start(
@@ -565,6 +576,12 @@ class AiTextJobManager:
             "stage_label": "",
             "done": 0,
             "total": 0,
+            "photos_done": 0,
+            "photos_total": 0,
+            "videos_done": 0,
+            "videos_total": 0,
+            "skipped": 0,
+            "errors": 0,
             "work_done": 0.0,
             "work_total": 0.0,
             "current": "",
@@ -703,6 +720,9 @@ class AiTextJobManager:
                 upd["work_done"] = float(ev.get("work_done") or 0.0)
             if "work_total" in ev:
                 upd["work_total"] = float(ev.get("work_total") or 0.0)
+            for k in ("photos_done", "photos_total", "videos_done", "videos_total", "skipped", "errors"):
+                if k in ev:
+                    upd[k] = int(ev.get(k) or 0)
             self._state.update(upd)
 
     def _run(self) -> None:

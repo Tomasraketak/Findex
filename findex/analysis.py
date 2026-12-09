@@ -23,6 +23,7 @@ import logging
 import math
 import subprocess
 import threading
+import time
 from collections import Counter, defaultdict
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -557,6 +558,26 @@ class ShotAnalyzer:
             (ANALYSIS_VERSION,),
         ).fetchone()[0])
 
+    def pending_workload(self) -> Dict[str, float]:
+        if not self.config.enable_shot_analysis:
+            return {"photos": 0, "videos": 0, "video_sec": 0.0}
+        r = self.db._get_conn().execute(
+            f"""
+            SELECT
+                SUM(CASE WHEN m.media_type = 'video' THEN 0 ELSE 1 END) AS photos,
+                SUM(CASE WHEN m.media_type = 'video' THEN 1 ELSE 0 END) AS videos,
+                SUM(CASE WHEN m.media_type = 'video' THEN MAX(1.0, COALESCE(m.duration_sec, 10.0)) ELSE 0.0 END) AS video_sec
+            FROM media_files m LEFT JOIN media_analysis a ON a.media_id = m.id
+            WHERE {self._pending_where()}
+            """,
+            (ANALYSIS_VERSION,),
+        ).fetchone()
+        return {
+            "photos": int(r["photos"] or 0),
+            "videos": int(r["videos"] or 0),
+            "video_sec": float(r["video_sec"] or 0.0),
+        }
+
     def pending_ids(self, limit: int = 100) -> List[int]:
         if not self.config.enable_shot_analysis:
             return []
@@ -894,9 +915,60 @@ class ShotAnalyzer:
     def run_pending(self, progress: Optional[Callable[[Dict[str, Any]], None]] = None,
                     stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
         stop_event = stop_event or threading.Event()
-        total = self.pending_count()
+        wl = self.pending_workload()
+        photos_total = int(wl["photos"])
+        videos_total = int(wl["videos"])
+        video_sec_total = float(wl["video_sec"])
+        total = photos_total + videos_total
+        video_work_total = 4.0 * videos_total + video_sec_total
+        # 1 fotka ≈ 0,06 s, 1 jednotka videa ≈ 0,25 s -> váha 0,25 pro fotku vs 1,0 pro jednotku videa
+        work_total = 0.25 * float(photos_total) + video_work_total
+
         done = failed = skipped = 0
+        photos_done = videos_done = 0
+        video_work_done = 0.0
+        photo_time = 0.0
+        photo_samples = 0
+        video_time = 0.0
+        video_work_sampled = 0.0
+        first_video_rate: Optional[float] = None
         seen: set = set()
+
+        def _estimate_eta() -> Optional[float]:
+            rem_photos = max(0, photos_total - photos_done)
+            rem_vwork = max(0.0, video_work_total - video_work_done)
+            if rem_photos == 0 and rem_vwork <= 0.0:
+                return 0.0
+            if photo_samples == 0 and video_work_sampled <= 0.0 and first_video_rate is None:
+                return None
+            sec_per_photo = (photo_time / photo_samples) if photo_samples > 0 else 0.06
+            if video_work_sampled > 0.0:
+                sec_per_vunit = video_time / video_work_sampled
+            elif first_video_rate is not None:
+                sec_per_vunit = first_video_rate
+            else:
+                sec_per_vunit = 0.25
+            return round(rem_photos * sec_per_photo + rem_vwork * sec_per_vunit, 1)
+
+        def _emit(current: str) -> None:
+            if not progress:
+                return
+            work_done = 0.25 * float(photos_done) + video_work_done
+            progress({
+                "done": done,
+                "total": max(total, done),
+                "current": current,
+                "photos_done": photos_done,
+                "photos_total": max(photos_total, photos_done),
+                "videos_done": videos_done,
+                "videos_total": max(videos_total, videos_done),
+                "skipped": skipped,
+                "errors": failed,
+                "work_done": round(work_done, 2),
+                "work_total": round(max(work_total, work_done), 2),
+                "eta_sec": _estimate_eta(),
+            })
+
         try:
             while not stop_event.is_set():
                 batch = [i for i in self.pending_ids(50) if i not in seen]
@@ -906,19 +978,46 @@ class ShotAnalyzer:
                     if stop_event.is_set():
                         break
                     seen.add(mid)
-                    row = self.db._get_conn().execute("SELECT filename FROM media_files WHERE id = ?", (mid,)).fetchone()
-                    if progress:
-                        progress({"done": done, "total": total, "current": row["filename"] if row else ""})
+                    row = self.db._get_conn().execute(
+                        "SELECT filename, media_type, duration_sec FROM media_files WHERE id = ?",
+                        (mid,),
+                    ).fetchone()
+                    fname = row["filename"] if row else ""
+                    is_video = bool(row and row["media_type"] == "video")
+                    dur = max(1.0, float((row["duration_sec"] if row else None) or 10.0)) if is_video else 0.0
+                    _emit(fname)
+                    had_audio = self._audio is not None
+                    t0 = time.monotonic()
+                    was_skipped = False
                     try:
                         res = self.process_media(mid, stop_event=stop_event)
                         if res.get("skipped"):
                             skipped += 1
+                            was_skipped = True
+                        elif res.get("error"):
+                            failed += 1
                     except Exception:
                         failed += 1
                         logger.exception("Analýza %s selhala", mid)
+                    dt = max(0.005, time.monotonic() - t0)
                     done += 1
-                if progress:
-                    progress({"done": done, "total": max(total, done), "current": ""})
+                    if is_video:
+                        videos_done += 1
+                        w_vid = 4.0 + dur
+                        video_work_done += w_vid
+                        if not was_skipped:
+                            if had_audio or not self.config.enable_audio_tags:
+                                video_time += dt
+                                video_work_sampled += w_vid
+                            elif first_video_rate is None:
+                                # První video načetlo CLAP: orientační sazba hned, od druhého přesná
+                                first_video_rate = min(2.0, max(0.05, dt / w_vid))
+                    else:
+                        photos_done += 1
+                        if not was_skipped:
+                            photo_time += dt
+                            photo_samples += 1
+                _emit("")
         finally:
             self.release_vram()
         return {"processed": done, "failed": failed, "skipped": skipped, "interrupted": stop_event.is_set(),
