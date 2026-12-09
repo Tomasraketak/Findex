@@ -69,6 +69,9 @@ class IndexJobManager:
         self._indexer: Optional[ArchiveIndexer] = None
         self._stop_requested = False
         self._state: Dict[str, Any] = self._blank_state()
+        self._photos_started_at: Optional[float] = None
+        self._photos_finished_at: Optional[float] = None
+        self._videos_started_at: Optional[float] = None
 
     @staticmethod
     def _blank_state() -> Dict[str, Any]:
@@ -79,10 +82,15 @@ class IndexJobManager:
             "started_at": None,
             "finished_at": None,
             "elapsed_sec": 0.0,
+            "eta_sec": None,
+            "progress": None,
             "photos_total": 0,
             "photos_done": 0,
             "videos_total": 0,
             "videos_done": 0,
+            "videos_bytes_total": 0,
+            "videos_bytes_done": 0,
+            "video_bytes": 0,
             "video_frames": 0,
             "video_sec": 0.0,
             "video_duration": 0.0,
@@ -103,16 +111,83 @@ class IndexJobManager:
             return bool(self._state["running"])
 
     def status(self) -> Dict[str, Any]:
+        now = time.time()
         with self._lock:
             st = dict(self._state)
             indexer = self._indexer
+            p_start = self._photos_started_at
+            p_end = self._photos_finished_at
+            v_start = self._videos_started_at
         if indexer is not None:
             try:
                 st["accel"] = indexer.accel_report()
             except Exception:
                 pass
         if st["running"] and st["started_at"]:
-            st["elapsed_sec"] = round(time.time() - st["started_at"], 1)
+            st["elapsed_sec"] = round(now - st["started_at"], 1)
+
+        photos_total = int(st.get("photos_total") or 0)
+        photos_done = int(st.get("photos_done") or 0)
+        videos_total = int(st.get("videos_total") or 0)
+        videos_done = int(st.get("videos_done") or 0)
+        vbytes_total = int(st.get("videos_bytes_total") or 0)
+        vbytes_done = int(st.get("videos_bytes_done") or 0)
+        vbytes_cur = int(st.get("video_bytes") or 0)
+        v_sec = float(st.get("video_sec") or 0.0)
+        v_dur = float(st.get("video_duration") or 0.0)
+
+        v_part = min(1.0, max(0.0, v_sec / v_dur)) if (v_dur > 0 and videos_done < videos_total) else 0.0
+        eff_vbytes = float(vbytes_done) + float(vbytes_cur) * v_part
+
+        # Vážený postup 0..1 — 1 fotka = 1 jednotka, videa vážená velikostí souboru (~délkou videa)
+        mb_to_units = 1.0 / (2.5 * 1024 * 1024)
+        if vbytes_total > 0:
+            total_units = float(photos_total) + float(vbytes_total) * mb_to_units
+            done_units = float(photos_done) + eff_vbytes * mb_to_units
+        else:
+            total_units = float(photos_total) + float(videos_total) * 20.0
+            done_units = float(photos_done) + (float(videos_done) + v_part) * 20.0
+        st["progress"] = round(min(1.0, done_units / total_units), 4) if total_units > 0 else None
+
+        # Odhad zbývajícího času zvlášť pro fotky a videa (podle objemu/délky videí)
+        eta: Optional[float] = None
+        if st["running"] and st.get("stage") in ("photos", "videos"):
+            sec_per_photo: Optional[float] = None
+            if p_start is not None and photos_done >= 1:
+                p_dt = (p_end or now) - p_start
+                if p_dt >= 2.0:
+                    sec_per_photo = p_dt / photos_done
+
+            sec_per_vbyte: Optional[float] = None
+            sec_per_video: Optional[float] = None
+            if v_start is not None:
+                v_dt = now - v_start
+                if v_dt >= 2.0:
+                    if vbytes_total > 0 and eff_vbytes > 0:
+                        sec_per_vbyte = v_dt / eff_vbytes
+                    elif (videos_done + v_part) > 0:
+                        sec_per_video = v_dt / (videos_done + v_part)
+
+            rem_photos = max(0, photos_total - photos_done)
+            rem_vbytes = max(0.0, float(vbytes_total) - eff_vbytes)
+            rem_videos = max(0.0, float(videos_total) - float(videos_done) - v_part)
+
+            photo_eta: Optional[float] = 0.0 if rem_photos == 0 else (rem_photos * sec_per_photo if sec_per_photo is not None else None)
+            video_eta: Optional[float] = None
+            if rem_videos <= 0.0:
+                video_eta = 0.0
+            elif sec_per_vbyte is not None:
+                video_eta = rem_vbytes * sec_per_vbyte
+            elif sec_per_video is not None:
+                video_eta = rem_videos * sec_per_video
+            elif sec_per_photo is not None:
+                # Videa ještě nezačala: hrubý, ale realistický odhad délky z velikosti (~3,5 MB/s)
+                est_vsec = (rem_vbytes / (3.5 * 1024 * 1024)) if rem_vbytes > 0 else (rem_videos * 20.0)
+                video_eta = est_vsec * max(0.2, sec_per_photo) + rem_videos * 1.5
+
+            if photo_eta is not None and video_eta is not None:
+                eta = round(max(0.0, photo_eta + video_eta), 1)
+        st["eta_sec"] = eta
         return st
 
     def start(
@@ -125,6 +200,9 @@ class IndexJobManager:
             if self._state["running"]:
                 raise JobBusyError("Indexace už běží.")
             self._state = self._blank_state()
+            self._photos_started_at = None
+            self._photos_finished_at = None
+            self._videos_started_at = None
             self._state.update(
                 running=True,
                 stage="starting",
@@ -167,6 +245,7 @@ class IndexJobManager:
             self._state.update(kwargs)
 
     def _on_progress(self, ev: Dict[str, Any]) -> None:
+        now = time.time()
         stage = str(ev.get("stage") or "")
         upd: Dict[str, Any] = {}
         if ev.get("current"):
@@ -177,6 +256,7 @@ class IndexJobManager:
             upd.update(
                 photos_total=int(ev.get("photos") or 0),
                 videos_total=int(ev.get("videos") or 0),
+                videos_bytes_total=int(ev.get("videos_bytes") or 0),
                 skipped=int(ev.get("skipped") or 0),
             )
         elif stage == "photos":
@@ -188,6 +268,10 @@ class IndexJobManager:
                 errors=int(ev.get("errors") or 0),
                 video_sec=0.0,
             )
+            if "videos_bytes_done" in ev:
+                upd["videos_bytes_done"] = int(ev.get("videos_bytes_done") or 0)
+            if "video_bytes" in ev:
+                upd["video_bytes"] = int(ev.get("video_bytes") or 0)
         elif stage == "video_frames":
             upd.update(
                 video_sec=float(ev.get("video_sec") or 0.0),
@@ -195,6 +279,13 @@ class IndexJobManager:
             )
             stage = "videos"
         with self._lock:
+            if stage == "photos" and self._photos_started_at is None:
+                self._photos_started_at = now
+            elif stage == "videos":
+                if self._photos_started_at is not None and self._photos_finished_at is None:
+                    self._photos_finished_at = now
+                if self._videos_started_at is None:
+                    self._videos_started_at = now
             if not self._stop_requested and stage in STAGE_LABELS:
                 upd["stage"] = stage
                 upd["stage_label"] = STAGE_LABELS[stage]
@@ -462,6 +553,8 @@ class AiTextJobManager:
         self._work_started_at: Optional[float] = None
         self._first_done_at: Optional[float] = None
         self._first_done: int = 0
+        self._engine_eta_sec: Optional[float] = None
+        self._engine_eta_at: Optional[float] = None
         self.paused_by_user = False
 
     @staticmethod
@@ -472,6 +565,8 @@ class AiTextJobManager:
             "stage_label": "",
             "done": 0,
             "total": 0,
+            "work_done": 0.0,
+            "work_total": 0.0,
             "current": "",
             "started_at": None,
             "finished_at": None,
@@ -493,6 +588,8 @@ class AiTextJobManager:
             work_started = self._work_started_at
             first_done_at = self._first_done_at
             first_done = self._first_done
+            eng_eta = self._engine_eta_sec
+            eng_eta_at = self._engine_eta_at
         started_at = st.get("started_at")
         if started_at:
             end = now if st["running"] else (st.get("finished_at") or now)
@@ -503,16 +600,20 @@ class AiTextJobManager:
         done = int(st.get("done") or 0)
         total = int(st.get("total") or 0)
         if st["running"] and total > 0 and done < total:
-            rem = total - done
-            # Preferujeme rychlost až po dokončení první položky (nezkreslí ji načítání modelu)
-            if first_done_at is not None and done > first_done:
-                dt = now - first_done_at
-                if dt >= 2.0:
-                    eta = round((dt / (done - first_done)) * rem, 1)
-            if eta is None and work_started is not None and done >= 1:
-                dt = now - work_started
-                if dt >= 3.0:
-                    eta = round((dt / done) * rem, 1)
+            if eng_eta is not None and eng_eta_at is not None:
+                # Plynulý odpočet během dlouhého videa (neklesne na 0 dřív, než video skončí)
+                eta = round(max(1.0, eng_eta - max(0.0, now - eng_eta_at)), 1)
+            else:
+                rem = total - done
+                # Preferujeme rychlost až po dokončení první položky (nezkreslí ji načítání modelu)
+                if first_done_at is not None and done > first_done:
+                    dt = now - first_done_at
+                    if dt >= 2.0:
+                        eta = round((dt / (done - first_done)) * rem, 1)
+                if eta is None and work_started is not None and done >= 1:
+                    dt = now - work_started
+                    if dt >= 3.0:
+                        eta = round((dt / done) * rem, 1)
         st["eta_sec"] = eta
         st["paused_by_user"] = self.paused_by_user
         try:
@@ -540,6 +641,8 @@ class AiTextJobManager:
             self._work_started_at = None
             self._first_done_at = None
             self._first_done = 0
+            self._engine_eta_sec = None
+            self._engine_eta_at = None
             self._state.update(running=True, stage="starting", stage_label=self.labels["starting"], started_at=time.time())
             self._stop.clear()
             self._thread = threading.Thread(target=self._run, name="findex-ai-text", daemon=True)
@@ -585,13 +688,22 @@ class AiTextJobManager:
             if done > 0 and self._first_done_at is None:
                 self._first_done_at = now
                 self._first_done = done
-            self._state.update(
-                stage="working",
-                stage_label=self.labels["working"],
-                done=done,
-                total=int(ev.get("total") or 0),
-                current=str(ev.get("current") or ""),
-            )
+            if "eta_sec" in ev:
+                val = ev.get("eta_sec")
+                self._engine_eta_sec = float(val) if val is not None else None
+                self._engine_eta_at = now if val is not None else None
+            upd: Dict[str, Any] = {
+                "stage": "working",
+                "stage_label": self.labels["working"],
+                "done": done,
+                "total": int(ev.get("total") or 0),
+                "current": str(ev.get("current") or ""),
+            }
+            if "work_done" in ev:
+                upd["work_done"] = float(ev.get("work_done") or 0.0)
+            if "work_total" in ev:
+                upd["work_total"] = float(ev.get("work_total") or 0.0)
+            self._state.update(upd)
 
     def _run(self) -> None:
         try:

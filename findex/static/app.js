@@ -3057,8 +3057,9 @@
     return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
   }
 
-  /** Celkový průběh 0..1 — video váží jako 20 fotek, rozpracované video se počítá poměrem času. */
+  /** Celkový průběh 0..1 — preferuje serverový vážený výpočet podle délky/objemu videí. */
   function indexFraction(st) {
+    if (st.progress !== undefined && st.progress !== null) return Math.min(1, Math.max(0, Number(st.progress)));
     const VIDEO_W = 20;
     const units = st.photos_total + st.videos_total * VIDEO_W;
     if (!units) return null;
@@ -3068,6 +3069,15 @@
     }
     const done = st.photos_done + (st.videos_done + videoPart) * VIDEO_W;
     return Math.min(1, done / units);
+  }
+
+  function aiProgressFraction(st) {
+    if (!st) return null;
+    const wt = Number(st.work_total || 0);
+    if (wt > 0) return Math.min(1, Math.max(0, Number(st.work_done || 0) / wt));
+    const total = Number(st.total || 0);
+    if (total > 0) return Math.min(1, Math.max(0, Number(st.done || 0) / total));
+    return null;
   }
 
   let lastIndexStatus = null;
@@ -3090,6 +3100,7 @@
       const pct = frac === null ? null : Math.floor(frac * 100);
       btn.classList.add("running");
       txt.textContent = pct === null || indeterminate ? "Indexuji…" : `Indexuji ${pct} %`;
+      btn.title = idxSt.eta_sec != null ? `Indexace · zbývá ≈ ${fmtDuration(idxSt.eta_sec)}` : "";
       bar.classList.remove("hidden");
       bar.classList.toggle("indeterminate", indeterminate);
       fill.style.width = `${pct || 0}%`;
@@ -3097,9 +3108,8 @@
     }
 
     if (aiRunning) {
-      const total = Number(aiSt.total || 0);
-      const done = Number(aiSt.done || 0);
-      const pct = total > 0 ? Math.min(99, Math.floor((100 * done) / total)) : null;
+      const frac = aiProgressFraction(aiSt);
+      const pct = frac === null ? null : Math.min(99, Math.floor(frac * 100));
       btn.classList.add("running");
       txt.textContent = pct === null ? "Popisuji…" : `Popisuji ${pct} %`;
       btn.title = aiSt.eta_sec != null ? `AI popisy a přepisy · zbývá ≈ ${fmtDuration(aiSt.eta_sec)}` : "AI popisy a přepisy běží na pozadí";
@@ -3131,19 +3141,23 @@
     let frac = indexFraction(st);
     if (st.stage === "faces" || st.stage === "duplicates" || st.stage === "done") frac = 1;
 
-    // Odhad zbývajícího času: ve Fázi 1 z rychlosti zpracování, ve Fázi 2 z AI popisů/přepisů
+    // Odhad zbývajícího času: ve Fázi 1 preferujeme serverový výpočet (zvlášť fotky a objem/délka videí), ve Fázi 2 z AI popisů/přepisů
     let eta = "–";
-    if (running && frac !== null && !indeterminate) {
-      if (indexUi.procStart === null) {
-        indexUi.procStart = st.elapsed_sec;
-        indexUi.procDone0 = frac;
-      }
-      const spent = st.elapsed_sec - indexUi.procStart;
-      const gained = frac - indexUi.procDone0;
-      if (spent > 3 && gained > 0.0005 && frac < 1) {
-        eta = "≈ " + fmtDuration((spent / gained) * (1 - frac));
-      } else if (frac < 1) {
-        eta = "počítám…";
+    if (running && !indeterminate) {
+      if (st.eta_sec !== undefined && st.eta_sec !== null) {
+        eta = "≈ " + fmtDuration(st.eta_sec);
+      } else if (frac !== null && frac < 1) {
+        if (indexUi.procStart === null) {
+          indexUi.procStart = st.elapsed_sec;
+          indexUi.procDone0 = frac;
+        }
+        const spent = st.elapsed_sec - indexUi.procStart;
+        const gained = frac - indexUi.procDone0;
+        if (spent > 3 && gained > 0.0005) {
+          eta = "≈ " + fmtDuration((spent / gained) * (1 - frac));
+        } else {
+          eta = "počítám…";
+        }
       }
     } else if (phase1DoneAiRunning) {
       eta = aiSt.eta_sec != null ? "≈ " + fmtDuration(aiSt.eta_sec) : "počítám…";
@@ -3757,14 +3771,15 @@
     btn.classList.toggle("hidden", done && !running);
     btn.textContent = running ? "Pozastavit" : "Spustit";
     $("#ai-track").classList.toggle("hidden", !running);
-    if (running && st.total) $("#ai-fill").style.width = `${Math.min(100, (100 * st.done) / st.total).toFixed(1)}%`;
+    const aiFrac = aiProgressFraction(st);
+    if (running && aiFrac !== null) $("#ai-fill").style.width = `${Math.min(100, aiFrac * 100).toFixed(1)}%`;
     let curText = "";
     if (st.stage === "error" && st.error) {
       curText = st.error;
     } else if (running) {
       const info = [];
       if (st.current) info.push(st.current);
-      if (st.total > 0) info.push(`${Math.min(99, Math.floor((100 * (st.done || 0)) / st.total))} %`);
+      if (aiFrac !== null) info.push(`${Math.min(99, Math.floor(aiFrac * 100))} %`);
       if (st.eta_sec != null) info.push(`zbývá ≈ ${fmtDuration(st.eta_sec)}`);
       else if (st.total > 0) info.push("zbývá: počítám…");
       curText = info.join(" · ");

@@ -1133,6 +1133,7 @@ class ArchiveIndexer:
                 "stage": "discovered",
                 "photos": len(photos),
                 "videos": len(videos),
+                "videos_bytes": sum(int(v.file_size or 0) for v in videos),
                 "skipped": skipped,
             })
             self.db.set_meta("embedding_model", self.vision.embedding_model_name)
@@ -1142,6 +1143,7 @@ class ArchiveIndexer:
             videos_ok = 0
             videos_err = 0
             total_video_frames = 0
+            videos_bytes_done = 0
 
             if videos and not self.stop_event.is_set():
                 if not photos:
@@ -1176,12 +1178,15 @@ class ArchiveIndexer:
                     for v_i, v_cand in enumerate(videos):
                         if self.stop_event.is_set():
                             break
+                        v_size = int(v_cand.file_size or 0)
                         vid_pbar.set_description(f"Video: {v_cand.filename[:28]}")
                         self._emit({
                             "stage": "videos",
                             "done": videos_ok + videos_err,
                             "total": len(videos),
                             "frames": total_video_frames,
+                            "videos_bytes_done": videos_bytes_done,
+                            "video_bytes": v_size,
                             "errors": photo_res["errors"] + videos_err,
                             "current": v_cand.rel_path,
                         })
@@ -1195,6 +1200,7 @@ class ArchiveIndexer:
                             total_video_frames += n_frames
                         elif err is not None:
                             videos_err += 1
+                        videos_bytes_done += v_size
                         vid_pbar.update(1)
                         vid_pbar.set_postfix_str(self._vram_postfix())
                         self._emit({
@@ -1202,6 +1208,8 @@ class ArchiveIndexer:
                             "done": videos_ok + videos_err,
                             "total": len(videos),
                             "frames": total_video_frames,
+                            "videos_bytes_done": videos_bytes_done,
+                            "video_bytes": 0,
                             "errors": photo_res["errors"] + videos_err,
                             "current": v_cand.rel_path,
                         })

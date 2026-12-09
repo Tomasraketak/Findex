@@ -240,3 +240,51 @@ def test_speech_transcriber_load_avoids_pipeline_local_files_only_collision(monk
     assert calls["eval"] is True
 
 
+def test_index_job_manager_weights_video_size_in_eta(monkeypatch, tmp_path):
+    from findex.config import FindexConfig
+    from findex.jobs import IndexJobManager, AiTextJobManager
+
+    now = [2000.0]
+    monkeypatch.setattr("findex.jobs.time.time", lambda: now[0])
+
+    cfg = FindexConfig(data_dir=str(tmp_path / "data"))
+    jm = IndexJobManager(cfg, db=None, visual_store=None, face_store=None, mock_ai=True)
+    jm._state.update(running=True, stage="starting", started_at=2000.0)
+
+    # 100 fotek + 2 videa: krátké 10 MB (~3 s) a dlouhé 600 MB (~3 min)
+    short_b = 10 * 1024 * 1024
+    long_b = 600 * 1024 * 1024
+    jm._on_progress({"stage": "discovered", "photos": 100, "videos": 2, "videos_bytes": short_b + long_b, "skipped": 0})
+
+    # Rychlé fotky: 50 fotek za 5 s (0.1 s/fotka) -> nesmí předpovědět 5 s, protože čeká 610 MB videí
+    jm._on_progress({"stage": "photos", "done": 0, "errors": 0})
+    now[0] = 2005.0
+    jm._on_progress({"stage": "photos", "done": 50, "errors": 0})
+    st_photos = jm.status()
+    assert st_photos["eta_sec"] is not None
+    assert st_photos["eta_sec"] > 35.0  # zbývajících 50 fotek (5 s) + realistický odhad pro 610 MB videí
+
+    # Krátké 10 MB video hotové za 4 s -> na zbývající 600 MB video musí odhadnout ~240 s (ne 4 s!)
+    now[0] = 2010.0
+    jm._on_progress({"stage": "photos", "done": 100, "errors": 0})
+    jm._on_progress({"stage": "videos", "done": 0, "frames": 0, "videos_bytes_done": 0, "video_bytes": short_b, "errors": 0})
+    now[0] = 2014.0
+    jm._on_progress({"stage": "videos", "done": 1, "frames": 3, "videos_bytes_done": short_b, "video_bytes": long_b, "errors": 0})
+    st_vid = jm.status()
+    assert st_vid["eta_sec"] == 240.0
+
+    # AiTextJobManager plynule odpočítává engine eta_sec během dlouhého videa
+    class _Dummy:
+        def totals(self):
+            return {"pending": 2}
+
+    ai = AiTextJobManager(_Dummy())
+    ai._state.update(running=True, stage="starting", started_at=2000.0)
+    now[0] = 2020.0
+    ai._on_progress({"done": 1, "total": 2, "work_done": 5.0, "work_total": 187.0, "eta_sec": 120.0, "current": "long.mp4"})
+    assert ai.status()["eta_sec"] == 120.0
+    now[0] = 2035.0
+    assert ai.status()["eta_sec"] == 105.0
+
+
+

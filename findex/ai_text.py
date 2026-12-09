@@ -17,6 +17,7 @@ import json
 import re
 import logging
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageOps
@@ -124,6 +125,28 @@ class AiTextEngine:
             .execute(f"SELECT COUNT(*) FROM media_files m LEFT JOIN media_ai_text a ON a.media_id = m.id WHERE {where}", params)
             .fetchone()[0]
         )
+
+    def pending_workload(self) -> Dict[str, float]:
+        """Vrátí zbývající zátěž zvlášť pro fotky a videa (včetně celkové délky videí v sekundách)."""
+        where, params = self._pending_sql()
+        if not where:
+            return {"photos": 0, "videos": 0, "video_sec": 0.0}
+        r = self.db._get_conn().execute(
+            f"""
+            SELECT
+                SUM(CASE WHEN m.media_type = 'video' THEN 0 ELSE 1 END) AS photos,
+                SUM(CASE WHEN m.media_type = 'video' THEN 1 ELSE 0 END) AS videos,
+                SUM(CASE WHEN m.media_type = 'video' THEN MAX(1.0, COALESCE(m.duration_sec, 10.0)) ELSE 0.0 END) AS video_sec
+            FROM media_files m LEFT JOIN media_ai_text a ON a.media_id = m.id
+            WHERE {where}
+            """,
+            params,
+        ).fetchone()
+        return {
+            "photos": int(r["photos"] or 0),
+            "videos": int(r["videos"] or 0),
+            "video_sec": float(r["video_sec"] or 0.0),
+        }
 
     def pending_ids(self, limit: int = 200) -> List[int]:
         where, params = self._pending_sql()
@@ -351,10 +374,50 @@ class AiTextEngine:
     ) -> Dict[str, Any]:
         """Projde všechno, co ještě nemá popis / přepis (nejnovější fotky první)."""
         stop_event = stop_event or threading.Event()
-        total = self.pending_count()
+        wl = self.pending_workload()
+        photos_total = int(wl["photos"])
+        videos_total = int(wl["videos"])
+        video_sec_total = float(wl["video_sec"])
+        total = photos_total + videos_total
+        video_work_total = 2.0 * videos_total + video_sec_total
+        work_total = float(photos_total) + 0.35 * video_work_total
+
         done = 0
         failed = 0
+        photos_done = 0
+        videos_done = 0
+        video_sec_done = 0.0
+        video_work_done = 0.0
+        photo_time = 0.0
+        photo_samples = 0
+        video_time = 0.0
+        video_work_sampled = 0.0
         seen: set = set()
+
+        def _estimate_eta() -> Optional[float]:
+            rem_photos = max(0, photos_total - photos_done)
+            rem_vwork = max(0.0, video_work_total - video_work_done)
+            if rem_photos == 0 and rem_vwork <= 0.0:
+                return 0.0
+            if photo_samples == 0 and video_work_sampled <= 0.0:
+                return None
+            sec_per_photo = (photo_time / photo_samples) if photo_samples > 0 else 0.6
+            sec_per_vunit = (video_time / video_work_sampled) if video_work_sampled > 0.0 else 0.25
+            return round(rem_photos * sec_per_photo + rem_vwork * sec_per_vunit, 1)
+
+        def _emit(current: str) -> None:
+            if not progress:
+                return
+            work_done = float(photos_done) + 0.35 * video_work_done
+            progress({
+                "done": done,
+                "total": max(total, done),
+                "current": current,
+                "work_done": round(work_done, 2),
+                "work_total": round(max(work_total, work_done), 2),
+                "eta_sec": _estimate_eta(),
+            })
+
         try:
             while not stop_event.is_set():
                 batch = [i for i in self.pending_ids(100) if i not in seen]
@@ -364,9 +427,17 @@ class AiTextEngine:
                     if stop_event.is_set():
                         break
                     seen.add(mid)
-                    row = self.db._get_conn().execute("SELECT filename FROM media_files WHERE id = ?", (mid,)).fetchone()
-                    if progress:
-                        progress({"done": done, "total": total, "current": row["filename"] if row else ""})
+                    row = self.db._get_conn().execute(
+                        "SELECT filename, media_type, duration_sec FROM media_files WHERE id = ?",
+                        (mid,),
+                    ).fetchone()
+                    fname = row["filename"] if row else ""
+                    is_video = bool(row and row["media_type"] == "video")
+                    dur = max(1.0, float((row["duration_sec"] if row else None) or 10.0)) if is_video else 0.0
+                    _emit(fname)
+                    had_cap = self.captioner.is_loaded
+                    had_asr = self.transcriber.is_loaded
+                    t0 = time.monotonic()
                     try:
                         self.process_media(mid, stop_event=stop_event)
                     except ModelUnavailableError:
@@ -374,9 +445,22 @@ class AiTextEngine:
                     except Exception:
                         failed += 1
                         logger.exception("AI popis %s selhal", mid)
+                    dt = max(0.01, time.monotonic() - t0)
                     done += 1
-                if progress:
-                    progress({"done": done, "total": max(total, done), "current": ""})
+                    if is_video:
+                        videos_done += 1
+                        video_sec_done += dur
+                        w_vid = 2.0 + dur
+                        video_work_done += w_vid
+                        if (had_asr or not self.config.enable_transcripts) and (had_cap or not self.config.enable_captions):
+                            video_time += dt
+                            video_work_sampled += w_vid
+                    else:
+                        photos_done += 1
+                        if had_cap or not self.config.enable_captions:
+                            photo_time += dt
+                            photo_samples += 1
+                _emit("")
         finally:
             self.release_vram()
         return {"processed": done, "failed": failed, "interrupted": stop_event.is_set()}
