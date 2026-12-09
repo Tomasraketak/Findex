@@ -95,6 +95,24 @@ findex check-env
   `daidalos zážeh` najde fotky z `rakety/daidalos/motor/zážeh 1/` (bez diakritiky i v jiném pádu, třeba „motoru“).
   Složky se předávají i AI popisům jako nápověda. V detailu fotky je cesta klikací — kliknutím na složku zobrazíte vše v ní.
 
+## ✂️ Střih videa — hledání záběrů a export do Premiere / DaVinci
+
+- **Záběry z videí:** v Galerii přepněte nad výsledky na **Záběry z videí**. Místo celých souborů uvidíte
+  jednotlivé úseky, které odpovídají hledání (např. „start rakety“, „západ slunce“, jméno osoby), včetně
+  okraje ±1–2 s. Po najetí myší se úsek rovnou přehraje.
+- **Filtry pro střih** (vlevo „Video pro střih“): délka, orientace (na šířku / na výšku pro Reels), rozlišení
+  (Full HD, 4K) a snímková frekvence (50+ fps pro zpomalené záběry).
+- **Podobné záběry:** v přehrávači tlačítko **Podobné** (klávesa `S`) najde vizuálně podobná místa v celém
+  archivu — hodí se na B-roll nebo když hledáte další záběr „stejného typu“.
+- **Přesný začátek a konec:** v přehrávači klávesy `I` (začátek) a `O` (konec), `P` přidá záběr do střihu.
+  Na kartě ve výsledcích stačí kliknout na **+**.
+- **Záložka Střih:** záběry seřazené za sebou (přetažením nebo šipkami), úprava časů, poznámky a přehrání
+  celého sestřihu jako hrubého střihu. Projektů může být víc.
+- **Export:** *Premiere Pro / DaVinci Resolve (XML)* — časová osa se záběry za sebou, odkazuje přímo na
+  originály (Premiere: Soubor → Importovat, DaVinci: File → Import → Timeline). Dále *seznam záběrů (CSV)*
+  a *Vyřezat záběry do složky* (ffmpeg; rychle bez ztráty kvality, nebo přesně na snímek). Do složek
+  archivu se nikdy nezapisuje.
+
 ## 🎮 Indexace běží jen na procesoru? (GPU akcelerace)
 
 V okně **Indexovat** je panel, který ukazuje, na čem běží jednotlivé AI modely (popis scény, předměty, obličeje, text) — **GPU** nebo **CPU**.

@@ -52,6 +52,47 @@ class SearchQuery:
     sort: str = "relevance"  # "relevance" | "newest" | "oldest" | "largest"
     limit: int = 60
     offset: int = 0
+    # --- Filtry pro střih videa ---
+    min_duration: Optional[float] = None   # sekundy (jen videa)
+    max_duration: Optional[float] = None
+    orientation: Optional[str] = None      # "landscape" | "portrait" | "square"
+    min_resolution: Optional[int] = None   # delší strana v px (1920 = Full HD, 3840 = 4K)
+    min_fps: Optional[float] = None        # 50+ = zpomalené záběry
+    view: str = "files"                    # "files" | "shots" (jednotlivé záběry z videí)
+
+
+# Kolik přidat před a za nalezený úsek (1FPS vzorky → skutečný záběr je o kousek delší)
+SHOT_PAD_BEFORE = 1.0
+SHOT_PAD_AFTER = 1.5
+SHOT_MIN_LEN = 2.0
+SHOTS_PER_VIDEO = 12
+
+
+def make_shot(seg: Dict[str, Any], duration: Optional[float]) -> Dict[str, Any]:
+    """Z nalezeného úseku udělá záběr pro střih: přidá okraje (in/out) a ořízne na délku videa."""
+    start = float(seg["start_sec"])
+    end = float(seg["end_sec"])
+    dur = float(duration) if duration else None
+    t_in = max(0.0, start - SHOT_PAD_BEFORE)
+    t_out = end + SHOT_PAD_AFTER
+    if t_out - t_in < SHOT_MIN_LEN:
+        t_out = t_in + SHOT_MIN_LEN
+    if dur:
+        t_out = min(t_out, dur)
+        if t_out - t_in < SHOT_MIN_LEN:
+            t_in = max(0.0, t_out - SHOT_MIN_LEN)
+    return {
+        "start_sec": round(start, 2),
+        "end_sec": round(end, 2),
+        "in_sec": round(t_in, 2),
+        "out_sec": round(max(t_out, t_in), 2),
+        "time_range": seg.get("time_range") or format_time_mmss(start),
+        "best_timestamp_sec": seg.get("best_timestamp_sec", start),
+        "thumb_rel_path": seg.get("thumb_rel_path"),
+        "score": seg.get("score", 0.0),
+        "frame_count": seg.get("frame_count", 1),
+        "whole": bool(seg.get("whole")),
+    }
 
 
 def _normalize_hhmm(raw: Optional[str]) -> Optional[str]:
@@ -241,6 +282,29 @@ class SearchEngine:
                 clauses.append("LOWER(COALESCE(m.camera_model, '')) = LOWER(?)")
                 params.append(cam)
 
+        # Délka / snímková frekvence se týkají jen videí
+        if sq.min_duration is not None or sq.max_duration is not None or sq.min_fps:
+            clauses.append("m.media_type = 'video'")
+        if sq.min_duration is not None:
+            clauses.append("COALESCE(m.duration_sec, 0) >= ?")
+            params.append(float(sq.min_duration))
+        if sq.max_duration is not None:
+            clauses.append("COALESCE(m.duration_sec, 0) <= ?")
+            params.append(float(sq.max_duration))
+        if sq.min_fps:
+            clauses.append("COALESCE(m.fps, 0) >= ?")
+            params.append(float(sq.min_fps) - 0.5)  # 59.94 ≈ 60, 29.97 ≈ 30
+        orient = (sq.orientation or "").strip().lower()
+        if orient == "landscape":
+            clauses.append("m.width > m.height * 1.05")
+        elif orient == "portrait":
+            clauses.append("m.height > m.width * 1.05")
+        elif orient == "square":
+            clauses.append("m.width > 0 AND ABS(m.width - m.height) <= m.width * 0.05")
+        if sq.min_resolution:
+            clauses.append("MAX(COALESCE(m.width, 0), COALESCE(m.height, 0)) >= ?")
+            params.append(int(sq.min_resolution))
+
         clean_sids = sorted({int(x) for x in sq.source_ids})
         if clean_sids:
             clauses.append(f"m.source_id IN ({','.join('?' for _ in clean_sids)})")
@@ -360,6 +424,26 @@ class SearchEngine:
                     )
 
         return media_ids, filter_video_hits
+
+    @staticmethod
+    def _embedding_map(conn: Any, candidate_ids: Sequence[int]) -> Dict[int, Tuple[int, Optional[float], Optional[str]]]:
+        """embedding_idx -> (media_id, čas snímku videa nebo None, náhled) pro povolená média."""
+        emb_map: Dict[int, Tuple[int, Optional[float], Optional[str]]] = {}
+        ids = list(candidate_ids)
+        for i in range(0, len(ids), 900):
+            sub = ids[i : i + 900]
+            ph = ",".join("?" for _ in sub)
+            for pr in conn.execute(
+                f"SELECT id, embedding_idx, thumb_rel_path FROM media_files WHERE id IN ({ph}) AND embedding_idx IS NOT NULL",
+                tuple(sub),
+            ).fetchall():
+                emb_map[int(pr["embedding_idx"])] = (int(pr["id"]), None, pr["thumb_rel_path"])
+            for vr in conn.execute(
+                f"SELECT media_id, timestamp_sec, embedding_idx, thumb_rel_path FROM video_frames WHERE media_id IN ({ph}) AND embedding_idx IS NOT NULL",
+                tuple(sub),
+            ).fetchall():
+                emb_map[int(vr["embedding_idx"])] = (int(vr["media_id"]), float(vr["timestamp_sec"]), vr["thumb_rel_path"])
+        return emb_map
 
     def _custom_object_video_hits(self, object_ids: Sequence[int], allowed: set) -> Dict[int, List[Dict[str, Any]]]:
         conn = self.db._get_conn()
@@ -722,25 +806,7 @@ class SearchEngine:
                     visual_active = True
                     # Mapování embedding_idx -> (media_id, timestamp_sec, thumb_rel_path)
                     # pro všechny povolené kandidáty (fotky i 1FPS video snímky)
-                    emb_map: Dict[int, Tuple[int, Optional[float], Optional[str]]] = {}
-                    chunk = 900
-                    for i in range(0, len(candidate_ids), chunk):
-                        sub = candidate_ids[i : i + chunk]
-                        ph = ",".join("?" for _ in sub)
-                        for pr in conn.execute(
-                            f"SELECT id, embedding_idx, thumb_rel_path FROM media_files WHERE id IN ({ph}) AND embedding_idx IS NOT NULL",
-                            tuple(sub),
-                        ).fetchall():
-                            emb_map[int(pr["embedding_idx"])] = (int(pr["id"]), None, pr["thumb_rel_path"])
-                        for vr in conn.execute(
-                            f"SELECT media_id, timestamp_sec, embedding_idx, thumb_rel_path FROM video_frames WHERE media_id IN ({ph}) AND embedding_idx IS NOT NULL",
-                            tuple(sub),
-                        ).fetchall():
-                            emb_map[int(vr["embedding_idx"])] = (
-                                int(vr["media_id"]),
-                                float(vr["timestamp_sec"]),
-                                vr["thumb_rel_path"],
-                            )
+                    emb_map = self._embedding_map(conn, candidate_ids)
 
                     if emb_map:
                         allowed_idx = np.fromiter(emb_map.keys(), dtype=np.int64)
@@ -799,10 +865,36 @@ class SearchEngine:
                 "mode": mode,
                 "query": query_text,
                 "visual_active": visual_active,
+                "view": sq.view,
                 "items": [],
             }
+        return self._build_results(sq, conn, scores, match_reasons, video_hits, mode, query_text, visual_active)
 
-        # Načíst metadata pro seřazení a stránkování
+    # --- Sestavení výsledků (soubory nebo jednotlivé záběry) ---
+
+    def _video_segments(self, raw_hits: List[Dict[str, Any]], semantic: bool) -> List[Dict[str, Any]]:
+        if semantic and len(raw_hits) > 1:
+            top_s = max(float(h["score"]) for h in raw_hits)
+            cut = top_s * 0.78
+            raw_hits = [h for h in raw_hits if float(h["score"]) >= cut]
+        return group_video_timestamps(raw_hits, max_gap_sec=2.0)
+
+    def _build_results(
+        self,
+        sq: SearchQuery,
+        conn: Any,
+        scores: Dict[int, float],
+        match_reasons: Dict[int, set],
+        video_hits: Dict[int, List[Dict[str, Any]]],
+        mode: str,
+        query_text: str,
+        visual_active: bool,
+        semantic: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        if semantic is None:
+            semantic = bool(query_text) and mode in ("all", "visual")
+        view = "shots" if (sq.view or "").lower() == "shots" else "files"
+
         matched_ids = list(scores.keys())
         meta_rows: Dict[int, Any] = {}
         for i in range(0, len(matched_ids), 900):
@@ -812,7 +904,7 @@ class SearchEngine:
                 f"""
                 SELECT
                     id, source_id, rel_path, folder, filename, media_type, file_size,
-                    width, height, duration_sec, taken_at, camera_model,
+                    width, height, duration_sec, fps, taken_at, camera_model,
                     city, country, ocr_text, thumb_rel_path
                 FROM media_files
                 WHERE id IN ({ph})
@@ -834,15 +926,47 @@ class SearchEngine:
                 return (taken or "9999-99-99", mid)
             if sort_mode == "largest":
                 return (int(r["file_size"]), taken)
-            # relevance
             return (round(scores.get(mid, 0.0), 5), taken)
 
         reverse = sort_mode != "oldest"
         ordered_ids = sorted(meta_rows.keys(), key=_sort_key, reverse=reverse)
-        total_count = len(ordered_ids)
-        page_ids = ordered_ids[sq.offset : sq.offset + sq.limit]
 
-        # Doplnit štítky předmětů a osob jen pro zobrazenou stránku (ultra rychlé!)
+        # Stránka položek: (media_id, záběr nebo None)
+        entries: List[Tuple[int, Optional[Dict[str, Any]], float]] = []
+        segments_by_mid: Dict[int, List[Dict[str, Any]]] = {}
+        if view == "shots":
+            for mid in ordered_ids:
+                r = meta_rows[mid]
+                if r["media_type"] != "video":
+                    continue
+                segs = self._video_segments(video_hits[mid], semantic) if video_hits.get(mid) else []
+                if not segs:
+                    # Video odpovídá jako celek (cesta, popis, filtr) — nabídnout ho celé
+                    dur = float(r["duration_sec"] or 0.0)
+                    segs = [{
+                        "start_sec": 0.0, "end_sec": max(0.0, dur - SHOT_PAD_AFTER), "time_range": format_time_mmss(0) + (f" – {format_time_mmss(dur)}" if dur else ""),
+                        "best_timestamp_sec": 0.0, "thumb_rel_path": r["thumb_rel_path"], "score": 0.0, "frame_count": 0, "whole": True,
+                    }]
+                top = max(float(sg["score"]) for sg in segs) or 1.0
+                base = scores.get(mid, 0.0)
+                for sg in segs[:SHOTS_PER_VIDEO]:
+                    rel = float(sg["score"]) / top if top > 0 else 0.0
+                    sc = base * (0.7 + 0.3 * rel) if not sg.get("whole") else base * 0.65
+                    entries.append((mid, make_shot(sg, r["duration_sec"]), sc))
+            if sort_mode == "relevance":
+                entries.sort(key=lambda e: e[2], reverse=True)
+            # Při řazení podle data zůstává pořadí videí a v rámci videa podle času
+            elif sort_mode in ("newest", "oldest", "largest"):
+                order = {mid: i for i, mid in enumerate(ordered_ids)}
+                entries.sort(key=lambda e: (order[e[0]], e[1]["in_sec"]))
+        else:
+            for mid in ordered_ids:
+                entries.append((mid, None, scores.get(mid, 0.0)))
+
+        total_count = len(entries)
+        page = entries[sq.offset : sq.offset + sq.limit]
+        page_ids = sorted({e[0] for e in page})
+
         page_objects: Dict[int, List[str]] = defaultdict(list)
         page_persons: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
         if page_ids:
@@ -875,22 +999,20 @@ class SearchEngine:
                 )
 
         items_out: List[Dict[str, Any]] = []
-        for mid in page_ids:
+        for mid, shot, sc in page:
             r = meta_rows[mid]
-            segments: List[Dict[str, Any]] = []
             display_thumb = r["thumb_rel_path"]
             primary_segment: Optional[Dict[str, Any]] = None
-
-            if r["media_type"] == "video" and video_hits.get(mid):
-                # Při sémantickém hledání seskupovat pouze relevantní špičkové snímky daného videa
-                raw_hits = video_hits[mid]
-                if query_text and mode in ("all", "visual") and len(raw_hits) > 1:
-                    top_s = max(float(h["score"]) for h in raw_hits)
-                    cut = top_s * 0.78
-                    filtered_hits = [h for h in raw_hits if float(h["score"]) >= cut]
-                else:
-                    filtered_hits = raw_hits
-                segments = group_video_timestamps(filtered_hits, max_gap_sec=2.0)
+            segments: List[Dict[str, Any]] = []
+            if shot is not None:
+                if shot.get("thumb_rel_path"):
+                    display_thumb = shot["thumb_rel_path"]
+                primary_segment = shot
+                segments = [shot]
+            elif r["media_type"] == "video" and video_hits.get(mid):
+                if mid not in segments_by_mid:
+                    segments_by_mid[mid] = self._video_segments(video_hits[mid], semantic)
+                segments = segments_by_mid[mid]
                 if segments:
                     primary_segment = segments[0]
                     if primary_segment.get("thumb_rel_path"):
@@ -910,6 +1032,7 @@ class SearchEngine:
                     "file_size_human": format_bytes_human(int(r["file_size"])),
                     "width": r["width"],
                     "height": r["height"],
+                    "fps": r["fps"],
                     "duration_sec": r["duration_sec"],
                     "duration_str": format_time_mmss(r["duration_sec"]) if r["duration_sec"] is not None else None,
                     "taken_at": r["taken_at"],
@@ -918,13 +1041,14 @@ class SearchEngine:
                     "country": r["country"],
                     "location": ", ".join(p for p in (r["city"], r["country"]) if p),
                     "thumb_rel_path": display_thumb,
-                    "score": round(float(scores.get(mid, 0.0)), 4) if query_text else None,
+                    "score": round(float(sc), 4) if (query_text or shot is not None) else None,
                     "match_reasons": sorted(match_reasons.get(mid, set())),
                     "objects": page_objects.get(mid, []),
                     "persons": page_persons.get(mid, []),
                     "ocr_snippet": ocr_snippet,
                     "matched_segment": primary_segment,
                     "matched_segments": segments[:8],
+                    "shot": shot,
                 }
             )
 
@@ -935,5 +1059,73 @@ class SearchEngine:
             "mode": mode,
             "query": query_text,
             "visual_active": visual_active,
+            "view": view,
             "items": items_out,
         }
+
+    # --- Podobné záběry („najdi mi další takové“) ---
+
+    def similar(self, media_id: int, at_sec: Optional[float], sq: SearchQuery) -> Dict[str, Any]:
+        """
+        Vizuálně podobné fotky a záběry k fotce nebo ke konkrétnímu místu ve videu.
+        Hodí se na hledání B-rollu: „ukaž mi všechny podobné západy slunce / starty raket“.
+        """
+        conn = self.db._get_conn()
+        src = conn.execute("SELECT id, media_type, embedding_idx FROM media_files WHERE id = ?", (int(media_id),)).fetchone()
+        if not src:
+            raise KeyError(media_id)
+        q_idx: Optional[int] = None
+        ref_ts: Optional[float] = None
+        if src["media_type"] == "video":
+            t = float(at_sec or 0.0)
+            fr = conn.execute(
+                """
+                SELECT embedding_idx, timestamp_sec FROM video_frames
+                WHERE media_id = ? AND embedding_idx IS NOT NULL
+                ORDER BY ABS(timestamp_sec - ?) ASC LIMIT 1
+                """,
+                (int(media_id), t),
+            ).fetchone()
+            if fr:
+                q_idx = int(fr["embedding_idx"])
+                ref_ts = float(fr["timestamp_sec"])
+        if q_idx is None and src["embedding_idx"] is not None:
+            q_idx = int(src["embedding_idx"])
+        empty = {"total": 0, "limit": sq.limit, "offset": sq.offset, "mode": "similar", "query": "",
+                 "visual_active": False, "view": sq.view, "items": [], "reference": {"media_id": media_id, "at_sec": ref_ts}}
+        if q_idx is None or q_idx >= self.visual_store.count:
+            return empty
+        q_vec = self.visual_store.get_vectors([q_idx])[0].astype(np.float32)
+
+        candidate_ids, _ = self._filter_candidate_media_ids(sq)
+        emb_map = self._embedding_map(conn, candidate_ids)
+        if not emb_map:
+            return empty
+        allowed = np.fromiter(emb_map.keys(), dtype=np.int64)
+        idx, sc = self.visual_store.search(q_vec, allowed_indices=allowed, top_k=min(4000, len(emb_map)), min_score=-1.0)
+        if sc.size == 0:
+            return empty
+        # Práh relativně k nejlepší shodě (bez samotného referenčního snímku)
+        scores: Dict[int, float] = {}
+        reasons: Dict[int, set] = defaultdict(set)
+        video_hits: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        own_window = 6.0
+        kept = 0
+        for e_idx, raw in zip(idx.tolist(), sc.tolist()):
+            mid, ts, thumb = emb_map[int(e_idx)]
+            if mid == int(media_id) and (ts is None or ref_ts is None or abs(ts - ref_ts) <= own_window):
+                continue  # samotná předloha a její okolí
+            if raw < 0.5 * float(sc[0]) and kept >= 40:
+                break
+            kept += 1
+            scores[mid] = max(scores.get(mid, 0.0), float(raw))
+            reasons[mid].add("Podobný záběr")
+            if ts is not None:
+                video_hits[mid].append({"timestamp_sec": ts, "thumb_rel_path": thumb, "score": float(raw)})
+        if not scores:
+            return empty
+        sq.sort = "relevance"
+        res = self._build_results(sq, conn, scores, reasons, video_hits, "similar", "podobné", True, semantic=True)
+        res["query"] = ""
+        res["reference"] = {"media_id": int(media_id), "at_sec": ref_ts}
+        return res
