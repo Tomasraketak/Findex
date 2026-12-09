@@ -113,6 +113,52 @@ findex check-env
   a *Vyřezat záběry do složky* (ffmpeg; rychle bez ztráty kvality, nebo přesně na snímek). Do složek
   archivu se nikdy nezapisuje.
 
+## 🤖 AI agenti (Claude Code, Antigravity) — MCP server
+
+Findex umí pustit AI agenta přímo do archivu: agent si sám hledá záběry, **prohlíží si snímky** (vidí je
+jako obrázky), skládá je do projektu střihu, kouká na **storyboard** celého střihu, dolaďuje in/out
+a nechá vyrenderovat **náhledové MP4**. Projekty jsou tytéž jako v záložce **Střih** — ta se při změnách
+od agenta sama obnovuje, takže můžete sledovat, jak AI skládá. Originály se jen čtou.
+
+**Připojení jedním klikem:** ve složce Findexu spusťte **`mcp_pripojit.bat`**. Findex se zaregistruje
+v **Claude Code** (pro všechny projekty) a v **Antigravity** (`~/.gemini/antigravity/mcp_config.json`, původní
+soubor se zazálohuje). Pak v Antigravity v panelu agenta *… → MCP Servers → Manage MCP Servers* dejte
+*Refresh*; v Claude Code ověříte příkazem `claude mcp list`.
+
+Ruční nastavení (Antigravity *View raw config*, Claude Desktop, Cursor…):
+
+```json
+{
+  "mcpServers": {
+    "findex": {
+      "command": "C:\\cesta\\k\\Findex\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "findex.mcp_server"]
+    }
+  }
+}
+```
+
+Claude Code ručně: `claude mcp add --scope user findex -- "C:\cesta\k\Findex\.venv\Scripts\python.exe" -m findex.mcp_server`
+(přesné cesty vypíše `python app.py mcp-setup --print-only`).
+
+Findex má běžet (ikona na ploše); když neběží, MCP server ho sám spustí na pozadí (log v `data/mcp_findex_server.log`). Jiná adresa než
+`127.0.0.1:8765` se nastaví proměnnou `FINDEX_URL`, automatické spuštění vypne `FINDEX_MCP_AUTOSTART=0`.
+
+| Nástroj | Co dělá |
+|---|---|
+| `search_media` | Hledání popisem + filtry (datum, místo, osoby, objekty, orientace, rozlišení, fps, délka); vrací záběry s in/out a očíslovanou mřížku náhledů |
+| `similar_shots` | Vizuálně podobné záběry k místu ve videu |
+| `get_media` | Popis, přepis řeči s časy, scény, osoby a objekty ve videu |
+| `view_media` | Přesné snímky z originálu — jeden snímek nebo průběh záběru |
+| `create_project`, `add_clips`, `update_clip`, `remove_clip`, `reorder_clips`, `rename_project` | Skládání střihu |
+| `list_projects`, `get_project`, `view_project` | Časová osa a storyboard (snímky ze začátku/středu/konce každého záběru) |
+| `render_preview` | Náhledové MP4 celého střihu (`data/exports/previews`, přehraje se i v prohlížeči) |
+| `export_project` | XML pro Premiere Pro / DaVinci Resolve nebo CSV (`data/exports`) |
+| `findex_status` | Disky, počty, projekty, pojmenované osoby |
+
+Příklad zadání pro agenta: *„Najdi ve Findexu záběry ze startů raket z léta 2024, vyber 8 nejlepších
+na šířku, slož z nich 40s sestřih se stupňující se akcí, ukaž mi storyboard a vyrenderuj náhled.“*
+
 ## 🎮 Indexace běží jen na procesoru? (GPU akcelerace)
 
 V okně **Indexovat** je panel, který ukazuje, na čem běží jednotlivé AI modely (popis scény, předměty, obličeje, text) — **GPU** nebo **CPU**.
@@ -180,6 +226,8 @@ findex serve                             # Spuštění webového UI na http://12
 findex export-txt -o archiv.txt          # Export čitelného textového rejstříku archivu
 findex export-txt -f csv -o archiv.csv   # Export CSV rejstříku celého archivu
 findex status                            # Stav připojeného HDD a statistiky indexu
+findex mcp                               # MCP server (stdio) pro AI agenty
+findex mcp-setup                         # Zaregistruje MCP server v Claude Code a Antigravity
 ```
 Nebo jedním příkazem spustíte rovnou webové rozhraní a otevřete prohlížeč:
 ```bash
@@ -196,6 +244,7 @@ Findex/
 ├── pyproject.toml           # Definice balíčku a CLI entry point `findex`
 ├── requirements.txt         # Závislosti Pythonu
 ├── setup.bat / run.bat      # Windows instalátor (CUDA 12.8) a spouštěč
+├── mcp_pripojit.bat         # Připojí Findex k AI agentům (Claude Code, Antigravity)
 ├── update_and_launch.py     # Offline-safe auto-update z GitHubu
 ├── generate_icon.py         # Generátor app_icon.ico
 ├── create_shortcut.py       # Zástupce na Plochu Windows
@@ -215,6 +264,10 @@ Findex/
 │   ├── ai_text.py           # Popisy fotek/scén/videí a přepisy řeči na pozadí
 │   ├── search.py            # Hybridní vyhledávač + seskupování 1FPS video úseků (00:14 – 00:22)
 │   ├── server.py            # FastAPI server (100% lokální, read-only originály & OS akce)
+│   ├── edit_export.py       # Export střihu: FCP7 XML (Premiere/DaVinci), CSV, vyřezání záběrů ffmpeg
+│   ├── storyboard.py        # Snímky z videa, mřížky/storyboardy, náhledové MP4 složeného střihu
+│   ├── mcp_server.py        # MCP server pro AI agenty (Claude Code, Antigravity) — stdio JSON-RPC
+│   ├── mcp_setup.py         # Registrace MCP serveru v Claude Code a Antigravity (mcp_pripojit.bat)
 │   ├── cli.py               # CLI příkazy `findex`
 │   └── static/              # Tmavé responzivní UI (index.html, styles.css, app.js, vendor/leaflet — bez Node.js/CDN)
 └── tests/
