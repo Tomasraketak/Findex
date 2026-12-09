@@ -546,6 +546,10 @@ class FindexDB:
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.execute("PRAGMA busy_timeout = 30000;")
+            # Rychlejší čtení při hledání: 64 MB stránek na spojení + memory-mapped soubor sdílený přes OS (výsledky stejné)
+            conn.execute("PRAGMA cache_size = -65536;")
+            conn.execute("PRAGMA mmap_size = 1073741824;")
+            conn.execute("PRAGMA temp_store = MEMORY;")
             self._local.conn = conn
         return conn
 

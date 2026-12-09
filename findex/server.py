@@ -444,6 +444,20 @@ def create_app(
             timer = threading.Timer(25.0, _start_analysis)
             timer.daemon = True
             timer.start()
+        # Vektory do RAM hned po startu, ať první hledání nečeká na disk
+        def _warm_vectors() -> None:
+            for store in (visual_store, face_store, getattr(analyzer, "audio_store", None)):
+                try:
+                    if store is not None:
+                        store.warm()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Předehřátí vektorů selhalo: %s", exc)
+            if not mock_ai and visual_store.count > 0:
+                try:  # načíst textový enkodér, ať první dotaz nečeká na model
+                    search_engine._encode_query_text("fotka")
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Předehřátí enkodéru selhalo: %s", exc)
+        threading.Thread(target=_warm_vectors, name="findex-warm-vectors", daemon=True).start()
         if db.get_meta("events_built", "0") != "1":
             threading.Thread(target=lambda: (_rebuild_events(), db.set_meta("events_built", "1")), daemon=True).start()
         yield
@@ -903,8 +917,6 @@ def create_app(
         return {"ok": True, "path": out}
 
     # --- Snímky, storyboardy a náhled střihu („jak to vypadá“ — UI i MCP pro AI agenty) ---
-
-    preview_lock = threading.Lock()
 
     def _media_row_or_404(media_id: int) -> Dict[str, Any]:
         row = db._get_conn().execute(
