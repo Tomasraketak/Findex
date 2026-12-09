@@ -13,6 +13,7 @@ Poskytuje:
 from __future__ import annotations
 
 import logging
+import re
 import mimetypes
 import threading
 from contextlib import asynccontextmanager
@@ -46,6 +47,7 @@ from findex.env_check import get_gpu_vram_info
 from findex.faces import cluster_faces, suggest_person_merges
 from findex.ai_text import AiTextEngine
 from findex.custom_objects import CustomObjectEngine, CustomObjectError
+from findex.edit_export import ClipExportJob, build_csv, build_xmeml, safe_filename
 from findex.hf_models import ModelUnavailableError
 from findex.jobs import AiTextJobManager, CustomObjectJobManager, IndexJobManager, JobBusyError
 from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
@@ -169,6 +171,40 @@ class CustomScanRequest(BaseModel):
     rescore_only: bool = False
 
 
+class ProjectCreate(BaseModel):
+    name: str = Field(default="Nový střih", max_length=120)
+
+
+class ProjectRename(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class ClipItemIn(BaseModel):
+    media_id: int
+    in_sec: Optional[float] = None
+    out_sec: Optional[float] = None
+    note: str = ""
+
+
+class ClipItemsAdd(BaseModel):
+    items: List[ClipItemIn] = Field(default_factory=list)
+
+
+class ClipItemUpdate(BaseModel):
+    in_sec: Optional[float] = None
+    out_sec: Optional[float] = None
+    note: Optional[str] = None
+
+
+class ReorderRequest(BaseModel):
+    item_ids: List[int] = Field(default_factory=list)
+
+
+class CutRequest(BaseModel):
+    out_dir: str = ""
+    precise: bool = False
+
+
 class PickFolderRequest(BaseModel):
     initial_dir: str = ""
 
@@ -205,6 +241,14 @@ def _safe_subpath(base_dir: Path, rel_path: str) -> Path:
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Náhled nebyl nalezen.")
     return target
+
+
+def _path_inside(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
 
 
 def _open_file_in_os(path: Path) -> None:
@@ -288,6 +332,7 @@ def create_app(
         on_finished=_start_ai_text,
     )
     ai_jobs = AiTextJobManager(ai_engine, busy=lambda: index_jobs.is_running or custom_jobs.is_running)
+    cut_job = ClipExportJob(cfg)
     ai_jobs.paused_by_user = db.get_meta("ai_text_paused", "0") == "1"
 
     @asynccontextmanager
@@ -300,6 +345,7 @@ def create_app(
         yield
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
         await run_in_threadpool(ai_jobs.shutdown)
+        await run_in_threadpool(cut_job.shutdown)
         await run_in_threadpool(custom_jobs.shutdown)
         await run_in_threadpool(index_jobs.shutdown)
 
@@ -618,6 +664,133 @@ def create_app(
         gpu_runtime.exit_process_soon(before_exit=_shutdown_jobs)
         return {"ok": True}
 
+    # --- Projekty střihu (vybrané záběry → Premiere / DaVinci / složka) ---
+
+    def _project_or_404(project_id: int) -> Dict[str, Any]:
+        proj = db.get_clip_project(project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Projekt nebyl nalezen.")
+        return proj
+
+    def _download(content: str, filename: str, media_type: str) -> Response:
+        import unicodedata
+
+        ascii_name = unicodedata.normalize("NFKD", filename).encode("ascii", "ignore").decode()
+        ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", ascii_name).strip("_") or "export"
+        return Response(
+            content=content.encode("utf-8"),
+            media_type=media_type,
+            headers={"Content-Disposition": f"attachment; filename=\"{ascii_name}\""},
+        )
+
+    @app.get("/api/projects")
+    def api_projects() -> Dict[str, Any]:
+        return {"projects": db.list_clip_projects()}
+
+    @app.post("/api/projects")
+    def api_project_create(payload: ProjectCreate) -> Dict[str, Any]:
+        pid = db.create_clip_project(payload.name)
+        return {"project": db.get_clip_project(pid), "projects": db.list_clip_projects()}
+
+    @app.get("/api/projects/{project_id}")
+    def api_project(project_id: int) -> Dict[str, Any]:
+        return {"project": _project_or_404(project_id)}
+
+    @app.patch("/api/projects/{project_id}")
+    def api_project_rename(project_id: int, payload: ProjectRename) -> Dict[str, Any]:
+        if not db.rename_clip_project(project_id, payload.name):
+            raise HTTPException(status_code=404, detail="Projekt nebyl nalezen.")
+        return {"project": _project_or_404(project_id)}
+
+    @app.delete("/api/projects/{project_id}")
+    def api_project_delete(project_id: int) -> Dict[str, Any]:
+        if not db.delete_clip_project(project_id):
+            raise HTTPException(status_code=404, detail="Projekt nebyl nalezen.")
+        return {"projects": db.list_clip_projects()}
+
+    @app.post("/api/projects/{project_id}/items")
+    def api_project_add(project_id: int, payload: ClipItemsAdd) -> Dict[str, Any]:
+        try:
+            added = db.add_clip_items(project_id, [it.model_dump() for it in payload.items])
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Projekt nebyl nalezen.")
+        return {"added": added, "project": _project_or_404(project_id)}
+
+    @app.patch("/api/clip-items/{item_id}")
+    def api_clip_item_update(item_id: int, payload: ClipItemUpdate) -> Dict[str, Any]:
+        try:
+            ok = db.update_clip_item(item_id, payload.in_sec, payload.out_sec, payload.note)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if not ok:
+            raise HTTPException(status_code=404, detail="Záběr nebyl nalezen.")
+        return {"ok": True}
+
+    @app.delete("/api/clip-items/{item_id}")
+    def api_clip_item_delete(item_id: int) -> Dict[str, Any]:
+        if not db.delete_clip_item(item_id):
+            raise HTTPException(status_code=404, detail="Záběr nebyl nalezen.")
+        return {"ok": True}
+
+    @app.post("/api/projects/{project_id}/reorder")
+    def api_project_reorder(project_id: int, payload: ReorderRequest) -> Dict[str, Any]:
+        _project_or_404(project_id)
+        db.reorder_clip_items(project_id, payload.item_ids)
+        return {"project": _project_or_404(project_id)}
+
+    @app.get("/api/projects/{project_id}/export.xml")
+    def api_project_xml(project_id: int) -> Response:
+        proj = _project_or_404(project_id)
+        if not proj["items"]:
+            raise HTTPException(status_code=400, detail="Projekt je prázdný.")
+        return _download(build_xmeml(proj, cfg), f"{safe_filename(proj['name'])}.xml", "application/xml")
+
+    @app.get("/api/projects/{project_id}/export.csv")
+    def api_project_csv(project_id: int) -> Response:
+        proj = _project_or_404(project_id)
+        return _download(build_csv(proj, cfg), f"{safe_filename(proj['name'])}.csv", "text/csv; charset=utf-8")
+
+    @app.post("/api/projects/{project_id}/cut")
+    def api_project_cut(project_id: int, payload: CutRequest) -> Dict[str, Any]:
+        proj = _project_or_404(project_id)
+        if not proj["items"]:
+            raise HTTPException(status_code=400, detail="Projekt je prázdný.")
+        if payload.out_dir.strip():
+            out_dir = Path(payload.out_dir.strip())
+        else:
+            import datetime as _dt
+
+            stamp = _dt.datetime.now().strftime("%Y-%m-%d_%H%M")
+            out_dir = cfg.data_path / "exports" / f"{safe_filename(proj['name'], 60)}_{stamp}"
+        # Archiv je jen pro čtení — do zdrojových složek nikdy nezapisovat
+        for src in cfg.get_sources():
+            root = str(src.get("root") or "")
+            if root and _path_inside(out_dir, Path(root)):
+                raise HTTPException(status_code=400, detail="Do složky s archivem Findex nezapisuje — vyberte jinou složku.")
+        try:
+            return cut_job.start(proj, out_dir, payload.precise)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.get("/api/cut/status")
+    def api_cut_status() -> Dict[str, Any]:
+        return cut_job.status()
+
+    @app.post("/api/cut/stop")
+    def api_cut_stop() -> Dict[str, Any]:
+        return cut_job.stop()
+
+    @app.post("/api/cut/open")
+    def api_cut_open() -> Dict[str, Any]:
+        out = cut_job.status().get("out_dir")
+        if not out or not Path(out).is_dir():
+            raise HTTPException(status_code=404, detail="Složka s vyřezanými záběry neexistuje.")
+        try:
+            _open_file_in_os(Path(out))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Složku nelze otevřít: {exc}")
+        return {"ok": True, "path": out}
+
     @app.post("/api/index/stop")
     def api_index_stop() -> Dict[str, Any]:
         return index_jobs.stop()
@@ -757,6 +930,12 @@ def create_app(
         sort: str = Query(default="relevance"),
         limit: int = Query(default=60, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
+        view: str = Query(default="files", description="files | shots (jednotlivé záběry z videí)"),
+        min_duration: Optional[float] = Query(default=None, ge=0),
+        max_duration: Optional[float] = Query(default=None, ge=0),
+        orientation: Optional[str] = Query(default=None),
+        min_resolution: Optional[int] = Query(default=None, ge=0),
+        min_fps: Optional[float] = Query(default=None, ge=0),
     ) -> Dict[str, Any]:
         obj_list = [o.strip() for o in (objects or "").split(",") if o.strip()]
         pid_list: List[int] = []
@@ -785,8 +964,43 @@ def create_app(
             sort=sort,
             limit=limit,
             offset=offset,
+            view=view,
+            min_duration=min_duration,
+            max_duration=max_duration,
+            orientation=orientation or None,
+            min_resolution=min_resolution or None,
+            min_fps=min_fps or None,
         )
         return search_engine.search(sq)
+
+    @app.get("/api/similar")
+    def api_similar(
+        media_id: int = Query(...),
+        t: Optional[float] = Query(default=None, ge=0, description="Čas ve videu (s)"),
+        media_type: str = Query(default="all"),
+        source_ids: Optional[str] = Query(default=None),
+        view: str = Query(default="files"),
+        orientation: Optional[str] = Query(default=None),
+        min_resolution: Optional[int] = Query(default=None, ge=0),
+        min_fps: Optional[float] = Query(default=None, ge=0),
+        limit: int = Query(default=60, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> Dict[str, Any]:
+        """Vizuálně podobné fotky / záběry k fotce nebo k danému místu ve videu."""
+        sq = SearchQuery(
+            media_type=media_type,
+            source_ids=_ids(source_ids),
+            view=view,
+            orientation=orientation or None,
+            min_resolution=min_resolution or None,
+            min_fps=min_fps or None,
+            limit=limit,
+            offset=offset,
+        )
+        try:
+            return search_engine.similar(media_id, t, sq)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
 
     @app.get("/api/map/points")
     def api_map_points(

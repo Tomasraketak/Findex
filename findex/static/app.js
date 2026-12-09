@@ -25,6 +25,9 @@
       custom_object_ids: [],
       source_ids: [],
       bbox: null,
+      view: "files",
+      similar: null, // { media_id, t, label } — „podobné záběry“ místo textového hledání
+      vf: { duration: "", orientation: "", resolution: "", fps: "" },
       sort: "relevance",
       limit: 60,
       offset: 0,
@@ -147,6 +150,8 @@
       loadDuplicates();
     } else if (tabName === "map") {
       openMapView();
+    } else if (tabName === "edit") {
+      loadEdit();
     } else if (tabName === "objects") {
       renderObjectsView();
       loadCustomObjects();
@@ -405,6 +410,29 @@
       wrap.appendChild(span);
     };
 
+    if (state.search.similar) {
+      addChip(`Podobné: ${state.search.similar.label}`, () => {
+        state.search.similar = null;
+        runSearch(true);
+      });
+    }
+    const vfLabels = {
+      duration: { "0-10": "do 10 s", "10-60": "10 s – 1 min", "60-300": "1 – 5 min", "300-": "přes 5 min" },
+      orientation: { landscape: "na šířku", portrait: "na výšku", square: "čtverec" },
+      resolution: { 1280: "HD+", 1920: "Full HD+", 3840: "4K" },
+      fps: { 50: "50+ fps", 100: "100+ fps" },
+    };
+    const vfSel = { duration: "#vf-duration", orientation: "#vf-orientation", resolution: "#vf-resolution", fps: "#vf-fps" };
+    for (const key of Object.keys(vfSel)) {
+      const val = state.search.vf[key];
+      if (!val) continue;
+      addChip(`Video: ${vfLabels[key][val] || val}`, () => {
+        state.search.vf[key] = "";
+        $(vfSel[key]).value = "";
+        syncVideoFilterCount();
+        runSearch(true);
+      });
+    }
     if (state.search.media_type !== "all") {
       addChip(state.search.media_type === "photo" ? "Jen fotky" : "Jen videa", () => {
         state.search.media_type = "all";
@@ -513,7 +541,20 @@
     if (state.search.person_ids.length) params.set("person_ids", state.search.person_ids.join(","));
     if (state.search.custom_object_ids.length) params.set("custom_object_ids", state.search.custom_object_ids.join(","));
     if (state.search.source_ids.length) params.set("source_ids", state.search.source_ids.join(","));
+    appendVideoFilterParams(params);
     return params;
+  }
+
+  function appendVideoFilterParams(params) {
+    const vf = state.search.vf;
+    if (vf.duration) {
+      const [a, b] = vf.duration.split("-");
+      if (a) params.set("min_duration", a);
+      if (b) params.set("max_duration", b);
+    }
+    if (vf.orientation) params.set("orientation", vf.orientation);
+    if (vf.resolution) params.set("min_resolution", vf.resolution);
+    if (vf.fps) params.set("min_fps", vf.fps);
   }
 
 
@@ -530,9 +571,27 @@
     params.set("sort", state.search.sort);
     params.set("limit", String(state.search.limit));
     params.set("offset", String(state.search.offset));
+    params.set("view", state.search.view);
+    let url = `/api/search?${params.toString()}`;
+    const sim = state.search.similar;
+    if (sim) {
+      const sp = new URLSearchParams();
+      sp.set("media_id", String(sim.media_id));
+      if (sim.t != null) sp.set("t", String(sim.t));
+      sp.set("media_type", state.search.media_type);
+      if (state.search.source_ids.length) sp.set("source_ids", state.search.source_ids.join(","));
+      appendVideoFilterParams(sp);
+      sp.delete("min_duration");
+      sp.delete("max_duration");
+      sp.set("view", state.search.view);
+      sp.set("limit", String(state.search.limit));
+      sp.set("offset", String(state.search.offset));
+      url = `/api/similar?${sp.toString()}`;
+    }
+    $$("#view-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === state.search.view));
 
     try {
-      const data = await apiJson(`/api/search?${params.toString()}`);
+      const data = await apiJson(url);
       // Rychlé klikání po filtrech: pozdě doražená odpověď staršího dotazu nesmí přepsat novější výsledky.
       if (seq !== searchSeq) return;
       state.search.total = data.total;
@@ -544,8 +603,9 @@
       renderMediaGrid(reset);
       const shown = state.search.items.length;
       const aiFlag = state.search.q && data.visual_active ? '<span class="ai-flag">SigLIP 2 aktivní</span>' : "";
+      const unit = data.view === "shots" ? "záběrů" : "položek";
       $("#results-count").innerHTML =
-        `<strong>${data.total.toLocaleString("cs-CZ")}</strong> položek` +
+        `<strong>${data.total.toLocaleString("cs-CZ")}</strong> ${unit}` +
         (shown < data.total ? ` · zobrazeno ${shown.toLocaleString("cs-CZ")}` : "") +
         aiFlag;
       $("#load-more-wrap").classList.toggle("hidden", shown >= data.total);
@@ -577,13 +637,18 @@
       }
 
       let bottomLeftBadge = "";
-      if (isVideo && seg) {
+      if (item.shot) {
+        const len = Math.max(0, item.shot.out_sec - item.shot.in_sec);
+        bottomLeftBadge = item.shot.whole
+          ? `<span class="badge-bl">${icon("film")}Celé video</span>`
+          : `<span class="badge-bl shot">${icon("play")}${escHtml(fmtTc(item.shot.in_sec))} · ${len.toFixed(1).replace(".", ",")} s</span>`;
+      } else if (isVideo && seg) {
         const extra = extraSegs > 0 ? ` (+${extraSegs})` : "";
         bottomLeftBadge = `<span class="badge-bl">${icon("play")}${escHtml(seg.time_range)}${extra}</span>`;
       }
 
       let topRightBadge = "";
-      if (item.score !== null && item.score !== undefined && state.search.q) {
+      if (item.score !== null && item.score !== undefined && (state.search.q || state.search.similar)) {
         const pct = Math.min(99, Math.max(1, Math.round(item.score * 100)));
         topRightBadge = `<span class="badge-tr">${pct}%</span>`;
       }
@@ -603,6 +668,7 @@
           ${topLeftBadge}
           ${topRightBadge}
           ${bottomLeftBadge}
+          <button type="button" class="card-add" title="Přidat do střihu${isVideo ? " (jen tenhle záběr)" : ""}" aria-label="Přidat do střihu">${icon("plus")}</button>
         </div>
         <div class="card-body">
           <div class="card-title" title="${escHtml(item.rel_path)}">${escHtml(item.filename)}</div>
@@ -613,6 +679,11 @@
           ${tagsHtml ? `<div class="card-tags">${tagsHtml}</div>` : ""}
         </div>
       `;
+      card.querySelector(".card-add").addEventListener("click", (e) => {
+        e.stopPropagation();
+        addToEdit([clipFromItem(item)], e.currentTarget);
+      });
+      if (isVideo) attachHoverPreview(card, item);
       card.tabIndex = 0;
       card.setAttribute("aria-label", `${item.filename}${dateShort ? ", " + dateShort : ""}`);
       card.addEventListener("click", () => openLightboxByIndex(i));
@@ -632,8 +703,12 @@
     if (idx < 0 || idx >= state.search.items.length) return;
     state.lightboxIndex = idx;
     const item = state.search.items[idx];
-    const matchedStart = item.matched_segment ? item.matched_segment.start_sec : 0;
+    const matchedStart = item.shot ? item.shot.in_sec : item.matched_segment ? item.matched_segment.start_sec : 0;
     const matchedSegments = item.matched_segments || [];
+    const c = clipFromItem(item);
+    lbClip.preset = item.media_type === "video" && !(item.shot && item.shot.whole) && (item.shot || item.matched_segment)
+      ? { media_id: item.id, in_sec: c.in_sec, out_sec: c.out_sec }
+      : null;
     await openLightboxByMediaId(item.id, matchedStart, matchedSegments, true);
   }
 
@@ -643,6 +718,7 @@
       if (!showNav) state.lightboxIndex = -1;
       state.lightboxDetail = detail;
       renderLightbox(detail, seekSec, matchedSegments, showNav);
+      setupLightboxClip(detail);
       $("#lightbox-modal").classList.remove("hidden");
     } catch (e) {
       showToast(`Nelze načíst detail: ${e.message}`, "err");
@@ -1000,6 +1076,7 @@
     const vp = $("#lb-video-player");
     if (vp) vp.pause();
     $("#lightbox-modal").classList.add("hidden");
+    lbClip.detail = null;
     state.lightboxIndex = -1;
     state.lightboxDetail = null;
   }
@@ -2142,6 +2219,12 @@
         } else if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey && mark.detail && (mark.detail.face_boxes || []).length) {
           e.preventDefault();
           setShowFaces(!mark.showFaces);
+        } else if (!e.ctrlKey && !e.metaKey && !e.altKey && !mark.active && lbClip.detail) {
+          const k = e.key.toLowerCase();
+          if (k === "i" && lbClip.isVideo) { e.preventDefault(); markLbPoint("in"); }
+          else if (k === "o" && lbClip.isVideo) { e.preventDefault(); markLbPoint("out"); }
+          else if (k === "p") { e.preventDefault(); addLbClip(); }
+          else if (k === "s") { e.preventDefault(); findSimilarFromLightbox(); }
         }
       },
       true
@@ -3440,7 +3523,8 @@
     const q = state.search;
     return Boolean(
       q.q || q.media_type !== "all" || q.date_from || q.date_to || q.time_from || q.time_to || q.location ||
-        q.camera || q.folder || q.objects.length || q.person_ids.length || q.custom_object_ids.length || q.source_ids.length
+        q.camera || q.folder || q.objects.length || q.person_ids.length || q.custom_object_ids.length || q.source_ids.length ||
+        q.similar || Object.values(q.vf).some(Boolean)
     );
   }
 
@@ -3676,6 +3760,622 @@
 
   // --- Inicializace a události ---
 
+  // ============================================================
+  // --- Střih: záběry, podobné záběry, projekty a export ---
+  // ============================================================
+
+  const lbClip = { detail: null, isVideo: false, in: null, out: null, preset: null };
+  const edit = {
+    projects: [],
+    activeId: Number(localStorage.getItem("findex.editProject")) || null,
+    project: null,
+    playAll: false,
+    playIdx: -1,
+    stillTimer: null,
+    cutDir: "",
+    cutTimer: null,
+  };
+
+  /** 65.25 → „1:05.2“ (pro přesné body střihu); celé hodiny „1:02:03.0“. */
+  function fmtTc(sec, withTenths = false) {
+    sec = Math.max(0, Number(sec) || 0);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = Math.floor(sec % 60);
+    const tenths = Math.floor((sec * 10) % 10);
+    const core = h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+    return withTenths ? `${core}.${tenths}` : core;
+  }
+
+  /** „1:05.2“, „65,2“, „1:02:03“ → sekundy (null, když to nejde přečíst). */
+  function parseTc(text) {
+    const t = String(text || "").trim().replace(",", ".");
+    if (!t) return null;
+    const parts = t.split(":");
+    if (parts.length > 3 || parts.some((p) => p === "" || isNaN(Number(p)))) return null;
+    return parts.reduce((acc, p) => acc * 60 + Number(p), 0);
+  }
+
+  function fmtLen(sec) {
+    sec = Math.max(0, Number(sec) || 0);
+    return sec < 60 ? `${sec.toFixed(1).replace(".", ",")} s` : fmtTc(sec);
+  }
+
+  function sourceConnected(sourceId) {
+    const src = sourcesList().find((x) => x.id === (sourceId || 1));
+    return src ? Boolean(src.connected) : Boolean(state.status && state.status.archive && state.status.archive.connected);
+  }
+
+  /** Položka výsledků → záběr pro střih (u videa jen nalezený úsek s okraji, u fotky celá fotka). */
+  function clipFromItem(item) {
+    if (item.media_type !== "video") return { media_id: item.id };
+    const dur = Number(item.duration_sec) || null;
+    if (item.shot) {
+      if (item.shot.whole) return { media_id: item.id, in_sec: 0, out_sec: dur };
+      return { media_id: item.id, in_sec: item.shot.in_sec, out_sec: item.shot.out_sec };
+    }
+    const seg = item.matched_segment;
+    if (seg) {
+      const tIn = Math.max(0, seg.start_sec - 1);
+      let tOut = seg.end_sec + 1.5;
+      if (dur) tOut = Math.min(dur, tOut);
+      return { media_id: item.id, in_sec: tIn, out_sec: Math.max(tOut, tIn + 0.5) };
+    }
+    return { media_id: item.id, in_sec: 0, out_sec: dur };
+  }
+
+  // --- Náhled záběru po najetí myší (přehrává jen nalezený úsek dokola) ---
+
+  function attachHoverPreview(card, item) {
+    let timer = null;
+    let vid = null;
+    const clip = clipFromItem(item);
+    const stop = () => {
+      clearTimeout(timer);
+      if (vid) {
+        vid.pause();
+        vid.removeAttribute("src");
+        vid.load();
+        vid.remove();
+        vid = null;
+      }
+      card.classList.remove("previewing");
+    };
+    card.addEventListener("mouseenter", () => {
+      if (!sourceConnected(item.source_id)) return;
+      timer = setTimeout(() => {
+        const wrap = card.querySelector(".card-thumb-wrap");
+        vid = document.createElement("video");
+        vid.className = "card-preview";
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.preload = "auto";
+        const tIn = clip.in_sec || 0;
+        const tOut = clip.out_sec || tIn + 6;
+        vid.src = `/api/media/${item.id}/original#t=${tIn.toFixed(2)}`;
+        vid.addEventListener("loadedmetadata", () => {
+          if (vid) vid.currentTime = tIn;
+        }, { once: true });
+        vid.addEventListener("timeupdate", () => {
+          if (vid && vid.currentTime >= tOut) vid.currentTime = tIn;
+        });
+        vid.addEventListener("playing", () => card.classList.add("previewing"), { once: true });
+        wrap.appendChild(vid);
+        vid.play().catch(() => {});
+      }, 450);
+    });
+    card.addEventListener("mouseleave", stop);
+  }
+
+  // --- Lightbox: začátek / konec / přidat / podobné ---
+
+  function setupLightboxClip(d) {
+    lbClip.detail = d;
+    lbClip.isVideo = d.media_type === "video" && Boolean(d.hdd_connected);
+    const pre = lbClip.preset && lbClip.preset.media_id === d.id ? lbClip.preset : null;
+    lbClip.in = pre ? pre.in_sec : null;
+    lbClip.out = pre ? pre.out_sec : null;
+    lbClip.preset = null;
+    $("#lb-io").classList.toggle("hidden", !lbClip.isVideo);
+    $("#lb-similar-btn").title = d.media_type === "video"
+      ? "Najít vizuálně podobné záběry k aktuálnímu místu ve videu (S)"
+      : "Najít vizuálně podobné fotky a záběry (S)";
+    updateLbRange();
+  }
+
+  function updateLbRange() {
+    const el = $("#lb-io-range");
+    if (!el) return;
+    const a = lbClip.in != null ? fmtTc(lbClip.in, true) : "…";
+    const b = lbClip.out != null ? fmtTc(lbClip.out, true) : "…";
+    el.textContent = lbClip.in == null && lbClip.out == null ? "celé video" : `${a} – ${b}`;
+    el.classList.toggle("set", lbClip.in != null || lbClip.out != null);
+  }
+
+  function markLbPoint(which) {
+    const v = $("#lb-video-player");
+    if (!v) return;
+    const t = Math.round(v.currentTime * 100) / 100;
+    if (which === "in") {
+      lbClip.in = t;
+      if (lbClip.out != null && lbClip.out <= t) lbClip.out = null;
+    } else {
+      lbClip.out = t;
+      if (lbClip.in != null && lbClip.in >= t) lbClip.in = null;
+    }
+    updateLbRange();
+  }
+
+  function addLbClip(btn) {
+    const d = lbClip.detail;
+    if (!d) return;
+    if (d.media_type !== "video") {
+      addToEdit([{ media_id: d.id }], btn);
+      return;
+    }
+    const v = $("#lb-video-player");
+    const dur = Number(d.duration_sec) || (v && v.duration) || null;
+    const cur = v ? v.currentTime : 0;
+    let tIn = lbClip.in;
+    let tOut = lbClip.out;
+    if (tIn == null && tOut == null) {
+      tIn = cur;
+      tOut = cur + 5;
+    } else if (tOut == null) {
+      tOut = tIn + 5;
+    } else if (tIn == null) {
+      tIn = Math.max(0, tOut - 5);
+    }
+    if (dur) tOut = Math.min(dur, tOut);
+    if (tOut <= tIn) tOut = tIn + 1;
+    addToEdit([{ media_id: d.id, in_sec: tIn, out_sec: tOut }], btn);
+    lbClip.in = null;
+    lbClip.out = null;
+    updateLbRange();
+  }
+
+  function findSimilarFromLightbox() {
+    const d = lbClip.detail;
+    if (!d) return;
+    const v = $("#lb-video-player");
+    const t = d.media_type === "video" ? (v ? v.currentTime : 0) : null;
+    state.search.similar = {
+      media_id: d.id,
+      t,
+      label: t != null ? `${d.filename} v ${fmtTc(t)}` : d.filename,
+    };
+    closeLightbox();
+    switchTab("gallery");
+    runSearch(true);
+  }
+
+  // --- Projekty střihu ---
+
+  function setActiveProject(id) {
+    edit.activeId = id;
+    if (id) localStorage.setItem("findex.editProject", String(id));
+    else localStorage.removeItem("findex.editProject");
+  }
+
+  function updateEditBadge() {
+    const p = edit.projects.find((x) => x.id === edit.activeId);
+    $("#nav-edit-count").textContent = p ? p.item_count : 0;
+  }
+
+  async function loadEditProjects() {
+    const data = await apiJson("/api/projects");
+    edit.projects = data.projects;
+    if (!edit.projects.some((p) => p.id === edit.activeId)) {
+      setActiveProject(edit.projects.length ? edit.projects[0].id : null);
+    }
+    updateEditBadge();
+  }
+
+  async function ensureEditProject() {
+    if (!edit.projects.length) await loadEditProjects();
+    if (edit.activeId) return edit.activeId;
+    const res = await apiJson("/api/projects", { method: "POST", body: JSON.stringify({ name: "Můj střih" }) });
+    edit.projects = res.projects;
+    setActiveProject(res.project.id);
+    return res.project.id;
+  }
+
+  async function addToEdit(clips, btn) {
+    const run = async () => {
+      try {
+        const pid = await ensureEditProject();
+        const res = await apiJson(`/api/projects/${pid}/items`, { method: "POST", body: JSON.stringify({ items: clips }) });
+        const p = res.project;
+        const last = p.items[p.items.length - 1];
+        const what = last && last.media_type === "video" ? `záběr ${fmtTc(last.in_sec)} – ${fmtTc(last.out_sec)}` : "fotka";
+        showToast(`Přidáno do „${p.name}“: ${what} · celkem ${p.items.length} (${fmtLen(p.total_sec)})`);
+        edit.project = p;
+        await loadEditProjects();
+        if (state.tab === "edit") renderEdit();
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    };
+    if (btn instanceof HTMLElement) await withBusy(btn, run);
+    else await run();
+  }
+
+  async function loadEdit() {
+    try {
+      await loadEditProjects();
+      edit.project = edit.activeId ? (await apiJson(`/api/projects/${edit.activeId}`)).project : null;
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+    renderEdit();
+    pollCutStatus();
+  }
+
+  function renderEdit() {
+    const sel = $("#edit-project-select");
+    sel.innerHTML = edit.projects.length
+      ? edit.projects.map((p) => `<option value="${p.id}">${escHtml(p.name)} (${p.item_count})</option>`).join("")
+      : '<option value="">Zatím žádný projekt</option>';
+    sel.value = edit.activeId ? String(edit.activeId) : "";
+    const p = edit.project;
+    const items = p ? p.items : [];
+    $("#edit-rename").disabled = !p;
+    $("#edit-delete").disabled = !p;
+    $("#edit-summary").textContent = p
+      ? `${items.length} ${items.length === 1 ? "záběr" : items.length >= 2 && items.length <= 4 ? "záběry" : "záběrů"} · celková délka ${fmtLen(p.total_sec)}`
+      : "Projekt se vytvoří sám, jakmile přidáte první záběr.";
+    const hasItems = items.length > 0;
+    for (const id of ["#edit-export-xml", "#edit-export-csv"]) {
+      $(id).classList.toggle("disabled", !hasItems);
+      $(id).setAttribute("aria-disabled", hasItems ? "false" : "true");
+    }
+    if (p) {
+      $("#edit-export-xml").href = `/api/projects/${p.id}/export.xml`;
+      $("#edit-export-csv").href = `/api/projects/${p.id}/export.csv`;
+    }
+    $("#edit-cut-start").disabled = !hasItems;
+    $("#edit-play-all").disabled = !hasItems;
+    $("#edit-empty").classList.toggle("hidden", hasItems);
+    const player = $("#edit-player");
+    if (hasItems && !player.dataset.mediaId && items[0].thumb_rel_path) player.poster = thumbUrl(items[0].thumb_rel_path);
+    $(".edit-player-wrap").classList.toggle("hidden", !hasItems);
+
+    const ul = $("#edit-list");
+    ul.innerHTML = "";
+    items.forEach((it, idx) => {
+      const li = document.createElement("li");
+      li.className = `edit-item${idx === edit.playIdx ? " playing" : ""}`;
+      li.draggable = true;
+      li.dataset.id = String(it.id);
+      const isVideo = it.media_type === "video";
+      const online = sourceConnected(it.source_id);
+      li.innerHTML = `
+        <span class="edit-num">${idx + 1}</span>
+        <button type="button" class="edit-thumb" title="Přehrát tento záběr">
+          ${it.thumb_rel_path ? `<img src="${thumbUrl(it.thumb_rel_path)}" alt="" loading="lazy" />` : icon(isVideo ? "film" : "gallery")}
+          <span class="edit-thumb-play">${icon("play")}</span>
+        </button>
+        <div class="edit-info">
+          <div class="edit-name" title="${escHtml((it.source_alias ? it.source_alias + " / " : "") + it.rel_path)}">${escHtml(it.filename)}${online ? "" : ' <span class="edit-offline">disk odpojen</span>'}</div>
+          <div class="edit-times">
+            ${isVideo ? `<label>Od <input class="input-xs tc-in" value="${fmtTc(it.in_sec, true)}" aria-label="Začátek" /></label>
+            <label>Do <input class="input-xs tc-out" value="${fmtTc(it.out_sec, true)}" aria-label="Konec" /></label>` :
+              `<label>Fotka na <input class="input-xs tc-out" value="${String(it.length_sec).replace(".", ",")}" aria-label="Délka fotky v sekundách" /> s</label>`}
+            <span class="edit-len">${fmtLen(it.length_sec)}</span>
+          </div>
+          <input class="input-xs edit-note" value="${escHtml(it.note || "")}" placeholder="Poznámka (např. úvod, detail motoru…)" maxlength="200" aria-label="Poznámka" />
+        </div>
+        <div class="edit-actions">
+          <button type="button" class="icon-btn btn-xs" data-act="up" title="Posunout výš" ${idx === 0 ? "disabled" : ""}>${icon("up")}</button>
+          <button type="button" class="icon-btn btn-xs" data-act="down" title="Posunout níž" ${idx === items.length - 1 ? "disabled" : ""}>${icon("down")}</button>
+          <button type="button" class="icon-btn btn-xs" data-act="open" title="Otevřít v přehrávači a doladit začátek/konec">${icon("in")}</button>
+          <button type="button" class="icon-btn btn-xs danger" data-act="remove" title="Odebrat ze střihu">${icon("x")}</button>
+        </div>`;
+      li.querySelector(".edit-thumb").onclick = () => playEditItem(idx, false);
+      const save = async (changes) => {
+        try {
+          await apiJson(`/api/clip-items/${it.id}`, { method: "PATCH", body: JSON.stringify(changes) });
+          await reloadEditProject();
+        } catch (e) {
+          showToast(e.message, "err");
+          renderEdit();
+        }
+      };
+      const inEl = li.querySelector(".tc-in");
+      const outEl = li.querySelector(".tc-out");
+      if (inEl) {
+        inEl.addEventListener("change", () => {
+          const v = parseTc(inEl.value);
+          if (v == null) return renderEdit(), showToast("Zadejte čas jako 1:05.2 nebo 65,2", "err");
+          save({ in_sec: v });
+        });
+      }
+      outEl.addEventListener("change", () => {
+        const v = parseTc(outEl.value);
+        if (v == null) return renderEdit(), showToast("Zadejte čas jako 1:05.2 nebo 65,2", "err");
+        save(isVideo ? { out_sec: v } : { in_sec: 0, out_sec: v });
+      });
+      li.querySelector(".edit-note").addEventListener("change", (e) => save({ note: e.target.value }));
+      li.querySelector('[data-act="up"]').onclick = () => moveEditItem(idx, -1);
+      li.querySelector('[data-act="down"]').onclick = () => moveEditItem(idx, 1);
+      li.querySelector('[data-act="remove"]').onclick = async () => {
+        try {
+          await apiJson(`/api/clip-items/${it.id}`, { method: "DELETE" });
+          await reloadEditProject();
+        } catch (e) {
+          showToast(e.message, "err");
+        }
+      };
+      li.querySelector('[data-act="open"]').onclick = () => {
+        lbClip.preset = isVideo ? { media_id: it.media_id, in_sec: it.in_sec, out_sec: it.out_sec } : null;
+        openLightboxByMediaId(it.media_id, isVideo ? it.in_sec : 0, [], false);
+      };
+      // Přetahování myší
+      li.addEventListener("dragstart", (e) => {
+        e.dataTransfer.setData("text/plain", String(it.id));
+        li.classList.add("dragging");
+      });
+      li.addEventListener("dragend", () => li.classList.remove("dragging"));
+      li.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        li.classList.add("drop-target");
+      });
+      li.addEventListener("dragleave", () => li.classList.remove("drop-target"));
+      li.addEventListener("drop", (e) => {
+        e.preventDefault();
+        li.classList.remove("drop-target");
+        const fromId = Number(e.dataTransfer.getData("text/plain"));
+        const ids = items.map((x) => x.id).filter((x) => x !== fromId);
+        ids.splice(ids.indexOf(it.id) + (fromId && items.findIndex((x) => x.id === fromId) < idx ? 1 : 0), 0, fromId);
+        reorderEdit(ids);
+      });
+      ul.appendChild(li);
+    });
+    updateEditBadge();
+  }
+
+  async function reloadEditProject() {
+    if (!edit.activeId) return;
+    edit.project = (await apiJson(`/api/projects/${edit.activeId}`)).project;
+    await loadEditProjects();
+    renderEdit();
+  }
+
+  async function reorderEdit(ids) {
+    try {
+      const res = await apiJson(`/api/projects/${edit.activeId}/reorder`, { method: "POST", body: JSON.stringify({ item_ids: ids }) });
+      edit.project = res.project;
+      renderEdit();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  function moveEditItem(idx, delta) {
+    const ids = edit.project.items.map((x) => x.id);
+    const j = idx + delta;
+    if (j < 0 || j >= ids.length) return;
+    [ids[idx], ids[j]] = [ids[j], ids[idx]];
+    reorderEdit(ids);
+  }
+
+  // --- Přehrávač sestřihu (záběry za sebou jako hrubý střih) ---
+
+  function stopEditPlayback() {
+    edit.playAll = false;
+    clearTimeout(edit.stillTimer);
+    const v = $("#edit-player");
+    if (v) v.pause();
+    $("#edit-play-all").innerHTML = `${icon("play")}Přehrát celý sestřih`;
+  }
+
+  function playEditItem(idx, all) {
+    const items = edit.project ? edit.project.items : [];
+    if (idx < 0 || idx >= items.length) {
+      stopEditPlayback();
+      edit.playIdx = -1;
+      $("#edit-now-playing").textContent = "Konec sestřihu.";
+      renderEdit();
+      return;
+    }
+    edit.playAll = all;
+    edit.playIdx = idx;
+    clearTimeout(edit.stillTimer);
+    const it = items[idx];
+    const v = $("#edit-player");
+    const still = $("#edit-player-still");
+    $$("#edit-list .edit-item").forEach((el, i) => el.classList.toggle("playing", i === idx));
+    $("#edit-now-playing").textContent = `${idx + 1}/${items.length} · ${it.filename}${it.media_type === "video" ? ` · ${fmtTc(it.in_sec, true)} – ${fmtTc(it.out_sec, true)}` : ""}`;
+    if (all) $("#edit-play-all").innerHTML = `${icon("stop")}Zastavit`;
+    if (!sourceConnected(it.source_id)) {
+      showToast(`${it.filename}: disk je odpojený — přeskakuji`, "err");
+      edit.stillTimer = setTimeout(() => (edit.playAll ? playEditItem(idx + 1, true) : null), 600);
+      return;
+    }
+    if (it.media_type !== "video") {
+      v.pause();
+      v.classList.add("hidden");
+      still.classList.remove("hidden");
+      still.src = `/api/media/${it.media_id}/original`;
+      edit.stillTimer = setTimeout(() => (edit.playAll ? playEditItem(idx + 1, true) : null), it.length_sec * 1000);
+      return;
+    }
+    still.classList.add("hidden");
+    v.classList.remove("hidden");
+    const src = `/api/media/${it.media_id}/original`;
+    const start = () => {
+      v.currentTime = it.in_sec;
+      v.play().catch(() => {});
+    };
+    edit.current = it;
+    if (v.dataset.mediaId !== String(it.media_id)) {
+      v.dataset.mediaId = String(it.media_id);
+      v.src = src;
+      v.addEventListener("loadedmetadata", start, { once: true });
+    } else start();
+  }
+
+  function onEditPlayerTime() {
+    const v = $("#edit-player");
+    const it = edit.current;
+    if (!it || edit.playIdx < 0) return;
+    if (v.currentTime >= it.out_sec - 0.04) {
+      if (edit.playAll) playEditItem(edit.playIdx + 1, true);
+      else {
+        v.pause();
+        v.currentTime = it.in_sec;
+      }
+    }
+  }
+
+  // --- Vyřezání záběrů do složky ---
+
+  function renderCutStatus(st) {
+    const box = $("#edit-cut-status");
+    const show = st && (st.running || st.finished_at) && (!edit.project || st.project_id === edit.project.id);
+    box.classList.toggle("hidden", !show);
+    $("#edit-cut-start").disabled = !(edit.project && edit.project.items.length) || (st && st.running);
+    if (!show) return;
+    const pct = st.total ? Math.round((st.done / st.total) * 100) : 0;
+    $("#edit-cut-fill").style.width = `${pct}%`;
+    let txt = st.running
+      ? `Vyřezávám ${st.done + 1}/${st.total}${st.current ? ` · ${st.current}` : ""}…`
+      : `${st.stopped ? "Zastaveno" : "Hotovo"} — ${st.done - (st.errors || []).length} z ${st.total} záběrů v ${st.out_dir}`;
+    if ((st.errors || []).length) txt += ` · chyby: ${st.errors.join("; ")}`;
+    $("#edit-cut-text").textContent = txt;
+    $("#edit-cut-stop").classList.toggle("hidden", !st.running);
+    $("#edit-cut-open").classList.toggle("hidden", st.running);
+  }
+
+  async function pollCutStatus() {
+    clearTimeout(edit.cutTimer);
+    try {
+      const st = await apiJson("/api/cut/status");
+      renderCutStatus(st);
+      if (!st.ffmpeg_available) {
+        $("#edit-cut-start").disabled = true;
+        $("#edit-cut-start").title = "Chybí ffmpeg";
+      }
+      if (st.running) edit.cutTimer = setTimeout(pollCutStatus, 700);
+    } catch (_) {}
+  }
+
+  function bindEditEvents() {
+    $$("#view-seg .seg-btn").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        state.search.view = btn.dataset.view;
+        runSearch(true);
+      })
+    );
+    const vfMap = { "#vf-duration": "duration", "#vf-orientation": "orientation", "#vf-resolution": "resolution", "#vf-fps": "fps" };
+    for (const [sel, key] of Object.entries(vfMap)) {
+      $(sel).addEventListener("change", (e) => {
+        state.search.vf[key] = e.target.value;
+        syncVideoFilterCount();
+        runSearch(true);
+      });
+    }
+    $("#lb-in-btn").addEventListener("click", () => markLbPoint("in"));
+    $("#lb-out-btn").addEventListener("click", () => markLbPoint("out"));
+    $("#lb-add-clip-btn").addEventListener("click", (e) => addLbClip(e.currentTarget));
+    $("#lb-similar-btn").addEventListener("click", findSimilarFromLightbox);
+
+    $("#edit-project-select").addEventListener("change", async (e) => {
+      stopEditPlayback();
+      setActiveProject(Number(e.target.value) || null);
+      await loadEdit();
+    });
+    $("#edit-new").addEventListener("click", async () => {
+      const name = prompt("Název nového střihu:", "Nový střih");
+      if (name == null) return;
+      try {
+        const res = await apiJson("/api/projects", { method: "POST", body: JSON.stringify({ name: name.trim() || "Nový střih" }) });
+        setActiveProject(res.project.id);
+        await loadEdit();
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+    $("#edit-rename").addEventListener("click", async () => {
+      if (!edit.project) return;
+      const name = prompt("Nový název střihu:", edit.project.name);
+      if (!name || !name.trim()) return;
+      try {
+        await apiJson(`/api/projects/${edit.project.id}`, { method: "PATCH", body: JSON.stringify({ name: name.trim() }) });
+        await loadEdit();
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+    $("#edit-delete").addEventListener("click", async () => {
+      if (!edit.project) return;
+      if (!confirm(`Smazat střih „${edit.project.name}“? Originály na disku zůstanou beze změny.`)) return;
+      try {
+        stopEditPlayback();
+        await apiJson(`/api/projects/${edit.project.id}`, { method: "DELETE" });
+        setActiveProject(null);
+        await loadEdit();
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+    for (const id of ["#edit-export-xml", "#edit-export-csv"]) {
+      $(id).addEventListener("click", (e) => {
+        if ($(id).classList.contains("disabled")) e.preventDefault();
+      });
+    }
+    $("#edit-player").addEventListener("timeupdate", onEditPlayerTime);
+    $("#edit-play-all").addEventListener("click", () => {
+      if (edit.playAll) stopEditPlayback();
+      else playEditItem(0, true);
+    });
+    $("#edit-cut-pick").addEventListener("click", async (e) => {
+      await withBusy(e.currentTarget, async () => {
+        try {
+          const res = await apiJson("/api/config/pick-folder", { method: "POST", body: JSON.stringify({ initial_dir: edit.cutDir }) });
+          if (!res.selected) return;
+          edit.cutDir = res.path;
+          $("#edit-cut-dir").textContent = res.path;
+        } catch (err) {
+          const typed = prompt("Složka pro vyřezané záběry (celá cesta):", edit.cutDir);
+          if (typed) {
+            edit.cutDir = typed.trim();
+            $("#edit-cut-dir").textContent = edit.cutDir;
+          }
+        }
+      });
+    });
+    $("#edit-cut-start").addEventListener("click", async (e) => {
+      if (!edit.project) return;
+      await withBusy(e.currentTarget, async () => {
+        try {
+          const st = await apiJson(`/api/projects/${edit.project.id}/cut`, {
+            method: "POST",
+            body: JSON.stringify({ out_dir: edit.cutDir, precise: $("#edit-cut-precise").checked }),
+          });
+          renderCutStatus(st);
+          pollCutStatus();
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
+    });
+    $("#edit-cut-stop").addEventListener("click", async () => renderCutStatus(await apiJson("/api/cut/stop", { method: "POST" })));
+    $("#edit-cut-open").addEventListener("click", async () => {
+      try {
+        await apiJson("/api/cut/open", { method: "POST" });
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+  }
+
+  function syncVideoFilterCount() {
+    const n = Object.values(state.search.vf).filter(Boolean).length;
+    $("#video-filters-count").textContent = n ? `(${n})` : "";
+    if (n) $("#video-filters").open = true;
+  }
+
   function bindEvents() {
     // Navigace
     $$(".nav-tab").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
@@ -3695,6 +4395,7 @@
     $("#search-form").addEventListener("submit", (e) => {
       e.preventDefault();
       state.search.q = $("#search-input").value.trim();
+      state.search.similar = null;
       runSearch(true);
     });
     $("#search-input").addEventListener("input", () => {
@@ -3802,6 +4503,10 @@
       state.search.custom_object_ids = [];
       state.search.source_ids = [];
       state.search.bbox = null;
+      state.search.similar = null;
+      state.search.vf = { duration: "", orientation: "", resolution: "", fps: "" };
+      ["#vf-duration", "#vf-orientation", "#vf-resolution", "#vf-fps"].forEach((sel) => ($(sel).value = ""));
+      syncVideoFilterCount();
       $("#search-input").value = "";
       $("#btn-clear-search").classList.add("hidden");
       if ($("#filter-year")) $("#filter-year").value = "";
@@ -4096,7 +4801,9 @@
 
   async function init() {
     bindEvents();
+    bindEditEvents();
     bindCustomObjectEvents();
+    loadEditProjects().catch(() => {});
     loadCustomObjects();
     await Promise.all([loadStatus(), loadFacets()]);
     pollIndexStatus(); // indexace mohla běžet už před otevřením stránky

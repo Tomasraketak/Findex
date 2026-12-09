@@ -22,6 +22,13 @@
     <symbol id="i-right" viewBox="0 0 20 20"><path d="M7.5 4.5L13 10l-5.5 5.5"/></symbol>
     <symbol id="i-lock" viewBox="0 0 20 20"><rect x="4" y="9" width="12" height="8.5" rx="2"/><path d="M6.5 9V6.5a3.5 3.5 0 017 0V9"/></symbol>
     <symbol id="i-play" viewBox="0 0 20 20"><path d="M6.5 4.5v11l9-5.5z"/></symbol>
+    <symbol id="i-scissors" viewBox="0 0 20 20"><circle cx="5.5" cy="5.5" r="2.5"/><circle cx="5.5" cy="14.5" r="2.5"/><path d="M7.6 6.9L17 15M7.6 13.1L17 5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></symbol>
+    <symbol id="i-similar" viewBox="0 0 20 20"><rect x="2.5" y="4.5" width="9" height="9" rx="1.5"/><rect x="8.5" y="7.5" width="9" height="9" rx="1.5"/></symbol>
+    <symbol id="i-up" viewBox="0 0 20 20"><path d="M5 12l5-5 5 5"/></symbol>
+    <symbol id="i-down" viewBox="0 0 20 20"><path d="M5 8l5 5 5-5"/></symbol>
+    <symbol id="i-in" viewBox="0 0 20 20"><path d="M7 4v12M7 10h9M12 6.5l4 3.5-4 3.5"/></symbol>
+    <symbol id="i-out" viewBox="0 0 20 20"><path d="M13 4v12M13 10H4M8 6.5L4 10l4 3.5"/></symbol>
     <symbol id="i-film" viewBox="0 0 20 20"><rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="M6 4v12M14 4v12M2.5 8H6M2.5 12H6M14 8h3.5M14 12h3.5"/></symbol>
     <symbol id="i-user" viewBox="0 0 20 20"><circle cx="10" cy="7" r="3.5"/><path d="M3.5 17c.8-3.3 3.3-5 6.5-5s5.7 1.7 6.5 5"/></symbol>
     <symbol id="i-check" viewBox="0 0 20 20"><path d="M4 10.5l4 4 8-9"/></symbol>
@@ -68,6 +75,11 @@
           <span>Mapa</span>
           <span class="nav-badge" id="nav-map-count">0</span>
         </button>
+        <button class="nav-tab" data-tab="edit">
+          <svg class="icon"><use href="#i-scissors"/></svg>
+          <span>Střih</span>
+          <span class="nav-badge" id="nav-edit-count">0</span>
+        </button>
         <button class="nav-tab" data-tab="duplicates">
           <svg class="icon"><use href="#i-copy"/></svg>
           <span>Duplicity <small>(jen ke čtení)</small></span>
@@ -113,6 +125,44 @@
             <button class="seg-btn" data-type="video">Videa</button>
           </div>
         </div>
+
+        <details class="filter-group video-filters" id="video-filters">
+          <summary class="filter-label">Video pro střih <span class="muted-xs" id="video-filters-count"></span></summary>
+          <div class="vf-grid">
+            <label class="vf-field"><span class="muted-xs">Délka</span>
+              <select id="vf-duration" class="select-xs">
+                <option value="">Libovolná</option>
+                <option value="0-10">Do 10 s</option>
+                <option value="10-60">10 s – 1 min</option>
+                <option value="60-300">1 – 5 min</option>
+                <option value="300-">Přes 5 min</option>
+              </select>
+            </label>
+            <label class="vf-field"><span class="muted-xs">Orientace</span>
+              <select id="vf-orientation" class="select-xs">
+                <option value="">Libovolná</option>
+                <option value="landscape">Na šířku</option>
+                <option value="portrait">Na výšku (Reels, TikTok)</option>
+                <option value="square">Čtverec</option>
+              </select>
+            </label>
+            <label class="vf-field"><span class="muted-xs">Rozlišení</span>
+              <select id="vf-resolution" class="select-xs">
+                <option value="">Libovolné</option>
+                <option value="1280">HD a víc</option>
+                <option value="1920">Full HD a víc</option>
+                <option value="3840">4K</option>
+              </select>
+            </label>
+            <label class="vf-field"><span class="muted-xs">Snímky za sekundu</span>
+              <select id="vf-fps" class="select-xs">
+                <option value="">Libovolné</option>
+                <option value="50">50+ fps (zpomalení 2×)</option>
+                <option value="100">100+ fps (zpomalení 4×)</option>
+              </select>
+            </label>
+          </div>
+        </details>
 
         <div class="filter-group">
           <div class="filter-label-row">
@@ -225,6 +275,10 @@
               <button class="btn-ghost mobile-filter-btn" id="btn-toggle-sidebar"><svg class="icon"><use href="#i-filter"/></svg>Filtry</button>
               <span id="results-count">Načítám…</span>
               <div class="active-chips" id="active-filter-chips"></div>
+            </div>
+            <div class="segmented view-seg" id="view-seg" role="group" aria-label="Zobrazení výsledků">
+              <button class="seg-btn active" data-view="files" title="Celé fotky a videa">Soubory</button>
+              <button class="seg-btn" data-view="shots" title="Jednotlivé záběry z videí — přesně ty sekundy, které odpovídají hledání">Záběry z videí</button>
             </div>
             <div class="sort-wrap">
               <label for="sort-select" class="muted-xs">Řazení:</label>
@@ -447,6 +501,76 @@
     </div>
   </main>
 
+  <!-- ZÁLOŽKA: STŘIH — vybrané záběry pro střihový program -->
+  <main class="view" id="view-edit">
+    <div class="edit-layout">
+      <section class="edit-main">
+        <div class="edit-head">
+          <div class="edit-project-row">
+            <select id="edit-project-select" class="select-sm" aria-label="Projekt střihu"></select>
+            <button type="button" class="btn-ghost btn-xs" id="edit-new">+ Nový</button>
+            <button type="button" class="btn-ghost btn-xs" id="edit-rename">Přejmenovat</button>
+            <button type="button" class="btn-ghost btn-xs danger" id="edit-delete">Smazat</button>
+          </div>
+          <div class="edit-summary" id="edit-summary">–</div>
+        </div>
+
+        <div class="edit-player-wrap">
+          <video id="edit-player" controls preload="metadata" playsinline></video>
+          <img id="edit-player-still" class="hidden" alt="" />
+          <div class="edit-player-bar">
+            <button type="button" class="btn-primary" id="edit-play-all"><svg class="icon"><use href="#i-play"/></svg>Přehrát celý sestřih</button>
+            <span class="muted-xs" id="edit-now-playing">Vyberte záběr, nebo přehrajte celý sestřih za sebou.</span>
+          </div>
+        </div>
+
+        <ol class="edit-list" id="edit-list"></ol>
+        <div class="empty-state hidden" id="edit-empty">
+          <div class="empty-icon"><svg class="icon"><use href="#i-scissors"/></svg></div>
+          <h3>Zatím tu nejsou žádné záběry</h3>
+          <p>V Galerii přepněte na <strong>Záběry z videí</strong>, najděte, co potřebujete, a klikněte na <strong>+</strong>.
+            Ve videu můžete taky nastavit přesný začátek a konec (klávesy <kbd>I</kbd> a <kbd>O</kbd>) a přidat ho klávesou <kbd>P</kbd>.</p>
+        </div>
+      </section>
+
+      <aside class="edit-side">
+        <h3>Do střihového programu</h3>
+        <p class="muted-sm">Originály se nekopírují ani neupravují — export na ně jen odkazuje.</p>
+        <a class="btn-primary edit-export-btn" id="edit-export-xml" href="#">
+          <svg class="icon"><use href="#i-download"/></svg>Premiere Pro / DaVinci Resolve (XML)
+        </a>
+        <p class="muted-xs">Premiere: Soubor → Importovat. DaVinci: File → Import → Timeline. Záběry budou na časové ose za sebou.</p>
+        <a class="btn-secondary edit-export-btn" id="edit-export-csv" href="#">
+          <svg class="icon"><use href="#i-download"/></svg>Seznam záběrů (CSV / Excel)
+        </a>
+
+        <div class="edit-cut">
+          <h4>Vyřezat záběry do složky</h4>
+          <p class="muted-xs">Každý záběr jako samostatný soubor — funguje s jakýmkoli programem (i CapCut nebo telefon).</p>
+          <label class="checkbox-label"><input type="checkbox" id="edit-cut-precise" />
+            <span>Přesně na snímek <span class="muted-xs">(přepočítá video, pomalejší; jinak bez ztráty kvality, začátek může být o pár snímků dřív)</span></span></label>
+          <div class="edit-cut-dir">
+            <code id="edit-cut-dir">Výchozí: složka exports vedle indexu</code>
+            <button type="button" class="btn-link" id="edit-cut-pick">Změnit…</button>
+          </div>
+          <button type="button" class="btn-secondary" id="edit-cut-start"><svg class="icon"><use href="#i-scissors"/></svg>Vyřezat záběry</button>
+          <div class="edit-cut-status hidden" id="edit-cut-status">
+            <div class="edit-progress"><span id="edit-cut-fill"></span></div>
+            <div class="muted-xs" id="edit-cut-text"></div>
+            <div class="edit-cut-actions">
+              <button type="button" class="btn-link" id="edit-cut-open">Otevřít složku</button>
+              <button type="button" class="btn-link" id="edit-cut-stop">Zastavit</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="edit-keys muted-xs">
+          <strong>Klávesy v přehrávači:</strong> <kbd>I</kbd> začátek · <kbd>O</kbd> konec · <kbd>P</kbd> přidat do střihu · <kbd>S</kbd> podobné záběry
+        </div>
+      </aside>
+    </div>
+  </main>
+
   <main class="view" id="view-duplicates">
     <div class="page-container">
       <div class="page-header">
@@ -514,6 +638,15 @@
         <button type="button" class="lb-tool-btn hidden" id="lb-faces-btn" aria-pressed="false" title="Ukázat rámečky obličejů a jména osob na obrázku (F)">
           <svg class="icon"><use href="#i-user"/></svg><span>Ukázat obličeje</span>
         </button>
+        <span class="lb-edit-tools" id="lb-edit-tools">
+          <span class="lb-io hidden" id="lb-io">
+            <button type="button" class="lb-tool-btn" id="lb-in-btn" title="Začátek záběru v aktuálním čase (I)"><svg class="icon"><use href="#i-in"/></svg><span>Začátek</span></button>
+            <span class="lb-io-range" id="lb-io-range">–</span>
+            <button type="button" class="lb-tool-btn" id="lb-out-btn" title="Konec záběru v aktuálním čase (O)"><svg class="icon"><use href="#i-out"/></svg><span>Konec</span></button>
+          </span>
+          <button type="button" class="lb-tool-btn accent" id="lb-add-clip-btn" title="Přidat záběr do střihu (P)"><svg class="icon"><use href="#i-plus"/></svg><span>Do střihu</span></button>
+          <button type="button" class="lb-tool-btn" id="lb-similar-btn" title="Najít vizuálně podobné záběry a fotky k tomuto místu (S)"><svg class="icon"><use href="#i-similar"/></svg><span>Podobné</span></button>
+        </span>
         <span class="lb-mark-hint hidden" id="lb-mark-hint">Táhnutím orámujte předmět, nebo klikněte na rámeček AI · Esc zruší</span>
       </div>
       <datalist id="co-names"></datalist>

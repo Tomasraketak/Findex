@@ -282,6 +282,27 @@ CREATE TABLE IF NOT EXISTS frame_captions (
 CREATE INDEX IF NOT EXISTS idx_fcap_media ON frame_captions(media_id, timestamp_sec);
 CREATE INDEX IF NOT EXISTS idx_media_gps ON media_files(gps_lat, gps_lon);
 
+-- Projekty střihu: vybrané záběry (video + in/out) v pořadí, export do střihového programu
+CREATE TABLE IF NOT EXISTS clip_projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS clip_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES clip_projects(id) ON DELETE CASCADE,
+    media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    in_sec REAL NOT NULL DEFAULT 0,
+    out_sec REAL,
+    position INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_clip_items_project ON clip_items(project_id, position);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
     media_id UNINDEXED,
     filename,
@@ -1592,6 +1613,210 @@ class FindexDB:
         if len(out) < max_n:
             out.extend(fallback[: max_n - len(out)])
         return out
+
+    # --- Projekty střihu ---
+
+    def list_clip_projects(self) -> List[Dict[str, Any]]:
+        conn = self._get_conn()
+        rows = conn.execute(
+            """
+            SELECT p.id, p.name, p.created_at, p.updated_at,
+                   COUNT(ci.id) AS n,
+                   COALESCE(SUM(MAX(0, COALESCE(ci.out_sec, m.duration_sec, 0) - ci.in_sec)), 0) AS total_sec
+            FROM clip_projects p
+            LEFT JOIN clip_items ci ON ci.project_id = p.id
+            LEFT JOIN media_files m ON m.id = ci.media_id
+            GROUP BY p.id
+            ORDER BY p.updated_at DESC, p.id DESC
+            """
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "name": str(r["name"]),
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+                "item_count": int(r["n"] or 0),
+                "total_sec": round(float(r["total_sec"] or 0.0), 2),
+            }
+            for r in rows
+        ]
+
+    def create_clip_project(self, name: str) -> int:
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO clip_projects (name, created_at, updated_at) VALUES (?, ?, ?)",
+                (name.strip() or "Nový střih", now, now),
+            )
+            return int(cur.lastrowid)
+
+    def rename_clip_project(self, project_id: int, name: str) -> bool:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE clip_projects SET name = ?, updated_at = ? WHERE id = ?",
+                (name.strip(), utc_now_iso(), int(project_id)),
+            )
+            return cur.rowcount > 0
+
+    def delete_clip_project(self, project_id: int) -> bool:
+        with self.transaction() as conn:
+            return conn.execute("DELETE FROM clip_projects WHERE id = ?", (int(project_id),)).rowcount > 0
+
+    def _touch_project(self, conn: sqlite3.Connection, project_id: int) -> None:
+        conn.execute("UPDATE clip_projects SET updated_at = ? WHERE id = ?", (utc_now_iso(), int(project_id)))
+
+    def get_clip_project(self, project_id: int) -> Optional[Dict[str, Any]]:
+        conn = self._get_conn()
+        p = conn.execute("SELECT * FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
+        if not p:
+            return None
+        items: List[Dict[str, Any]] = []
+        for r in conn.execute(
+            """
+            SELECT ci.id, ci.media_id, ci.in_sec, ci.out_sec, ci.position, ci.note,
+                   m.source_id, m.rel_path, m.folder, m.filename, m.media_type, m.duration_sec, m.fps,
+                   m.width, m.height, m.taken_at, m.thumb_rel_path
+            FROM clip_items ci
+            JOIN media_files m ON m.id = ci.media_id
+            WHERE ci.project_id = ?
+            ORDER BY ci.position ASC, ci.id ASC
+            """,
+            (int(project_id),),
+        ).fetchall():
+            dur = float(r["duration_sec"]) if r["duration_sec"] is not None else None
+            t_in = float(r["in_sec"] or 0.0)
+            t_out = float(r["out_sec"]) if r["out_sec"] is not None else (dur if dur is not None else t_in)
+            frame_thumb = None
+            if r["media_type"] == "video":
+                fr = conn.execute(
+                    """
+                    SELECT thumb_rel_path FROM video_frames
+                    WHERE media_id = ? AND thumb_rel_path IS NOT NULL
+                    ORDER BY ABS(timestamp_sec - ?) ASC LIMIT 1
+                    """,
+                    (int(r["media_id"]), t_in + (t_out - t_in) / 3),
+                ).fetchone()
+                frame_thumb = fr["thumb_rel_path"] if fr else None
+            items.append(
+                {
+                    "id": int(r["id"]),
+                    "media_id": int(r["media_id"]),
+                    "in_sec": round(t_in, 3),
+                    "out_sec": round(t_out, 3),
+                    "length_sec": round(max(0.0, t_out - t_in), 3),
+                    "position": int(r["position"]),
+                    "note": str(r["note"] or ""),
+                    "source_id": int(r["source_id"] or 1),
+                    "source_alias": self.source_aliases.get(int(r["source_id"] or 1), ""),
+                    "rel_path": str(r["rel_path"]),
+                    "folder": str(r["folder"] or ""),
+                    "filename": str(r["filename"]),
+                    "media_type": str(r["media_type"]),
+                    "duration_sec": dur,
+                    "fps": float(r["fps"]) if r["fps"] else None,
+                    "width": r["width"],
+                    "height": r["height"],
+                    "taken_at": r["taken_at"],
+                    "thumb_rel_path": frame_thumb or r["thumb_rel_path"],
+                }
+            )
+        return {
+            "id": int(p["id"]),
+            "name": str(p["name"]),
+            "created_at": p["created_at"],
+            "updated_at": p["updated_at"],
+            "items": items,
+            "total_sec": round(sum(i["length_sec"] for i in items), 3),
+        }
+
+    def add_clip_items(self, project_id: int, items: Sequence[Dict[str, Any]]) -> List[int]:
+        """Přidá záběry na konec projektu. Fotka = statický záběr (out_sec = in_sec + 3 s, když chybí)."""
+        ids: List[int] = []
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone():
+                raise KeyError(project_id)
+            pos = int(conn.execute(
+                "SELECT COALESCE(MAX(position), -1) FROM clip_items WHERE project_id = ?", (int(project_id),)
+            ).fetchone()[0]) + 1
+            for it in items:
+                mid = int(it["media_id"])
+                m = conn.execute("SELECT media_type, duration_sec FROM media_files WHERE id = ?", (mid,)).fetchone()
+                if not m:
+                    continue
+                dur = float(m["duration_sec"]) if m["duration_sec"] is not None else None
+                t_in = max(0.0, float(it.get("in_sec") or 0.0))
+                raw_out = it.get("out_sec")
+                if m["media_type"] == "photo":
+                    t_in = 0.0
+                    t_out = float(raw_out) if raw_out not in (None, "") else 3.0
+                else:
+                    t_out = float(raw_out) if raw_out not in (None, "") else (dur if dur else t_in + 5.0)
+                    if dur:
+                        t_in = min(t_in, max(0.0, dur - 0.1))
+                        t_out = min(t_out, dur)
+                if t_out <= t_in:
+                    t_out = t_in + (min(2.0, dur - t_in) if dur and dur - t_in > 0.1 else 2.0)
+                cur = conn.execute(
+                    """
+                    INSERT INTO clip_items (project_id, media_id, in_sec, out_sec, position, note, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (int(project_id), mid, round(t_in, 3), round(t_out, 3), pos, str(it.get("note") or ""), now),
+                )
+                ids.append(int(cur.lastrowid))
+                pos += 1
+            self._touch_project(conn, project_id)
+        return ids
+
+    def update_clip_item(self, item_id: int, in_sec: Optional[float] = None, out_sec: Optional[float] = None,
+                         note: Optional[str] = None) -> bool:
+        with self.transaction() as conn:
+            r = conn.execute(
+                """
+                SELECT ci.project_id, ci.in_sec, ci.out_sec, m.duration_sec, m.media_type
+                FROM clip_items ci JOIN media_files m ON m.id = ci.media_id WHERE ci.id = ?
+                """,
+                (int(item_id),),
+            ).fetchone()
+            if not r:
+                return False
+            dur = float(r["duration_sec"]) if r["duration_sec"] is not None and r["media_type"] == "video" else None
+            t_in = float(r["in_sec"]) if in_sec is None else max(0.0, float(in_sec))
+            t_out = float(r["out_sec"] if r["out_sec"] is not None else (dur or t_in)) if out_sec is None else float(out_sec)
+            if dur:
+                t_in = min(t_in, max(0.0, dur - 0.1))
+                t_out = min(t_out, dur)
+            if t_out <= t_in:
+                raise ValueError("Konec záběru musí být až za začátkem.")
+            conn.execute(
+                "UPDATE clip_items SET in_sec = ?, out_sec = ?, note = COALESCE(?, note) WHERE id = ?",
+                (round(t_in, 3), round(t_out, 3), note, int(item_id)),
+            )
+            self._touch_project(conn, int(r["project_id"]))
+            return True
+
+    def delete_clip_item(self, item_id: int) -> bool:
+        with self.transaction() as conn:
+            r = conn.execute("SELECT project_id FROM clip_items WHERE id = ?", (int(item_id),)).fetchone()
+            if not r:
+                return False
+            conn.execute("DELETE FROM clip_items WHERE id = ?", (int(item_id),))
+            self._touch_project(conn, int(r["project_id"]))
+            return True
+
+    def reorder_clip_items(self, project_id: int, item_ids: Sequence[int]) -> None:
+        with self.transaction() as conn:
+            existing = [int(r["id"]) for r in conn.execute(
+                "SELECT id FROM clip_items WHERE project_id = ? ORDER BY position, id", (int(project_id),)
+            ).fetchall()]
+            wanted = [int(i) for i in item_ids if int(i) in set(existing)]
+            # Co v novém pořadí chybí, zůstane na konci v původním pořadí
+            order = wanted + [i for i in existing if i not in set(wanted)]
+            for pos, iid in enumerate(order):
+                conn.execute("UPDATE clip_items SET position = ? WHERE id = ?", (pos, iid))
+            self._touch_project(conn, project_id)
 
     # --- Export textového / CSV rejstříku celého archivu ---
 
