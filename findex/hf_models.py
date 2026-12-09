@@ -420,31 +420,32 @@ class SpeechTranscriber:
             if self._pipe is not None:
                 return
             import torch
-            from transformers import pipeline
+            from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, pipeline
 
             device, _ = _device_and_dtype(self.config)
             dt = torch.float16 if device == "cuda" else torch.float32
-            cache_dir = str(self.config.models_cache_path / "huggingface")
-            os.makedirs(cache_dir, exist_ok=True)
-
-            def _make(local_only: bool) -> Any:
-                mk = {"cache_dir": cache_dir, "local_files_only": local_only}
-                common = dict(model=self.model_id, device=0 if device == "cuda" else -1, model_kwargs=mk)
-                try:
-                    return pipeline("automatic-speech-recognition", dtype=dt, **common)
-                except TypeError:
-                    return pipeline("automatic-speech-recognition", torch_dtype=dt, **common)
-
+            model = hf_from_pretrained(
+                AutoModelForSpeechSeq2Seq.from_pretrained,
+                self.model_id,
+                self.config,
+                dtype=dt,
+                low_cpu_mem_usage=True,
+            )
+            model = model.to(device).eval()
+            processor = hf_from_pretrained(AutoProcessor.from_pretrained, self.model_id, self.config)
+            common: Dict[str, Any] = dict(
+                model=model,
+                tokenizer=processor.tokenizer,
+                feature_extractor=processor.feature_extractor,
+                device=0 if device == "cuda" else -1,
+            )
             try:
-                self._pipe = _make(False)
-            except Exception as first_err:
-                logger.info("Whisper: zkouším lokální offline cache (%s)", first_err)
+                self._pipe = pipeline("automatic-speech-recognition", dtype=dt, **common)
+            except TypeError:
                 try:
-                    self._pipe = _make(True)
-                except Exception as exc:
-                    raise ModelUnavailableError(
-                        f"Model {self.model_id} nejde načíst — při prvním použití je potřeba internet ({exc})"
-                    ) from exc
+                    self._pipe = pipeline("automatic-speech-recognition", torch_dtype=dt, **common)
+                except TypeError:
+                    self._pipe = pipeline("automatic-speech-recognition", **common)
 
     def unload(self) -> None:
         with self._lock:

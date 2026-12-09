@@ -174,3 +174,65 @@ def test_ai_text_job_manager_computes_elapsed_and_eta(monkeypatch):
     assert st_done["eta_sec"] is None
     assert st_done["elapsed_sec"] == 38.0
 
+
+def test_speech_transcriber_load_avoids_pipeline_local_files_only_collision(monkeypatch, tmp_path):
+    import sys
+    import types
+    from findex.config import FindexConfig
+    from findex.hf_models import SpeechTranscriber
+
+    calls = {}
+
+    class _FakeModel:
+        def to(self, dev):
+            calls["device"] = dev
+            return self
+
+        def eval(self):
+            calls["eval"] = True
+            return self
+
+    class _FakeProcessor:
+        tokenizer = object()
+        feature_extractor = object()
+
+    class _AutoModelForSpeechSeq2Seq:
+        @staticmethod
+        def from_pretrained(model_id, **kwargs):
+            calls["model_id"] = model_id
+            calls["model_kwargs"] = kwargs
+            return _FakeModel()
+
+    class _AutoProcessor:
+        @staticmethod
+        def from_pretrained(model_id, **kwargs):
+            calls["proc_id"] = model_id
+            calls["proc_kwargs"] = kwargs
+            return _FakeProcessor()
+
+    def _fake_pipeline(task, **kwargs):
+        assert "model_kwargs" not in kwargs, "pipeline() nesmí dostat model_kwargs s local_files_only"
+        assert not isinstance(kwargs.get("model"), str), "pipeline() má dostat už načtený model"
+        calls["pipeline_task"] = task
+        calls["pipeline_kwargs"] = kwargs
+        return "PIPE_OK"
+
+    fake_torch = types.SimpleNamespace(float16="fp16", float32="fp32")
+    fake_transformers = types.SimpleNamespace(
+        AutoModelForSpeechSeq2Seq=_AutoModelForSpeechSeq2Seq,
+        AutoProcessor=_AutoProcessor,
+        pipeline=_fake_pipeline,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setattr("findex.hf_models._device_and_dtype", lambda cfg: ("cpu", "fp32"))
+
+    cfg = FindexConfig(data_dir=str(tmp_path / "data"), models_cache_dir=str(tmp_path / "models"))
+    st = SpeechTranscriber(cfg)
+    st.load()
+    assert st.is_loaded
+    assert calls["pipeline_task"] == "automatic-speech-recognition"
+    assert calls["model_id"] == cfg.whisper_model
+    assert calls["eval"] is True
+
+
