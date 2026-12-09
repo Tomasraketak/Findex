@@ -359,3 +359,49 @@ def test_gray_measure_calibration():
         assert len(secs) == 6
         assert summarize(secs)["quality"] > 0.7
         assert 2.5 <= find_highlights(secs, 2.0, 1, duration=6)[0]["in_sec"] <= 4.5
+
+
+def test_mcp_tools_for_new_features(env):
+    from findex.mcp_server import FindexClient, FindexMCP
+
+    c, ids = env["client"], env["ids"]
+
+    def requester(method, path, params, body, timeout):
+        r = c.request(method, path, params=params, json=body)
+        return r.status_code, r.headers.get("content-type", ""), r.content
+
+    mcp = FindexMCP(FindexClient("http://findex.test", requester=requester))
+
+    def call(name, args):
+        reply = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})
+        res = reply["result"]
+        text = "\n".join(x["text"] for x in res["content"] if x["type"] == "text")
+        assert not res["isError"], text
+        return text
+
+    names = {t["name"] for t in mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
+    assert {"describe_shots", "highlights", "set_music", "fit_to_beats", "undo", "redo", "list_events",
+            "list_collections", "get_collection", "add_to_collection"} <= names
+    t = call("describe_shots", {"shots": [{"media_id": ids["blurry"]}, {"media_id": ids["action"], "in_sec": 2, "out_sec": 6}]})
+    assert "rozmazané" in t and "motor" in t
+    assert "in_sec=" in call("highlights", {"media_id": ids["action"], "length": 2})
+    t = call("search_media", {"query": "", "usable_only": True, "limit": 20, "thumbnails": False})
+    assert "shaky" not in t and "stable" in t
+    t = call("search_media", {"query": "", "sound": "motor", "thumbnails": False})
+    assert "action.mp4" in t and "Zvuk" in t
+    pid = c.post("/api/projects", json={"name": "Agent"}).json()["project"]["id"]
+    call("add_clips", {"project_id": pid, "clips": [{"media_id": ids["stable"], "in_sec": 0, "out_sec": 1.2},
+                                                     {"media_id": ids["action"], "in_sec": 2, "out_sec": 3.3}]})
+    t = call("set_music", {"project_id": pid, "path": str(env["music"])})
+    assert "BPM" in t and "Hudba: click120.wav" in t
+    t = call("fit_to_beats", {"project_id": pid, "beats_per_clip": 2})
+    assert "Střih do rytmu" in t and "(1.00 s)" in t
+    assert "Vráceno: Střih do hudby" in call("undo", {"project_id": pid})
+    assert "Zopakováno" in call("redo", {"project_id": pid})
+    t = call("add_to_collection", {"collection_name": "Nejlepší", "items": [{"media_id": ids["action"], "in_sec": 2, "out_sec": 5}]})
+    assert "Nejlepší" in t
+    assert "Nejlepší" in call("list_collections", {})
+    cid = next(x["id"] for x in c.get("/api/collections").json()["collections"] if x["name"] == "Nejlepší")
+    assert "in_sec=2.0" in call("get_collection", {"collection_id": cid})
+    assert "event_id=" in call("list_events", {})
+    assert "kvalita" in call("get_media", {"media_id": ids["shaky"]})

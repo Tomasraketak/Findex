@@ -172,7 +172,9 @@ def list_events(db: FindexDB, q: str = "", limit: int = 500) -> List[Dict[str, A
 
 
 def event_dict(r: Any) -> Dict[str, Any]:
+    a, b = _parse(r["start_at"]), _parse(r["end_at"])
     return {
+        "date_range": date_range_cz(a, b) if a and b else "",
         "id": int(r["id"]),
         "name": str(r["name"]),
         "custom_name": bool(r["custom_name"]),
