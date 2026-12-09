@@ -1205,6 +1205,25 @@
           <p class="muted-xs ai-line" id="analysis-current"></p>
         </div>
 
+        <!-- Chybějící originály: proč se soubory přeskakují a úklid záznamů smazaných souborů -->
+        <div class="accel-panel ai-panel warn hidden" id="missing-panel" aria-live="polite">
+          <div class="accel-head">
+            <span class="accel-dot" id="missing-dot"></span>
+            <span class="accel-title" id="missing-title">Některé originály nejsou na disku</span>
+            <button type="button" class="btn-secondary btn-xs" id="missing-check">Zkontrolovat znovu</button>
+          </div>
+          <p class="muted-xs ai-line" id="missing-line">–</p>
+          <ul class="missing-reasons" id="missing-reasons"></ul>
+          <details class="geo-help" id="missing-details">
+            <summary>Které složky to jsou</summary>
+            <ul class="missing-folders" id="missing-folders"></ul>
+          </details>
+          <div class="missing-actions">
+            <button type="button" class="btn-secondary btn-xs hidden" id="missing-remove">Odebrat z indexu</button>
+          </div>
+          <p class="muted-xs ai-line" id="missing-note"></p>
+        </div>
+
         <!-- Poloha: dohledání v souborech vedle fotek, import trasy, odhad podle času -->
         <div class="accel-panel ai-panel geo-panel" id="geo-panel" aria-live="polite">
           <div class="accel-head">

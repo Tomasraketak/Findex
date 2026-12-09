@@ -53,6 +53,7 @@ from findex.hf_models import ModelUnavailableError
 from findex.jobs import AiTextJobManager, AnalysisJobManager, CustomObjectJobManager, IndexJobManager, JobBusyError
 from findex import events as events_mod
 from findex import geo as geo_mod
+from findex import missing as missing_mod
 from findex import music as music_mod
 from findex import subtitles as subs_mod
 from findex.analysis import SHOT_TYPES, SOUND_LABELS, ShotAnalyzer, flag_counts
@@ -529,7 +530,10 @@ def create_app(
         hit = _source_for_path(path)
         if hit is None:
             return
-        for rel in db.delete_media_by_path(hit[0], hit[1]):
+        _forget_media_rel(hit[0], hit[1])
+
+    def _forget_media_rel(source_id: int, rel_path: str) -> None:
+        for rel in db.delete_media_by_path(source_id, rel_path):
             conn = db._get_conn()
             used = conn.execute(
                 "SELECT 1 FROM media_files WHERE thumb_rel_path = ? UNION ALL SELECT 1 FROM video_frames WHERE thumb_rel_path = ? LIMIT 1",
@@ -1984,6 +1988,23 @@ def create_app(
         st["models"] = {"caption": ai_engine.caption_model_name, "asr": ai_engine.asr_model_name}
         st["enabled"] = {"captions": bool(cfg.enable_captions), "transcripts": bool(cfg.enable_transcripts)}
         return st
+
+    @app.get("/api/originals/missing")
+    def api_media_missing() -> Dict[str, Any]:
+        """Které záznamy nemají originál na disku a proč (jen čtení z disku). Jména s jiným zápisem rovnou přepojí."""
+        rep = missing_mod.check_originals(db, cfg)
+        rep["renamed"] = missing_mod.fix_names(db, rep.pop("_fixes"))
+        return rep
+
+    @app.post("/api/originals/missing/remove")
+    def api_media_missing_remove() -> Dict[str, Any]:
+        """Odebere z indexu záznamy souborů, které na připojeném disku už nejsou (originály se nemažou)."""
+        if index_jobs.is_running:
+            raise HTTPException(status_code=409, detail="Běží indexace — zkuste to po jejím dokončení.")
+        res = missing_mod.remove_missing(db, cfg, _forget_media_rel)
+        if res["removed"]:
+            threading.Thread(target=_rebuild_events, daemon=True).start()
+        return res
 
     @app.get("/api/ai-text/status")
     def api_ai_text_status() -> Dict[str, Any]:

@@ -1199,6 +1199,92 @@
     }
   }
 
+  // --- Chybějící originály (proč se soubory přeskakují) ---
+  const missingUi = { busy: false };
+  const MISSING_HINTS = {
+    source_offline: "Připojte disk / kartu a zkontrolujte znovu.",
+    folder_missing: "Pokud složku jen přejmenujete zpět nebo ji přesunete do zdroje, příští indexace soubory přepojí bez nového počítání. Jinak je odeberte z indexu.",
+    file_missing: "Smazané soubory odeberte z indexu. Přesunuté do jiné složky zdroje se po indexaci přepojí samy.",
+    name_differs: "",
+  };
+
+  async function checkMissing(manual) {
+    if (missingUi.busy) return;
+    missingUi.busy = true;
+    const btn = $("#missing-check");
+    btn.disabled = true;
+    try {
+      renderMissing(await apiJson("/api/originals/missing"), manual);
+    } catch (e) {
+      if (manual) showToast(e.message, "err");
+    } finally {
+      missingUi.busy = false;
+      btn.disabled = false;
+    }
+  }
+
+  function renderMissing(rep, manual) {
+    const panel = $("#missing-panel");
+    const fmt = (n) => Number(n || 0).toLocaleString("cs-CZ");
+    if (!rep || (!rep.missing && !rep.renamed)) {
+      if (manual) {
+        $("#missing-title").textContent = "Všechny originály jsou na disku";
+        panel.classList.remove("warn"); panel.classList.add("ok");
+        $("#missing-line").textContent = `zkontrolováno ${fmt(rep && rep.total)} souborů`;
+        $("#missing-reasons").innerHTML = "";
+        $("#missing-folders").innerHTML = "";
+        $("#missing-details").classList.add("hidden");
+        $("#missing-remove").classList.add("hidden");
+      } else {
+        panel.classList.add("hidden");
+      }
+      return;
+    }
+    panel.classList.remove("hidden");
+    panel.classList.toggle("warn", !!rep.missing);
+    panel.classList.toggle("ok", !rep.missing);
+    $("#missing-title").textContent = rep.missing
+      ? `${fmt(rep.missing)} souborů v indexu nemá originál na disku`
+      : "Všechny originály jsou na disku";
+    const vids = rep.by_type && rep.by_type.video ? Object.values(rep.by_type.video).reduce((a, b) => a + b, 0) : 0;
+    $("#missing-line").textContent =
+      `z ${fmt(rep.total)} v indexu` + (vids ? ` · z toho ${fmt(vids)} videí` : "") +
+      " — tyto soubory úlohy na pozadí přeskakují (přepis řeči i hodnocení záběrů potřebují originál)." +
+      (rep.renamed ? ` Přepojeno ${fmt(rep.renamed)} souborů s jinak zapsaným jménem.` : "");
+    $("#missing-reasons").innerHTML = Object.entries(rep.counts || {})
+      .filter(([k, n]) => n > 0 && k !== "name_differs")
+      .map(([k, n]) => `<li><b>${fmt(n)}</b> — ${escHtml(rep.reasons[k] || k)}. ${escHtml(MISSING_HINTS[k] || "")}</li>`)
+      .join("");
+    const folders = rep.folders || [];
+    $("#missing-details").classList.toggle("hidden", !folders.length);
+    $("#missing-folders").innerHTML = folders
+      .filter((f) => f.reason !== "name_differs")
+      .map((f) => `<li>${escHtml(f.source)}: <code>${escHtml(f.folder)}</code> — ${fmt(f.count)} (${escHtml(rep.reasons[f.reason] || f.reason)})</li>`)
+      .join("");
+    const rm = $("#missing-remove");
+    rm.classList.toggle("hidden", !rep.removable);
+    rm.textContent = `Odebrat z indexu ${fmt(rep.removable)} smazaných`;
+    $("#missing-note").textContent = rep.counts && rep.counts.source_offline
+      ? "Záznamy z odpojených disků se neodebírají — disk se může vrátit."
+      : "";
+  }
+
+  async function removeMissing() {
+    const btn = $("#missing-remove");
+    if (!confirm("Odebrat z indexu záznamy souborů, které na disku už nejsou? Na disku se nic nemaže; popisy a obličeje těchto souborů z indexu zmizí.")) return;
+    btn.disabled = true;
+    try {
+      const res = await apiJson("/api/originals/missing/remove", { method: "POST" });
+      showToast(`Odebráno z indexu: ${res.removed.toLocaleString("cs-CZ")}`, "ok");
+      await checkMissing(true);
+      pollAiStatus && pollAiStatus();
+    } catch (e) {
+      showToast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   // --- Panel „Poloha“ v okně indexace ---
   const geoUi = { timer: null, st: null };
 
@@ -3831,6 +3917,7 @@
     pollAiStatus();
     pollAnalysisStatus();
     pollGeoStatus();
+    checkMissing(false);
     if (autostart === true) startIndexing($("#index-start"));
   }
 
@@ -4154,7 +4241,7 @@
     const pending = Number((st.totals && st.totals.pending) || 0);
     const fmt = (n) => n.toLocaleString("cs-CZ");
     const parts = [];
-    if (skipped) parts.push(`${fmt(skipped)} přeskočeno — originál není na disku (soubor přesunutý/smazaný nebo odpojený disk)`);
+    if (skipped) parts.push(`${fmt(skipped)} přeskočeno — originál není na disku (podrobnosti v panelu „originály nejsou na disku“)`);
     if (failed) parts.push(`${fmt(failed)} s chybou${r.last_error ? ` (${r.last_error})` : ""}`);
     return {
       blocked: pending > 0 && skipped + failed >= pending,
@@ -5484,6 +5571,8 @@
     const anToggle = $("#analysis-toggle");
     if (anToggle) anToggle.addEventListener("click", (e) => toggleAnalysisJob(e.currentTarget));
     $("#geo-run").addEventListener("click", (e) => toggleGeoJob(e.currentTarget));
+    $("#missing-check").addEventListener("click", () => checkMissing(true));
+    $("#missing-remove").addEventListener("click", removeMissing);
     $("#geo-track-file").addEventListener("change", (e) => uploadGeoTrack(e.currentTarget));
 
     // Ruční poloha

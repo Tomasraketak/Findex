@@ -4929,3 +4929,10 @@ kbd {
 .loc-scope legend { margin-bottom: 4px; }
 .lb-loc-note { display: block; font-size: 11.5px; color: var(--color-muted); margin-top: 2px; }
 .lb-loc-edit { margin-top: 4px; font-size: 12px; }
+
+/* Chybějící originály */
+.missing-reasons, .missing-folders { margin: 6px 0 0; padding-left: 18px; font-size: 12px; color: var(--color-muted); }
+.missing-reasons li, .missing-folders li { margin: 2px 0; }
+.missing-reasons b { color: var(--color-text, inherit); }
+.missing-folders code { font-size: 11px; word-break: break-all; }
+.missing-actions { margin-top: 8px; }
