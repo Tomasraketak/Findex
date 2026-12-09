@@ -447,9 +447,14 @@ class AiTextJobManager:
     hledání předmětů, uvolní grafickou kartu (``yield_gpu``) a po nich pokračuje tam, kde skončil.
     """
 
-    def __init__(self, engine: Any, busy: Optional[Callable[[], bool]] = None) -> None:
+    labels: Dict[str, str] = AI_STAGE_LABELS
+    busy_message = "Grafickou kartu teď používá indexace nebo hledání předmětů — AI popisy navážou po nich."
+
+    def __init__(self, engine: Any, busy: Optional[Callable[[], bool]] = None,
+                 on_finished: Optional[Callable[[], None]] = None) -> None:
         self.engine = engine
         self.busy = busy
+        self.on_finished = on_finished
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -494,7 +499,7 @@ class AiTextJobManager:
             return self.status()
         if self.busy is not None and self.busy():
             if user:
-                raise JobBusyError("Grafickou kartu teď používá indexace nebo hledání předmětů — AI popisy navážou po nich.")
+                raise JobBusyError(self.busy_message)
             return self.status()
         with self._lock:
             if self._state["running"]:
@@ -502,7 +507,7 @@ class AiTextJobManager:
             if not user and self.engine.pending_count() == 0:
                 return dict(self._state)
             self._state = self._blank()
-            self._state.update(running=True, stage="starting", stage_label=AI_STAGE_LABELS["starting"], started_at=time.time())
+            self._state.update(running=True, stage="starting", stage_label=self.labels["starting"], started_at=time.time())
             self._stop.clear()
             self._thread = threading.Thread(target=self._run, name="findex-ai-text", daemon=True)
             self._thread.start()
@@ -514,7 +519,7 @@ class AiTextJobManager:
         with self._lock:
             if self._state["running"]:
                 self._state["stage"] = "stopping"
-                self._state["stage_label"] = AI_STAGE_LABELS["stopping"]
+                self._state["stage_label"] = self.labels["stopping"]
         self._stop.set()
         return self.status()
 
@@ -524,7 +529,7 @@ class AiTextJobManager:
             return
         with self._lock:
             self._state["stage"] = "yielding"
-            self._state["stage_label"] = AI_STAGE_LABELS["yielding"]
+            self._state["stage_label"] = self.labels["yielding"]
         self._stop.set()
         t = self._thread
         if t is not None and t.is_alive():
@@ -542,7 +547,7 @@ class AiTextJobManager:
                 return
             self._state.update(
                 stage="working",
-                stage_label=AI_STAGE_LABELS["working"],
+                stage_label=self.labels["working"],
                 done=int(ev.get("done") or 0),
                 total=int(ev.get("total") or 0),
                 current=str(ev.get("current") or ""),
@@ -553,12 +558,35 @@ class AiTextJobManager:
             res = self.engine.run_pending(progress=self._on_progress, stop_event=self._stop)
             final = "stopped" if res.get("interrupted") else "done"
             with self._lock:
-                self._state.update(stage=final, stage_label=AI_STAGE_LABELS[final], result=res)
+                self._state.update(stage=final, stage_label=self.labels[final], result=res)
         except Exception as exc:  # noqa: BLE001 — typicky model nejde stáhnout (offline)
             logger.exception("AI popisy selhaly")
             with self._lock:
-                self._state.update(stage="error", stage_label=AI_STAGE_LABELS["error"], error=str(exc)[:400])
+                self._state.update(stage="error", stage_label=self.labels["error"], error=str(exc)[:400])
         finally:
             with self._lock:
                 self._state["running"] = False
                 self._state["finished_at"] = time.time()
+            if self.on_finished is not None and not self._stop.is_set():
+                try:
+                    self.on_finished()
+                except Exception:
+                    logger.debug("on_finished selhal", exc_info=True)
+
+
+ANALYSIS_STAGE_LABELS = {
+    "starting": "Připravuji analýzu záběrů…",
+    "working": "Hodnotím záběry (ostrost, roztřesení, pohyb, zvuky)",
+    "yielding": "Uvolňuji místo indexaci…",
+    "stopping": "Zastavuji…",
+    "done": "Hotovo",
+    "stopped": "Pozastaveno",
+    "error": "Analýza záběrů selhala",
+}
+
+
+class AnalysisJobManager(AiTextJobManager):
+    """Analýza záběrů na pozadí — běží po AI popisech, ustoupí indexaci."""
+
+    labels = ANALYSIS_STAGE_LABELS
+    busy_message = "Právě běží indexace nebo AI popisy — analýza záběrů naváže po nich."

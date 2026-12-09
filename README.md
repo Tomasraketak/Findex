@@ -15,6 +15,15 @@ Veškerá indexovaná data (SQLite + FTS5 databáze, normalizované `float16` em
   - Hlídání rozpočtu VRAM (`vram_budget_gb: 9.5`), automatické zmenšení dávky při CUDA OOM a volitelný fázový režim (`--phased`) s průběžným uvolňováním cache.
 - **CPU: AMD Ryzen 7 9700X (8 jader / 16 vláken)**
   - Paralelní dekódování obrázků (`Pillow` + `pillow-heif` pro HEIC/HEIF), tvorba 360px WebP náhledů, extrakce EXIF/metadat, offline geocoding (`reverse_geocoder` v režimu `mode=1`) a `RapidOCR` běží na CPU, zatímco GPU počítá AI inferenci.
+- **Rychlost bez ztráty kvality**
+  - Videa: další video se začne dekódovat (NVDEC) hned, jak je to aktuální celé přečtené — grafika mezi
+    videi nečeká. Disk přitom nikdy nečte dva soubory naráz.
+  - Náhledy, ostrost a OCR klíčových snímků běží v poolu CPU vláken mimo GPU vlákno; modely i výsledky
+    jsou stejné jako dřív.
+  - Hledání: vektory se po startu načtou do RAM jako float32 matice (max. 20 % RAM na úložiště,
+    nastavitelné `FINDEX_VECTOR_RAM_MB`). Podobnost se počítá jedním násobením přes všechna jádra —
+    ~16× rychleji než čtení ze SSD a se stejnými výsledky. SQLite má větší cache a memory-mapping.
+  - Náhled střihu: NVENC na RTX, jinak paralelní kódování úseků na více jádrech.
 - **Externí USB plotnový HDD**
   - Producer-consumer pipeline: **1 sekvenční čtecí vlákno** do omezené fronty v RAM → žádné agresivní náhodné seeky po plotně.
   - Odolnost vůči změně písmene disku ve Windows: ukládají se výhradně relativní cesty (`2024/Dovolena/IMG_001.jpg`) a připojený disk lze identifikovat přes název svazku (`archive_volume_label`) nebo read-only značkovací soubor (`archive_marker_file`).
@@ -113,6 +122,36 @@ findex check-env
   a *Vyřezat záběry do složky* (ffmpeg; rychle bez ztráty kvality, nebo přesně na snímek). Do složek
   archivu se nikdy nezapisuje.
 
+## 🎬 Střih s AI — kvalita záběrů, hudba, titulky, kolekce
+
+Po indexaci Findex na pozadí **analyzuje každé video** (5 snímků/s + zvuk). Běží souběžně s AI popisy
+a ustoupí, když se indexuje nebo učí předměty. Stav ukazuje panel „Kvalita a zvuk“ vlevo; v přehrávači jde
+analýza konkrétního videa spustit hned tlačítkem **Analyzovat**.
+
+- **Kvalita záběru:** ostrost, expozice, stabilita (roztřesení) a množství děje. Ve výsledcích má každý
+  záběr odznak (zelená = použitelné, oranžová = pozor, červená = rozmazané / tmavé / roztřesené).
+  Filtr **Jen použitelné záběry** (vlevo „Kvalita a zvuk“) vyřadí nepoužitelné úseky.
+- **Typ záběru:** celek, polocelek, detail, statický, švenk, z ruky… (filtr i informace pro agenta).
+- **Nejlepší momenty:** u každého videa až 3 nejsilnější úseky (ostré, stabilní, lidé v záběru, hlasité
+  místo, děj). Bez hledání se místo celého videa nabídnou rovnou tyto úseky (ikona blesku).
+- **Hledání podle zvuku a řeči:** pole **Zvuk** — *potlesk, smích, hudba, motor, vítr, déšť, siréna,
+  pípání, ticho…* Funguje i v běžném dotazu („start rakety motor“). Řeč se hledá podle přepisu (Whisper).
+- **Akce (události):** fotky a videa se samy seskupí podle data a místa („Výlet Krkonoše, 12.–14. 7.“).
+  Akci jde přejmenovat a kliknutím zobrazit všechno z ní. Záložka **Akce & kolekce**.
+- **Kolekce a uložená hledání:** v přehrávači **Do kolekce** (klávesa `K`) uloží záběr i s in/out.
+  Nad výsledky **Uložit hledání** (dotaz + všechny filtry). Obojí vidí i AI agent.
+- **Hudba a střih do rytmu (záložka Střih):** nahrajte hudbu (MP3/WAV/M4A…). Findex najde tempo a doby
+  (BPM) a ukáže je nad časovou osou. **Střih do rytmu** zarovná konce záběrů na nejbližší doby (volitelně
+  jen na začátky taktů) a hudbu posune, aby první záběr začínal na dobu. ♪ u záběru = konec sedí na dobu. Režim zvuku: *mix* (hudba + zvuk klipů),
+  *jen hudba*, *jen originál*.
+- **Titulky:** z přepisu řeči se poskládají titulky přesně na časovou osu střihu. Export **SRT** / **VTT**;
+  k exportu XML se titulky (`.srt`) uloží vedle — v Premiere/DaVinci je stačí přetáhnout na osu.
+- **Náhled MP4 přímo v aplikaci:** v záložce Střih tlačítko **Náhled MP4** — výška (360p–720p), hudba
+  a titulky z řeči vypálené do obrazu (agent umí i titulkovou stopu). Na RTX kartě kóduje NVENC, jinak více jader CPU najednou.
+  Přehraje se rovnou v okně a jde stáhnout.
+- **Historie změn:** každá úprava projektu (i od agenta) jde vrátit — `Ctrl+Z` / `Ctrl+Y`
+  (nebo tlačítka ↶ ↷ v záložce Střih).
+
 ## 🤖 AI agenti (Claude Code, Antigravity) — MCP server
 
 Findex umí pustit AI agenta přímo do archivu: agent si sám hledá záběry, **prohlíží si snímky** (vidí je
@@ -188,14 +227,19 @@ Nástroje, které agent dostane:
 
 | Nástroj | Co dělá |
 |---|---|
-| `search_media` | Hledání popisem + filtry (datum, místo, osoby, objekty, orientace, rozlišení, fps, délka); vrací záběry s in/out a očíslovanou mřížku náhledů |
+| `search_media` | Hledání popisem + filtry (datum, místo, osoby, objekty, orientace, rozlišení, fps, délka, jen použitelné, zvuk, typ záběru, akce, kolekce); vrací záběry s in/out, kvalitou a očíslovanou mřížku náhledů |
 | `similar_shots` | Vizuálně podobné záběry k místu ve videu |
 | `get_media` | Popis, přepis řeči s časy, scény, osoby a objekty ve videu |
 | `view_media` | Přesné snímky z originálu — jeden snímek nebo průběh záběru |
 | `create_project`, `add_clips`, `update_clip`, `remove_clip`, `reorder_clips`, `rename_project` | Skládání střihu |
 | `list_projects`, `get_project`, `view_project` | Časová osa a storyboard (snímky ze začátku/středu/konce každého záběru) |
 | `render_preview` | Náhledové MP4 celého střihu (`data/exports/previews`, přehraje se i v prohlížeči) |
-| `export_project` | XML pro Premiere Pro / DaVinci Resolve nebo CSV (`data/exports`) |
+| `export_project` | XML pro Premiere Pro / DaVinci Resolve, CSV nebo titulky SRT/VTT (`data/exports`) |
+| `describe_shots` | Popis záběrů jedním voláním: typ záběru, kvalita, nejlepší moment, osoby, objekty, scéna, řeč, zvuky, hlasitost |
+| `highlights` | Nejlepší momenty videa (nebo celého výběru) s důvodem |
+| `set_music`, `fit_to_beats` | Hudba ke střihu (soubor, posun, hlasitost, režim) a zarovnání záběrů na doby |
+| `undo`, `redo` | Vrácení / zopakování změny projektu |
+| `list_events`, `list_collections`, `get_collection`, `add_to_collection` | Akce podle data a místa, kolekce a uložená hledání |
 | `findex_status` | Disky, počty, projekty, pojmenované osoby |
 
 Příklad zadání pro agenta: *„Najdi ve Findexu záběry ze startů raket z léta 2024, vyber 8 nejlepších

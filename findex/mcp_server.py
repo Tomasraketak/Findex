@@ -47,6 +47,14 @@ Typický postup při střihu:
 4. view_project — storyboard celého střihu (snímky ze začátku/středu/konce každého záběru); dolaď
    update_clip / reorder_clips / remove_clip.
 5. render_preview — náhledové MP4 pro uživatele; export_project — XML pro Premiere Pro / DaVinci Resolve.
+Užitečné navíc:
+- describe_shots — v jednom volání popis mnoha záběrů (typ záběru detail/celek/dron, kvalita a vady,
+  míra děje, kdo a co je vidět, řeč, zvuky, nejlepší moment). Ideální na výběr mezi kandidáty.
+- highlights — nejlepší momenty videa; search_media s usable_only=true skryje rozmazané/roztřesené
+  záběry, sound="potlesk" najde místa podle zvuku, event_id / collection_id hledá v akci / kolekci.
+- set_music + fit_to_beats — hudba pod střih a střihy přesně na beaty; undo / redo vrací změny.
+- list_events, list_collections, get_collection — akce (výlety, oslavy) a uživatelovy kolekce
+  (oblíbené, B-roll); add_to_collection ukládá dobré záběry na později.
 Časy jsou vždy v sekundách od začátku souboru. Nic se nemaže ani nepřepisuje na disku s archivem.
 """
 
@@ -239,6 +247,8 @@ def format_search_item(n: int, it: Dict[str, Any]) -> str:
     shot = it.get("shot") or it.get("matched_segment")
     if shot and it.get("media_type") == "video":
         whole = " (celé video, nic konkrétního nenalezeno)" if shot.get("whole") else ""
+        if shot.get("highlight"):
+            whole = f" (nejlepší moment videa: {shot['highlight']})"
         lines.append(
             f"    záběr: in_sec={shot.get('in_sec', shot.get('start_sec'))} out_sec={shot.get('out_sec', shot.get('end_sec'))}"
             f" · nejlepší místo {_secs(shot.get('best_timestamp_sec'))}{whole}"
@@ -251,6 +261,11 @@ def format_search_item(n: int, it: Dict[str, Any]) -> str:
         extras.append(f"skóre {it['score']}")
     if it.get("match_reasons"):
         extras.append("shoda: " + ", ".join(it["match_reasons"][:4]))
+    q = (shot or {}).get("quality") or it.get("quality")
+    if q and q.get("score") is not None:
+        extras.append(f"kvalita {float(q['score']):.2f}" + (f" ({', '.join(q.get('flag_labels') or [])})" if q.get("flag_labels") else ""))
+    if (it.get("quality") or {}).get("shot_type"):
+        extras.append(f"typ: {it['quality']['shot_type']}")
     if extras:
         lines.append("    " + " · ".join(extras))
     who = [p.get("name") for p in (it.get("persons") or []) if p.get("name")]
@@ -277,6 +292,15 @@ def format_project(p: Dict[str, Any]) -> str:
         pos += float(it["length_sec"])
     if not p["items"]:
         lines.append("(zatím prázdný — přidej záběry přes add_clips)")
+    mus = p.get("music")
+    if mus:
+        an = mus.get("analysis") or {}
+        mode = {"music": "jen hudba", "mix": "hudba + zvuk záběrů", "original": "jen zvuk záběrů"}.get(mus.get("audio_mode"), "")
+        lines.append(f"Hudba: {mus.get('name')} · {an.get('tempo', '?')} BPM · délka {tc(an.get('duration') or 0)} · "
+                     f"začíná od {_secs(mus.get('offset_sec'))} · {mode}")
+    hist = p.get("history") or {}
+    if (hist.get("undo") or {}).get("count"):
+        lines.append(f"Zpět (undo) jde: „{hist['undo']['label']}“ (+{hist['undo']['count'] - 1} starších)")
     return "\n".join(lines)
 
 
@@ -296,6 +320,23 @@ def format_media_detail(d: Dict[str, Any], max_lines: int = 60) -> str:
         lines.append("objekty: " + ", ".join(f"{o['label_cs']}×{o['occurrences']}" for o in d["objects"][:15]))
     if d.get("ocr_text"):
         lines.append(f"text v obraze: {d['ocr_text'][:200]}")
+    an = d.get("analysis")
+    if an:
+        lines.append(
+            f"kvalita {float(an['quality'] or 0):.2f} ({'použitelné' if an.get('usable') else 'slabší'})"
+            + (f" · vady: {', '.join(an['flag_labels'])}" if an.get("flag_labels") else "")
+            + (f" · typ záběru: {an['shot_type']}" if an.get("shot_type") else "")
+            + (f" · děj {float(an['activity']):.2f}" if an.get("activity") is not None else ""))
+        if an.get("highlights"):
+            lines.append("nejlepší momenty: " + "; ".join(
+                f"{tc(h['in_sec'])}–{tc(h['out_sec'])} ({h.get('reason', '')})" for h in an["highlights"][:5]))
+        if an.get("sounds"):
+            lines.append("zvuky: " + "; ".join(
+                f"{tc(sd['start_sec'])}–{tc(sd['end_sec'])} {', '.join(sd['labels'])}" for sd in an["sounds"][:12]))
+    if d.get("event"):
+        lines.append(f"akce: event_id={d['event']['id']} „{d['event']['name']}“")
+    if d.get("collections"):
+        lines.append("v kolekcích: " + ", ".join(f"„{c_['name']}“ (id={c_['collection_id']})" for c_ in d["collections"]))
     budget = max_lines
     scenes = ai.get("scenes") or []
     if scenes:
@@ -351,6 +392,12 @@ SEARCH_FILTERS: Dict[str, Any] = {
     "min_fps": {"type": "number", "description": "Min. snímková frekvence (50+ = zpomalovačky)"},
     "min_duration": {"type": "number", "description": "Min. délka videa v sekundách"},
     "max_duration": {"type": "number", "description": "Max. délka videa v sekundách"},
+    "usable_only": {"type": "boolean", "description": "Skrýt rozmazané / roztřesené / nekvalitní záběry"},
+    "sound": {"type": "string", "description": "Jen místa s tímto zvukem: potlesk, smích, motor, řeč, hudba, dav, "
+                                                "výbuch, ptáci, pes… nebo volný popis"},
+    "shot_type": {"type": "string", "enum": ["detail", "blízký záběr", "polocelek", "celek", "letecký (dron)"]},
+    "event_id": {"type": "integer", "description": "Jen z jedné akce (viz list_events)"},
+    "collection_id": {"type": "integer", "description": "Jen z jedné kolekce (viz list_collections)"},
 }
 
 
@@ -602,38 +649,193 @@ class FindexMCP:
             "render_preview",
             "Vyrenderuje náhledové MP4 celého střihu v nízkém rozlišení (záběry za sebou se zvukem) pro uživatele. "
             "Vrátí cestu k souboru a odkaz do prohlížeče. Může trvat desítky sekund.",
-            {"project_id": INT, "height": {"type": "integer", "minimum": 144, "maximum": 1080, "description": "Výška v px (výchozí 360)"}},
+            {"project_id": INT, "height": {"type": "integer", "minimum": 144, "maximum": 1080, "description": "Výška v px (výchozí 360)"},
+             "subtitles": {"type": "boolean", "description": "Titulky z přepisu řeči (výchozí false)"},
+             "music": {"type": "boolean", "description": "Přimíchat hudbu projektu (výchozí true)"}},
             ["project_id"],
         )
         def preview(a: Dict[str, Any]) -> List[Dict[str, Any]]:
             pid = int(a["project_id"])
-            res = c.json("POST", f"/api/projects/{pid}/preview", {"height": int(a.get("height") or 360)}, timeout=3600)
+            res = c.json("POST", f"/api/projects/{pid}/preview", {
+                "height": int(a.get("height") or 360), "subtitles": bool(a.get("subtitles", False)),
+                "music": bool(a.get("music", True)), "wait": True}, timeout=3600)
             lines = [f"Náhled hotový: {res['path']}",
                      f"Přehrát v prohlížeči: {c.base_url}{res['url']}",
-                     f"{clips_cz(res['clips'])} · {tc(res['duration_sec'])} · {res['width']}×{res['height']}"]
+                     f"{clips_cz(res['clips'])} · {tc(res['duration_sec'])} · {res['width']}×{res['height']}"
+                     + (f" · hudba {res['music']}" if res.get("music") else "")
+                     + (f" · titulky ({res['subtitles']})" if res.get("subtitles") else "")]
             if res.get("skipped"):
                 lines.append("Vynecháno: " + "; ".join(res["skipped"]))
             return [_text("\n".join(lines))]
 
         @self.tool(
             "export_project",
-            "Uloží projekt jako XML pro Adobe Premiere Pro / DaVinci Resolve (format='xml', odkazuje na originály) "
-            "nebo jako CSV seznam záběrů. Vrátí cestu k souboru.",
-            {"project_id": INT, "format": {"type": "string", "enum": ["xml", "csv"]}},
+            "Uloží projekt jako XML pro Adobe Premiere Pro / DaVinci Resolve (format='xml', odkazuje na originály "
+            "i na hudbu; když je v záběrech řeč, uloží vedle i titulky .srt), CSV seznam záběrů nebo samotné titulky "
+            "(srt / vtt). Vrátí cestu k souboru.",
+            {"project_id": INT, "format": {"type": "string", "enum": ["xml", "csv", "srt", "vtt"]}},
             ["project_id"],
         )
         def export(a: Dict[str, Any]) -> List[Dict[str, Any]]:
             res = c.json("POST", f"/api/projects/{int(a['project_id'])}/export", {"fmt": a.get("format") or "xml"})
-            how = ("Premiere Pro: Soubor → Importovat; DaVinci Resolve: File → Import → Timeline."
-                   if res["format"] == "xml" else "Otevře Excel i Tabulky.")
-            return [_text(f"Uloženo: {res['path']} ({clips_cz(res['items'])}). {how}")]
+            how = {"xml": "Premiere Pro: Soubor → Importovat; DaVinci Resolve: File → Import → Timeline.",
+                   "csv": "Otevře Excel i Tabulky.",
+                   "srt": "Titulky: v Premiere / DaVinci importovat na stopu titulků.",
+                   "vtt": "Titulky pro web."}[res["format"]]
+            extra = f"\nTitulky: {res['srt_path']} ({res['subtitles']})." if res.get("srt_path") else ""
+            return [_text(f"Uloženo: {res['path']} ({clips_cz(res['items'])}). {how}{extra}")]
+
+        @self.tool(
+            "describe_shots",
+            "Popis záběrů v jednom volání: typ záběru (detail / blízký / polocelek / celek / letecký-dron), kvalita "
+            "a vady (rozmazané, roztřesené, tmavé…), míra děje, osoby a předměty v úseku, popis scény, řeč, "
+            "rozpoznané zvuky a nejlepší moment uvnitř úseku. Buď 'shots' (media_id + in/out), nebo 'project_id' "
+            "(popíše všechny záběry projektu).",
+            {
+                "shots": {"type": "array", "items": {"type": "object", "properties": {"media_id": INT, "in_sec": NUM, "out_sec": NUM},
+                                                     "required": ["media_id"], "additionalProperties": False}},
+                "project_id": INT,
+            },
+        )
+        def describe(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            body: Dict[str, Any] = {"shots": a.get("shots") or []}
+            if a.get("project_id") is not None:
+                body["project_id"] = int(a["project_id"])
+            res = c.json("POST", "/api/shots/describe", body=body, timeout=300)
+            lines = []
+            for n, d in enumerate(res["shots"], start=1):
+                if d.get("error"):
+                    lines.append(f"[{n}] media_id={d['media_id']}: {d['error']}")
+                    continue
+                where = f" {d['time_range']}" if d.get("time_range") else ""
+                pos = f"#{d['position']} item_id={d['item_id']} · " if d.get("item_id") else ""
+                lines.append(f"[{n}] {pos}media_id={d['media_id']} {d['filename']}{where}: {d['summary']}")
+            if res.get("truncated"):
+                lines.append("(popsáno prvních 60 záběrů)")
+            return [_text("\n".join(lines))]
+
+        @self.tool(
+            "highlights",
+            "Nejlepší momenty videa (ostré, stabilní, kde se něco děje, je slyšet nebo jsou vidět lidé) jako in/out "
+            "připravené pro add_clips.",
+            {"media_id": INT, "length": {"type": "number", "description": "Délka momentu v s (výchozí 4)"},
+             "count": {"type": "integer", "minimum": 1, "maximum": 20}},
+            ["media_id"],
+        )
+        def highlights(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            mid = int(a["media_id"])
+            res = c.json("GET", f"/api/media/{mid}/highlights", {"length": float(a.get("length") or 4.0),
+                                                                 "count": int(a.get("count") or 5)})
+            if not res["highlights"]:
+                return [_text(f"media_id={mid}: zatím neanalyzováno (analýza záběrů běží na pozadí po indexaci).")]
+            return [_text(f"Nejlepší momenty media_id={mid}:\n" + "\n".join(
+                f"  {n}. in_sec={h['in_sec']} out_sec={h['out_sec']} · skóre {h['score']} · {h['reason']}"
+                for n, h in enumerate(res["highlights"], start=1)))]
+
+        @self.tool(
+            "set_music",
+            "Nastaví hudbu pod střih (cesta k souboru mp3/wav/m4a… na počítači uživatele) a najde v ní tempo a beaty. "
+            "audio_mode: 'music' = jen hudba, 'mix' = hudba + zvuk záběrů, 'original' = jen zvuk záběrů. "
+            "offset_sec = od kterého místa skladby střih začíná. Bez 'path' jen změní offset/hlasitost/režim.",
+            {"project_id": INT, "path": STR, "offset_sec": NUM, "volume": NUM,
+             "audio_mode": {"type": "string", "enum": ["music", "mix", "original"]}},
+            ["project_id"],
+        )
+        def set_music(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            pid = int(a["project_id"])
+            body = {k: a[k] for k in ("path", "offset_sec", "volume", "audio_mode") if k in a}
+            res = c.json("POST", f"/api/projects/{pid}/music", body=body, timeout=600)
+            return [_text(format_project(res["project"]))]
+
+        @self.tool(
+            "fit_to_beats",
+            "Upraví délky záběrů projektu tak, aby každý střih padl přesně na beat hudby (unit='bars' = jen na začátky "
+            "taktů). beats_per_clip = pevný počet dob na záběr; bez něj se vybere nejbližší k původní délce. "
+            "Jde vrátit přes undo.",
+            {"project_id": INT, "beats_per_clip": {"type": "integer", "minimum": 1, "maximum": 64},
+             "unit": {"type": "string", "enum": ["beats", "bars"]}},
+            ["project_id"],
+        )
+        def fit(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            pid = int(a["project_id"])
+            body: Dict[str, Any] = {"unit": a.get("unit") or "beats"}
+            if a.get("beats_per_clip"):
+                body["beats_per_clip"] = int(a["beats_per_clip"])
+            res = c.json("POST", f"/api/projects/{pid}/fit-to-beats", body=body)
+            f = res["fit"]
+            note = (f"\nPozor: {clips_cz(f['clips_after_music_end'])} až za koncem hudby."
+                    if f.get("clips_after_music_end") else "")
+            return [_text(f"Střih do rytmu: {f['tempo']} BPM, doba {f['beat_sec']} s, celkem {tc(f['total_sec'])} "
+                          f"(hudba {tc(max(0, f['music_sec']))}).{note}\n\n" + format_project(res["project"]))]
+
+        @self.tool("undo", "Vrátí poslední změnu projektu (jako Ctrl+Z v aplikaci).", {"project_id": INT}, ["project_id"])
+        def undo(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            res = c.json("POST", f"/api/projects/{int(a['project_id'])}/undo")
+            return [_text(f"Vráceno: {res['undone']}\n\n" + format_project(res["project"]))]
+
+        @self.tool("redo", "Zopakuje vrácenou změnu projektu (Ctrl+Y).", {"project_id": INT}, ["project_id"])
+        def redo(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            res = c.json("POST", f"/api/projects/{int(a['project_id'])}/redo")
+            return [_text(f"Zopakováno: {res['redone']}\n\n" + format_project(res["project"]))]
+
+        @self.tool("list_events", "Akce (výlety, oslavy, starty…) — automaticky podle data a místa. event_id použij v search_media.",
+                   {"query": {"type": "string", "description": "Filtrovat podle názvu / místa"}})
+        def events(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            evs = c.json("GET", "/api/events", {"q": a.get("query") or "", "limit": 200})["events"]
+            if not evs:
+                return [_text("Žádné akce (potřebují fotky/videa s datem; počítají se po indexaci).")]
+            return [_text("\n".join(
+                f"event_id={e['id']} „{e['name']}“ · {e.get('date_range', '')} · videa {e['video_count']} "
+                f"({tc(e.get('video_sec') or 0)}), fotky {e['photo_count']}" for e in evs))]
+
+        @self.tool("list_collections", "Kolekce uživatele (oblíbené, B-roll, …) s počty položek.", {})
+        def collections(_a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            cols = c.json("GET", "/api/collections")["collections"]
+            saved = c.json("GET", "/api/saved-searches")["searches"]
+            lines = [f"collection_id={x['id']} „{x['name']}“ · {x['item_count']} položek" + (f" · {x['note']}" if x.get("note") else "")
+                     for x in cols] or ["Žádné kolekce."]
+            if saved:
+                lines.append("Uložená hledání: " + "; ".join(f"„{x['name']}“ {json.dumps(x['params'], ensure_ascii=False)}" for x in saved))
+            return [_text("\n".join(lines))]
+
+        @self.tool("get_collection", "Obsah kolekce: media_id, in/out a poznámky.", {"collection_id": INT}, ["collection_id"])
+        def collection(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            col = c.json("GET", f"/api/collections/{int(a['collection_id'])}")["collection"]
+            lines = [f"Kolekce „{col['name']}“ ({len(col['items'])} položek)"]
+            for it in col["items"]:
+                rng = f" in_sec={it['in_sec']} out_sec={it['out_sec']}" if it.get("in_sec") is not None else ""
+                lines.append(f"  item_id={it['id']} media_id={it['media_id']} {it.get('filename', '')}{rng}"
+                             + (f" · {it['note']}" if it.get("note") else ""))
+            return [_text("\n".join(lines))]
+
+        @self.tool(
+            "add_to_collection",
+            "Uloží záběry do kolekce (podle collection_id, nebo podle názvu — neexistující se založí).",
+            {"collection_id": INT, "collection_name": STR,
+             "items": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
+                 "media_id": INT, "in_sec": NUM, "out_sec": NUM, "note": STR}, "required": ["media_id"], "additionalProperties": False}}},
+            ["items"],
+        )
+        def add_to_collection(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            cid = a.get("collection_id")
+            if cid is None:
+                name = str(a.get("collection_name") or "").strip()
+                if not name:
+                    raise FindexError("Zadej collection_id nebo collection_name.")
+                cols = c.json("GET", "/api/collections")["collections"]
+                hit = next((x for x in cols if x["name"].lower() == name.lower()), None)
+                cid = hit["id"] if hit else c.json("POST", "/api/collections", body={"name": name})["collection"]["id"]
+            res = c.json("POST", f"/api/collections/{int(cid)}/items", body={"items": a["items"]})
+            col = res["collection"]
+            return [_text(f"Přidáno do „{col['name']}“ (collection_id={col['id']}): {len(res['added'])}; "
+                          f"celkem {len(col['items'])} položek.")]
 
     # --- pomocné ---
 
     def _filter_params(self, a: Dict[str, Any]) -> Dict[str, Any]:
         params: Dict[str, Any] = {}
         for key in ("date_from", "date_to", "location", "folder", "orientation", "min_resolution", "min_fps",
-                    "min_duration", "max_duration"):
+                    "min_duration", "max_duration", "usable_only", "sound", "shot_type", "event_id", "collection_id"):
             if a.get(key) not in (None, ""):
                 params[key] = a[key]
         if a.get("objects"):

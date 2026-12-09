@@ -30,6 +30,43 @@ def l2_normalize(arr: np.ndarray) -> np.ndarray:
     return x / norms
 
 
+def total_ram_bytes() -> int:
+    """Velikost fyzické RAM (Windows i Linux, bez dalších balíčků); 8 GB když nejde zjistit."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MemStatus()
+            st.dwLength = ctypes.sizeof(_MemStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):  # type: ignore[attr-defined]
+                return int(st.ullTotalPhys)
+        else:
+            return int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+    except Exception:
+        pass
+    return 8 << 30
+
+
+def vector_cache_budget_bytes() -> int:
+    """Kolik RAM smí jedno úložiště držet jako hotovou matici (FINDEX_VECTOR_RAM_MB, jinak 20 % RAM)."""
+    env = os.environ.get("FINDEX_VECTOR_RAM_MB", "").strip()
+    if env:
+        try:
+            return max(0, int(float(env) * (1 << 20)))
+        except ValueError:
+            pass
+    return int(total_ram_bytes() * 0.20)
+
+
 def cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
     """Kosinová podobnost dvou 1D vektorů."""
     a = l2_normalize(vec_a)
@@ -49,6 +86,12 @@ class VectorStore:
         self._model_name: str = model_name
         self._meta_mtime: float = -1.0
         self._memmap: Optional[np.memmap] = None
+        # Matice vektorů v RAM: hledání pak neřeší disk ani převod float16 → float32 při každém dotazu.
+        # Při přírůstku se dočítají jen nové řádky. float32 když se vejde do rozpočtu, jinak float16
+        # (výsledky jsou stejné — skóre se vždy počítá ve float32, float16 jsou i data na disku).
+        self._cache: Optional[np.ndarray] = None
+        self._cache_n: int = 0
+        self._cache_budget: Optional[int] = vector_cache_budget_bytes()
         self._reload_meta(force=True)
 
     @property
@@ -79,6 +122,83 @@ class VectorStore:
     def close(self) -> None:
         with self._lock:
             self._close_memmap()
+            self._drop_cache()
+
+    def _drop_cache(self) -> None:
+        self._cache = None
+        self._cache_n = 0
+
+    def _ensure_cache(self) -> Optional[np.ndarray]:
+        """Vrátí matici ``(count, dim)`` v RAM (float32 nebo float16), nebo None když se nevejde."""
+        mm = self._ensure_memmap()
+        if mm is None:
+            self._drop_cache()
+            return None
+        n, d = self._count, self._dim
+        if self._cache_budget is None:
+            self._cache_budget = vector_cache_budget_bytes()
+        budget = self._cache_budget
+        cache = self._cache
+        if cache is not None:
+            stale = cache.shape[1] != d or self._cache_n > n
+            if not stale and self._cache_n > 0:
+                # Soubor mohl být mezitím smazán a zaindexován znovu → ověřit první a poslední řádek
+                k = self._cache_n - 1
+                stale = not (
+                    np.array_equal(np.asarray(mm[0], dtype=np.float16), cache[0].astype(np.float16))
+                    and np.array_equal(np.asarray(mm[k], dtype=np.float16), cache[k].astype(np.float16))
+                )
+            if stale:
+                self._drop_cache()
+                cache = None
+        if cache is None:
+            if n * d * 4 <= budget:
+                dtype = np.float32
+            elif n * d * 2 <= budget:
+                dtype = np.float16
+            else:
+                return None
+            cap = max(n, 1024)
+            cap = cap + cap // 4
+            if cap * d * np.dtype(dtype).itemsize > budget:
+                cap = n
+            cache = np.empty((cap, d), dtype=dtype)
+            self._cache, self._cache_n = cache, 0
+        if self._cache_n < n:
+            if n > cache.shape[0]:
+                isz = cache.dtype.itemsize
+                cap = n + n // 4
+                if cap * d * isz > budget:
+                    cap = n
+                if n * d * isz > budget:
+                    if cache.dtype == np.float32 and n * d * 2 <= budget:
+                        grown = np.empty((cap if cap * d * 2 <= budget else n, d), dtype=np.float16)
+                        grown[: self._cache_n] = cache[: self._cache_n]
+                    else:
+                        self._drop_cache()
+                        return None
+                else:
+                    grown = np.empty((cap, d), dtype=cache.dtype)
+                    grown[: self._cache_n] = cache[: self._cache_n]
+                cache = self._cache = grown
+            step = 65536
+            for start in range(self._cache_n, n, step):
+                end = min(start + step, n)
+                cache[start:end] = mm[start:end]
+            self._cache_n = n
+        return cache[:n]
+
+    def warm(self) -> bool:
+        """Předem načte vektory do RAM (volá se na pozadí po startu serveru)."""
+        with self._lock:
+            return self._ensure_cache() is not None
+
+    def _matrix(self):
+        """Zdroj řádků pro hledání: matice v RAM, nebo memmap když je úložiště moc velké."""
+        cache = self._ensure_cache()
+        if cache is not None:
+            return cache
+        return self._ensure_memmap()
 
     def _reload_meta(self, force: bool = False) -> None:
         with self._lock:
@@ -194,7 +314,7 @@ class VectorStore:
     def get_vectors(self, indices: Sequence[int]) -> np.ndarray:
         """Načte vybrané vektory jako pole float32 tvaru `(N, dim)`."""
         with self._lock:
-            mm = self._ensure_memmap()
+            mm = self._matrix()
             if mm is None or len(indices) == 0:
                 return np.zeros((0, self._dim), dtype=np.float32)
             idx_arr = np.asarray(indices, dtype=np.int64)
@@ -209,10 +329,10 @@ class VectorStore:
     def get_all_float32(self) -> np.ndarray:
         """Načte všechny vektory jako float32 (používá se např. pro shlukování obličejů)."""
         with self._lock:
-            mm = self._ensure_memmap()
+            mm = self._matrix()
             if mm is None:
                 return np.zeros((0, self._dim), dtype=np.float32)
-            return np.asarray(mm, dtype=np.float32)
+            return np.array(mm, dtype=np.float32)  # kopie — volající nesmí měnit cache
 
     def search(
         self,
@@ -228,7 +348,7 @@ class VectorStore:
         """
         q = l2_normalize(np.asarray(query_vector, dtype=np.float32).reshape(-1))
         with self._lock:
-            mm = self._ensure_memmap()
+            mm = self._matrix()
             if mm is None or self._dim != q.shape[0]:
                 return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
 
@@ -238,7 +358,11 @@ class VectorStore:
                 if cand.size == 0:
                     return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
                 scores_parts: List[np.ndarray] = []
-                for start in range(0, cand.size, chunk_size):
+                in_ram32 = isinstance(mm, np.ndarray) and not isinstance(mm, np.memmap) and mm.dtype == np.float32
+                if in_ram32 and cand.size * 8 > self._count:
+                    # Velká část indexu: jedno násobení celé matice je rychlejší než vybírat řádky
+                    scores_parts.append((mm @ q)[cand])
+                for start in range(0, cand.size if not scores_parts else 0, chunk_size):
                     sub_idx = cand[start : start + chunk_size]
                     sub_mat = np.asarray(mm[sub_idx], dtype=np.float32)
                     scores_parts.append(sub_mat @ q)
@@ -255,6 +379,21 @@ class VectorStore:
                 else:
                     order = np.argsort(-all_scores)
                 return cand[order], all_scores[order]
+
+            if isinstance(mm, np.ndarray) and not isinstance(mm, np.memmap) and mm.dtype == np.float32:
+                # Celá matice je v RAM ve float32 → jedno násobení přes všechna jádra (BLAS)
+                sc = mm @ q
+                cand = np.nonzero(sc >= min_score)[0] if min_score > -1.0 else np.arange(sc.size)
+                if cand.size == 0:
+                    return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+                sc = sc[cand]
+                k = min(top_k, cand.size)
+                if k < cand.size:
+                    part = np.argpartition(-sc, k - 1)[:k]
+                    order = part[np.argsort(-sc[part])]
+                else:
+                    order = np.argsort(-sc)
+                return cand[order].astype(np.int64), sc[order].astype(np.float32)
 
             # Celý index po dávkách
             best_idx_parts: List[np.ndarray] = []
@@ -294,6 +433,7 @@ class VectorStore:
         """Bezpečně vymaže obsah vektorového úložiště (pouze pro plný re-index nebo testy)."""
         with self._lock:
             self._close_memmap()
+            self._drop_cache()
             for p in (self.file_path, self.meta_path):
                 if p.is_file():
                     p.unlink()

@@ -303,6 +303,111 @@ CREATE TABLE IF NOT EXISTS clip_items (
 
 CREATE INDEX IF NOT EXISTS idx_clip_items_project ON clip_items(project_id, position);
 
+-- Historie úprav projektu (Ctrl+Z / Ctrl+Y): snímek stavu před změnou
+CREATE TABLE IF NOT EXISTS clip_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES clip_projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL DEFAULT 'undo',
+    label TEXT NOT NULL DEFAULT '',
+    snapshot_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_clip_history ON clip_history(project_id, kind, id);
+
+-- Analýza záběrů: kvalita (ostrost, expozice, stabilita), pohyb a nejlepší momenty
+CREATE TABLE IF NOT EXISTS media_analysis (
+    media_id INTEGER PRIMARY KEY REFERENCES media_files(id) ON DELETE CASCADE,
+    quality REAL,
+    sharpness REAL,
+    exposure REAL,
+    stability REAL,
+    activity REAL,
+    flags TEXT NOT NULL DEFAULT '',
+    shot_type TEXT,
+    highlights_json TEXT,
+    audio_done INTEGER NOT NULL DEFAULT 0,
+    audio_model TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    analyzed_at TEXT,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_quality ON media_analysis(quality);
+
+-- Hodnoty po sekundách videa (pro nejlepší momenty a kvalitu konkrétního záběru)
+CREATE TABLE IF NOT EXISTS video_seconds (
+    media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    t_sec REAL NOT NULL,
+    sharpness REAL,
+    brightness REAL,
+    clip_hi REAL,
+    clip_lo REAL,
+    motion REAL,
+    shake REAL,
+    loudness REAL,
+    PRIMARY KEY (media_id, t_sec)
+) WITHOUT ROWID;
+
+-- Zvuk ve videích: úseky s vektorem (CLAP) a rozpoznanými zvuky
+CREATE TABLE IF NOT EXISTS audio_segments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    start_sec REAL NOT NULL,
+    end_sec REAL NOT NULL,
+    loudness_db REAL,
+    embedding_idx INTEGER,
+    labels TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audio_seg_media ON audio_segments(media_id, start_sec);
+
+-- Akce: automaticky seskupené fotky a videa podle času a místa
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    custom_name INTEGER NOT NULL DEFAULT 0,
+    start_at TEXT,
+    end_at TEXT,
+    city TEXT,
+    country TEXT,
+    cover_media_id INTEGER,
+    media_count INTEGER NOT NULL DEFAULT 0,
+    photo_count INTEGER NOT NULL DEFAULT 0,
+    video_count INTEGER NOT NULL DEFAULT 0,
+    video_sec REAL NOT NULL DEFAULT 0,
+    updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS event_media (
+    media_id INTEGER PRIMARY KEY REFERENCES media_files(id) ON DELETE CASCADE,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_event_media_event ON event_media(event_id);
+
+-- Kolekce (oblíbené, B-roll knihovna…) — celé soubory nebo jen úsek videa
+CREATE TABLE IF NOT EXISTS collections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collection_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    in_sec REAL,
+    out_sec REAL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_collection_items ON collection_items(collection_id, id);
+
+-- Uložená hledání (parametry hledání jako JSON)
+CREATE TABLE IF NOT EXISTS saved_searches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
     media_id UNINDEXED,
     filename,
@@ -441,6 +546,10 @@ class FindexDB:
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.execute("PRAGMA busy_timeout = 30000;")
+            # Rychlejší čtení při hledání: 64 MB stránek na spojení + memory-mapped soubor sdílený přes OS (výsledky stejné)
+            conn.execute("PRAGMA cache_size = -65536;")
+            conn.execute("PRAGMA mmap_size = 1073741824;")
+            conn.execute("PRAGMA temp_store = MEMORY;")
             self._local.conn = conn
         return conn
 
@@ -505,6 +614,8 @@ class FindexDB:
         added = {
             "custom_object_examples": [("vec_dim", "INTEGER")],
             "custom_objects": [("learn_json", "TEXT")],
+            "clip_projects": [("music_path", "TEXT"), ("music_offset", "REAL"), ("music_volume", "REAL"),
+                              ("audio_mode", "TEXT"), ("music_beats_json", "TEXT")],
         }
         for table, cols in added.items():
             have = self._columns(conn, table)
@@ -1653,6 +1764,7 @@ class FindexDB:
 
     def rename_clip_project(self, project_id: int, name: str) -> bool:
         with self.transaction() as conn:
+            self._push_history(conn, project_id, "Přejmenování projektu")
             cur = conn.execute(
                 "UPDATE clip_projects SET name = ?, updated_at = ? WHERE id = ?",
                 (name.strip(), utc_now_iso(), int(project_id)),
@@ -1728,6 +1840,8 @@ class FindexDB:
             "updated_at": p["updated_at"],
             "items": items,
             "total_sec": round(sum(i["length_sec"] for i in items), 3),
+            "music": self._project_music(p),
+            "history": self.clip_history_state(int(project_id)),
         }
 
     def add_clip_items(self, project_id: int, items: Sequence[Dict[str, Any]]) -> List[int]:
@@ -1737,6 +1851,7 @@ class FindexDB:
         with self.transaction() as conn:
             if not conn.execute("SELECT 1 FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone():
                 raise KeyError(project_id)
+            self._push_history(conn, project_id, "Přidání záběrů" if len(items) != 1 else "Přidání záběru")
             pos = int(conn.execute(
                 "SELECT COALESCE(MAX(position), -1) FROM clip_items WHERE project_id = ?", (int(project_id),)
             ).fetchone()[0]) + 1
@@ -1790,6 +1905,7 @@ class FindexDB:
                 t_out = min(t_out, dur)
             if t_out <= t_in:
                 raise ValueError("Konec záběru musí být až za začátkem.")
+            self._push_history(conn, int(r["project_id"]), "Úprava záběru")
             conn.execute(
                 "UPDATE clip_items SET in_sec = ?, out_sec = ?, note = COALESCE(?, note) WHERE id = ?",
                 (round(t_in, 3), round(t_out, 3), note, int(item_id)),
@@ -1802,6 +1918,7 @@ class FindexDB:
             r = conn.execute("SELECT project_id FROM clip_items WHERE id = ?", (int(item_id),)).fetchone()
             if not r:
                 return False
+            self._push_history(conn, int(r["project_id"]), "Odebrání záběru")
             conn.execute("DELETE FROM clip_items WHERE id = ?", (int(item_id),))
             self._touch_project(conn, int(r["project_id"]))
             return True
@@ -1812,11 +1929,282 @@ class FindexDB:
                 "SELECT id FROM clip_items WHERE project_id = ? ORDER BY position, id", (int(project_id),)
             ).fetchall()]
             wanted = [int(i) for i in item_ids if int(i) in set(existing)]
+            self._push_history(conn, project_id, "Změna pořadí")
             # Co v novém pořadí chybí, zůstane na konci v původním pořadí
             order = wanted + [i for i in existing if i not in set(wanted)]
             for pos, iid in enumerate(order):
                 conn.execute("UPDATE clip_items SET position = ? WHERE id = ?", (pos, iid))
             self._touch_project(conn, project_id)
+
+    # --- Hudba v projektu ---
+
+    @staticmethod
+    def _project_music(p: Any) -> Optional[Dict[str, Any]]:
+        keys = p.keys()
+        path = p["music_path"] if "music_path" in keys else None
+        if not path:
+            return None
+        try:
+            beats = json.loads(p["music_beats_json"] or "null") if "music_beats_json" in keys else None
+        except Exception:
+            beats = None
+        return {
+            "path": str(path),
+            "name": re.sub(r"^\d{3}_", "", str(path).replace("\\", "/").rsplit("/", 1)[-1]),
+            "offset_sec": float(p["music_offset"] or 0.0),
+            "volume": float(p["music_volume"]) if p["music_volume"] is not None else 1.0,
+            "audio_mode": str(p["audio_mode"] or "music"),
+            "analysis": beats,
+        }
+
+    def set_project_music(self, project_id: int, path: Optional[str], analysis: Optional[Dict[str, Any]] = None,
+                          offset_sec: Optional[float] = None, volume: Optional[float] = None,
+                          audio_mode: Optional[str] = None) -> bool:
+        with self.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone():
+                return False
+            self._push_history(conn, project_id, "Hudba" if path else "Odebrání hudby")
+            if path is None:
+                conn.execute(
+                    "UPDATE clip_projects SET music_path = NULL, music_beats_json = NULL, music_offset = NULL WHERE id = ?",
+                    (int(project_id),),
+                )
+            else:
+                conn.execute(
+                    """UPDATE clip_projects SET music_path = ?, music_beats_json = COALESCE(?, music_beats_json),
+                       music_offset = COALESCE(?, music_offset, 0), music_volume = COALESCE(?, music_volume, 1),
+                       audio_mode = COALESCE(?, audio_mode, 'music') WHERE id = ?""",
+                    (path, json.dumps(analysis) if analysis is not None else None, offset_sec, volume, audio_mode,
+                     int(project_id)),
+                )
+            self._touch_project(conn, project_id)
+            return True
+
+    def set_clip_times(self, project_id: int, times: Sequence[Tuple[int, float, float]], label: str) -> None:
+        """Hromadná změna in/out (střih do hudby) jako jeden krok historie."""
+        with self.transaction() as conn:
+            self._push_history(conn, project_id, label)
+            conn.executemany(
+                "UPDATE clip_items SET in_sec = ?, out_sec = ? WHERE id = ? AND project_id = ?",
+                [(round(float(a), 3), round(float(b), 3), int(i), int(project_id)) for i, a, b in times],
+            )
+            self._touch_project(conn, project_id)
+
+    # --- Historie úprav projektu (zpět / znovu) ---
+
+    HISTORY_LIMIT = 100
+
+    def _project_snapshot(self, conn: sqlite3.Connection, project_id: int) -> Dict[str, Any]:
+        p = conn.execute("SELECT * FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
+        items = [
+            {"id": int(r["id"]), "media_id": int(r["media_id"]), "in_sec": r["in_sec"], "out_sec": r["out_sec"], "note": r["note"]}
+            for r in conn.execute(
+                "SELECT id, media_id, in_sec, out_sec, note FROM clip_items WHERE project_id = ? ORDER BY position, id",
+                (int(project_id),),
+            ).fetchall()
+        ]
+        keys = p.keys() if p else []
+        return {
+            "name": p["name"] if p else "",
+            "music": {k: p[k] for k in ("music_path", "music_offset", "music_volume", "audio_mode", "music_beats_json")
+                      if k in keys} if p else {},
+            "items": items,
+        }
+
+    def _push_history(self, conn: sqlite3.Connection, project_id: int, label: str, kind: str = "undo",
+                      clear_redo: bool = True) -> None:
+        snap = self._project_snapshot(conn, project_id)
+        conn.execute(
+            "INSERT INTO clip_history(project_id, kind, label, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?)",
+            (int(project_id), kind, label, json.dumps(snap, ensure_ascii=False), utc_now_iso()),
+        )
+        if clear_redo:
+            conn.execute("DELETE FROM clip_history WHERE project_id = ? AND kind = 'redo'", (int(project_id),))
+        conn.execute(
+            """DELETE FROM clip_history WHERE project_id = ? AND kind = ? AND id NOT IN (
+                 SELECT id FROM clip_history WHERE project_id = ? AND kind = ? ORDER BY id DESC LIMIT ?)""",
+            (int(project_id), kind, int(project_id), kind, self.HISTORY_LIMIT),
+        )
+
+    def _restore_snapshot(self, conn: sqlite3.Connection, project_id: int, snap: Dict[str, Any]) -> None:
+        now = utc_now_iso()
+        conn.execute("DELETE FROM clip_items WHERE project_id = ?", (int(project_id),))
+        valid = {int(r[0]) for r in conn.execute(
+            f"SELECT id FROM media_files WHERE id IN ({','.join('?' for _ in snap['items']) or 'NULL'})",
+            [int(it["media_id"]) for it in snap["items"]],
+        ).fetchall()} if snap["items"] else set()
+        for pos, it in enumerate(it for it in snap["items"] if int(it["media_id"]) in valid):
+            # Stejná ID záběrů jako předtím (agent i UI na ně můžou dál odkazovat)
+            iid = it.get("id")
+            if iid is not None and conn.execute("SELECT 1 FROM clip_items WHERE id = ?", (int(iid),)).fetchone():
+                iid = None
+            conn.execute(
+                "INSERT INTO clip_items(id, project_id, media_id, in_sec, out_sec, position, note, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (iid, int(project_id), int(it["media_id"]), it["in_sec"], it["out_sec"], pos, it.get("note") or "", now),
+            )
+        music = snap.get("music") or {}
+        sets = ["name = ?"] + [f"{k} = ?" for k in music]
+        conn.execute(
+            f"UPDATE clip_projects SET {', '.join(sets)}, updated_at = ? WHERE id = ?",
+            [snap.get("name") or "Střih", *music.values(), now, int(project_id)],
+        )
+
+    def _history_step(self, project_id: int, take: str, give: str) -> Optional[str]:
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT id, label, snapshot_json FROM clip_history WHERE project_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+                (int(project_id), take),
+            ).fetchone()
+            if not row:
+                return None
+            self._push_history(conn, project_id, str(row["label"]), kind=give, clear_redo=False)
+            self._restore_snapshot(conn, project_id, json.loads(row["snapshot_json"]))
+            conn.execute("DELETE FROM clip_history WHERE id = ?", (int(row["id"]),))
+            return str(row["label"])
+
+    def undo_clip_project(self, project_id: int) -> Optional[str]:
+        """Vrátí poslední změnu; vrací její popis (nebo None, když není co vracet)."""
+        return self._history_step(project_id, "undo", "redo")
+
+    def redo_clip_project(self, project_id: int) -> Optional[str]:
+        return self._history_step(project_id, "redo", "undo")
+
+    def clip_history_state(self, project_id: int) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for kind in ("undo", "redo"):
+            r = self._get_conn().execute(
+                "SELECT label, COUNT(*) OVER () AS n FROM clip_history WHERE project_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+                (int(project_id), kind),
+            ).fetchone()
+            out[kind] = {"count": int(r["n"]), "label": str(r["label"])} if r else {"count": 0, "label": None}
+        return out
+
+    # --- Kolekce (oblíbené záběry, B-roll knihovna) ---
+
+    def list_collections(self) -> List[Dict[str, Any]]:
+        rows = self._get_conn().execute(
+            """
+            SELECT c.*, COUNT(ci.id) AS n,
+                   (SELECT m.thumb_rel_path FROM collection_items x JOIN media_files m ON m.id = x.media_id
+                    WHERE x.collection_id = c.id ORDER BY x.id DESC LIMIT 1) AS cover_thumb
+            FROM collections c LEFT JOIN collection_items ci ON ci.collection_id = c.id
+            GROUP BY c.id ORDER BY c.updated_at DESC, c.id DESC
+            """
+        ).fetchall()
+        return [{"id": int(r["id"]), "name": str(r["name"]), "note": str(r["note"] or ""), "item_count": int(r["n"] or 0),
+                 "cover_thumb": r["cover_thumb"], "updated_at": r["updated_at"]} for r in rows]
+
+    def create_collection(self, name: str, note: str = "") -> int:
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            return int(conn.execute(
+                "INSERT INTO collections(name, note, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (name.strip() or "Kolekce", note, now, now),
+            ).lastrowid)
+
+    def rename_collection(self, collection_id: int, name: str, note: Optional[str] = None) -> bool:
+        with self.transaction() as conn:
+            return conn.execute("UPDATE collections SET name = ?, note = COALESCE(?, note), updated_at = ? WHERE id = ?",
+                                (name.strip(), note, utc_now_iso(), int(collection_id))).rowcount > 0
+
+    def delete_collection(self, collection_id: int) -> bool:
+        with self.transaction() as conn:
+            return conn.execute("DELETE FROM collections WHERE id = ?", (int(collection_id),)).rowcount > 0
+
+    def add_collection_items(self, collection_id: int, items: Sequence[Dict[str, Any]]) -> List[int]:
+        now = utc_now_iso()
+        ids: List[int] = []
+        with self.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM collections WHERE id = ?", (int(collection_id),)).fetchone():
+                raise KeyError(collection_id)
+            for it in items:
+                mid = int(it["media_id"])
+                if not conn.execute("SELECT 1 FROM media_files WHERE id = ?", (mid,)).fetchone():
+                    continue
+                t_in = it.get("in_sec")
+                t_out = it.get("out_sec")
+                dup = conn.execute(
+                    "SELECT id FROM collection_items WHERE collection_id = ? AND media_id = ? AND in_sec IS ? AND out_sec IS ?",
+                    (int(collection_id), mid, t_in, t_out),
+                ).fetchone()
+                if dup:
+                    ids.append(int(dup["id"]))
+                    continue
+                ids.append(int(conn.execute(
+                    "INSERT INTO collection_items(collection_id, media_id, in_sec, out_sec, note, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (int(collection_id), mid, t_in, t_out, str(it.get("note") or ""), now),
+                ).lastrowid))
+            conn.execute("UPDATE collections SET updated_at = ? WHERE id = ?", (now, int(collection_id)))
+        return ids
+
+    def delete_collection_item(self, item_id: int) -> bool:
+        with self.transaction() as conn:
+            return conn.execute("DELETE FROM collection_items WHERE id = ?", (int(item_id),)).rowcount > 0
+
+    def get_collection(self, collection_id: int) -> Optional[Dict[str, Any]]:
+        conn = self._get_conn()
+        c = conn.execute("SELECT * FROM collections WHERE id = ?", (int(collection_id),)).fetchone()
+        if not c:
+            return None
+        items = []
+        for r in conn.execute(
+            """
+            SELECT ci.id, ci.media_id, ci.in_sec, ci.out_sec, ci.note, m.source_id, m.rel_path, m.filename, m.media_type,
+                   m.duration_sec, m.width, m.height, m.fps, m.taken_at, m.thumb_rel_path
+            FROM collection_items ci JOIN media_files m ON m.id = ci.media_id
+            WHERE ci.collection_id = ? ORDER BY ci.id DESC
+            """,
+            (int(collection_id),),
+        ).fetchall():
+            thumb = r["thumb_rel_path"]
+            if r["media_type"] == "video" and r["in_sec"] is not None:
+                fr = conn.execute(
+                    "SELECT thumb_rel_path FROM video_frames WHERE media_id = ? AND thumb_rel_path IS NOT NULL "
+                    "ORDER BY ABS(timestamp_sec - ?) LIMIT 1",
+                    (int(r["media_id"]), float(r["in_sec"]) + (float(r["out_sec"] or r["in_sec"]) - float(r["in_sec"])) / 2),
+                ).fetchone()
+                thumb = fr["thumb_rel_path"] if fr else thumb
+            items.append({
+                "id": int(r["id"]), "media_id": int(r["media_id"]), "in_sec": r["in_sec"], "out_sec": r["out_sec"],
+                "note": str(r["note"] or ""), "source_id": int(r["source_id"] or 1),
+                "source_alias": self.source_aliases.get(int(r["source_id"] or 1), ""), "rel_path": str(r["rel_path"]),
+                "filename": str(r["filename"]), "media_type": str(r["media_type"]), "duration_sec": r["duration_sec"],
+                "width": r["width"], "height": r["height"], "fps": r["fps"], "taken_at": r["taken_at"],
+                "thumb_rel_path": thumb,
+            })
+        return {"id": int(c["id"]), "name": str(c["name"]), "note": str(c["note"] or ""), "items": items}
+
+    def collections_of_media(self, media_id: int) -> List[Dict[str, Any]]:
+        return [{"collection_id": int(r["collection_id"]), "name": str(r["name"]), "item_id": int(r["id"]),
+                 "in_sec": r["in_sec"], "out_sec": r["out_sec"]}
+                for r in self._get_conn().execute(
+                    "SELECT ci.id, ci.collection_id, ci.in_sec, ci.out_sec, c.name FROM collection_items ci "
+                    "JOIN collections c ON c.id = ci.collection_id WHERE ci.media_id = ? ORDER BY ci.id", (int(media_id),)
+                ).fetchall()]
+
+    # --- Uložená hledání ---
+
+    def list_saved_searches(self) -> List[Dict[str, Any]]:
+        out = []
+        for r in self._get_conn().execute("SELECT * FROM saved_searches ORDER BY id DESC").fetchall():
+            try:
+                params = json.loads(r["params_json"])
+            except Exception:
+                params = {}
+            out.append({"id": int(r["id"]), "name": str(r["name"]), "params": params, "created_at": r["created_at"]})
+        return out
+
+    def save_search(self, name: str, params: Dict[str, Any]) -> int:
+        with self.transaction() as conn:
+            return int(conn.execute(
+                "INSERT INTO saved_searches(name, params_json, created_at) VALUES (?, ?, ?)",
+                (name.strip() or "Hledání", json.dumps(params, ensure_ascii=False), utc_now_iso()),
+            ).lastrowid)
+
+    def delete_saved_search(self, search_id: int) -> bool:
+        with self.transaction() as conn:
+            return conn.execute("DELETE FROM saved_searches WHERE id = ?", (int(search_id),)).rowcount > 0
 
     # --- Export textového / CSV rejstříku celého archivu ---
 

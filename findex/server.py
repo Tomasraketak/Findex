@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -50,7 +50,12 @@ from findex.custom_objects import CustomObjectEngine, CustomObjectError
 from findex.edit_export import ClipExportJob, build_csv, build_xmeml, safe_filename
 from findex import storyboard
 from findex.hf_models import ModelUnavailableError
-from findex.jobs import AiTextJobManager, CustomObjectJobManager, IndexJobManager, JobBusyError
+from findex.jobs import AiTextJobManager, AnalysisJobManager, CustomObjectJobManager, IndexJobManager, JobBusyError
+from findex import events as events_mod
+from findex import music as music_mod
+from findex import subtitles as subs_mod
+from findex.analysis import SHOT_TYPES, SOUND_LABELS, ShotAnalyzer, flag_counts
+from findex.shot_info import describe_shot
 from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
 from findex.search import SearchEngine, SearchQuery
 from findex.vectors import VectorStore
@@ -206,6 +211,60 @@ class CutRequest(BaseModel):
     precise: bool = False
 
 
+class MusicRequest(BaseModel):
+    path: Optional[str] = None            # cesta k hudbě na disku (mp3, wav, m4a…)
+    offset_sec: Optional[float] = Field(default=None, ge=0)
+    volume: Optional[float] = Field(default=None, ge=0, le=2)
+    audio_mode: Optional[str] = None      # music | mix | original
+
+
+class FitBeatsRequest(BaseModel):
+    beats_per_clip: Optional[int] = Field(default=None, ge=1, le=64)
+    unit: str = "beats"                   # beats | bars
+    min_clip_sec: float = Field(default=0.4, ge=0.1, le=10)
+
+
+class ShotRef(BaseModel):
+    media_id: int
+    in_sec: Optional[float] = None
+    out_sec: Optional[float] = None
+
+
+class DescribeRequest(BaseModel):
+    shots: List[ShotRef] = Field(default_factory=list)
+    project_id: Optional[int] = None
+
+
+class CollectionCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    note: str = ""
+
+
+class CollectionUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    note: Optional[str] = None
+
+
+class CollectionItemIn(BaseModel):
+    media_id: int
+    in_sec: Optional[float] = None
+    out_sec: Optional[float] = None
+    note: str = ""
+
+
+class CollectionItemsAdd(BaseModel):
+    items: List[CollectionItemIn] = Field(default_factory=list)
+
+
+class SavedSearchCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    params: Dict[str, Any] = Field(default_factory=dict)
+
+
+class EventRename(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+
+
 class SheetTile(BaseModel):
     media_id: int
     t: float = 0.0
@@ -304,14 +363,33 @@ def create_app(
     custom_jobs: CustomObjectJobManager
     ai_engine = AiTextEngine(cfg, db, mock_ai=mock_ai)
     ai_jobs: AiTextJobManager
+    analyzer = ShotAnalyzer(cfg, db, visual_store, text_encoder=search_engine._encode_query_text, mock_ai=mock_ai)
+    search_engine.sound_search = analyzer.sound_hits
+    analysis_jobs: AnalysisJobManager
+
+    def _start_analysis() -> None:
+        try:
+            analysis_jobs.start()
+        except Exception:
+            logger.debug("Analýzu záběrů nejde spustit", exc_info=True)
 
     def _start_ai_text() -> None:
         try:
             ai_jobs.start()
         except Exception:
             logger.debug("AI popisy nejde spustit", exc_info=True)
+        # Analýza záběrů běží souběžně s AI popisy (hlavně procesor + malý zvukový model),
+        # ať se počítač využije naplno; indexaci ale vždy ustoupí.
+        _start_analysis()
+
+    def _rebuild_events() -> None:
+        try:
+            events_mod.rebuild_events(db, cfg.event_gap_hours, cfg.event_max_km)
+        except Exception:
+            logger.exception("Akce se nepodařilo přepočítat")
 
     def _after_indexing() -> None:
+        _rebuild_events()
         # Nové fotky a videa projít i na vlastní předměty, potom AI popisy a přepisy řeči
         try:
             if custom_engine.object_count() > 0:
@@ -322,10 +400,11 @@ def create_app(
             pass
 
     def _gpu_for_index_or_objects(other_running: bool, msg: str) -> Optional[str]:
-        """Indexace a hledání předmětů se vylučují; AI popisy jim grafickou kartu uvolní."""
+        """Indexace a hledání předmětů se vylučují; AI popisy a analýza jim počítač uvolní."""
         if other_running:
             return msg
         ai_jobs.yield_gpu()
+        analysis_jobs.yield_gpu()
         return None
 
     index_jobs = IndexJobManager(
@@ -346,9 +425,13 @@ def create_app(
         ),
         on_finished=_start_ai_text,
     )
-    ai_jobs = AiTextJobManager(ai_engine, busy=lambda: index_jobs.is_running or custom_jobs.is_running)
+    ai_jobs = AiTextJobManager(ai_engine, busy=lambda: index_jobs.is_running or custom_jobs.is_running,
+                               on_finished=_start_analysis)
+    analysis_jobs = AnalysisJobManager(analyzer, busy=lambda: index_jobs.is_running or custom_jobs.is_running)
     cut_job = ClipExportJob(cfg)
+    preview_job = storyboard.PreviewJob(cfg)
     ai_jobs.paused_by_user = db.get_meta("ai_text_paused", "0") == "1"
+    analysis_jobs.paused_by_user = db.get_meta("analysis_paused", "0") == "1"
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -357,8 +440,30 @@ def create_app(
             timer = threading.Timer(25.0, _start_ai_text)
             timer.daemon = True
             timer.start()
+        elif not mock_ai and cfg.enable_shot_analysis:
+            timer = threading.Timer(25.0, _start_analysis)
+            timer.daemon = True
+            timer.start()
+        # Vektory do RAM hned po startu, ať první hledání nečeká na disk
+        def _warm_vectors() -> None:
+            for store in (visual_store, face_store, getattr(analyzer, "audio_store", None)):
+                try:
+                    if store is not None:
+                        store.warm()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Předehřátí vektorů selhalo: %s", exc)
+            if not mock_ai and visual_store.count > 0:
+                try:  # načíst textový enkodér, ať první dotaz nečeká na model
+                    search_engine._encode_query_text("fotka")
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Předehřátí enkodéru selhalo: %s", exc)
+        threading.Thread(target=_warm_vectors, name="findex-warm-vectors", daemon=True).start()
+        if db.get_meta("events_built", "0") != "1":
+            threading.Thread(target=lambda: (_rebuild_events(), db.set_meta("events_built", "1")), daemon=True).start()
         yield
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
+        await run_in_threadpool(preview_job.shutdown)
+        await run_in_threadpool(analysis_jobs.shutdown)
         await run_in_threadpool(ai_jobs.shutdown)
         await run_in_threadpool(cut_job.shutdown)
         await run_in_threadpool(custom_jobs.shutdown)
@@ -380,6 +485,9 @@ def create_app(
     app.state.custom_jobs = custom_jobs
     app.state.ai_engine = ai_engine
     app.state.ai_jobs = ai_jobs
+    app.state.analyzer = analyzer
+    app.state.analysis_jobs = analysis_jobs
+    app.state.preview_job = preview_job
 
     def _ensure_no_job() -> None:
         if index_jobs.is_running:
@@ -410,7 +518,7 @@ def create_app(
         from findex import gpu_runtime
 
         def _stop_jobs() -> None:
-            for job in (ai_jobs, custom_jobs, index_jobs):
+            for job in (analysis_jobs, ai_jobs, custom_jobs, index_jobs):
                 try:
                     job.shutdown()
                 except Exception:
@@ -466,6 +574,7 @@ def create_app(
                 "vram_budget_gb": cfg.vram_budget_gb,
             },
             "sources": _sources_payload(),
+            "analysis": analysis_jobs.status(),
             "config": {
                 "archive_root": cfg.archive_root,
                 "archive_volume_label": cfg.archive_volume_label,
@@ -563,6 +672,7 @@ def create_app(
         if index_jobs.is_running or custom_jobs.is_running:
             raise HTTPException(status_code=409, detail="Právě běží indexace nebo hledání předmětů — počkejte na dokončení.")
         ai_jobs.yield_gpu()
+        analysis_jobs.yield_gpu()
         cfg.remove_source(source_id)
         _sources_changed()
         deleted = 0
@@ -808,8 +918,6 @@ def create_app(
 
     # --- Snímky, storyboardy a náhled střihu („jak to vypadá“ — UI i MCP pro AI agenty) ---
 
-    preview_lock = threading.Lock()
-
     def _media_row_or_404(media_id: int) -> Dict[str, Any]:
         row = db._get_conn().execute(
             "SELECT id, media_type, rel_path, source_id, thumb_rel_path, duration_sec, filename "
@@ -890,22 +998,42 @@ def create_app(
             raise HTTPException(status_code=400, detail="Projekt je prázdný.")
         return _jpeg(storyboard.project_storyboard(cfg, db, proj, per_clip=per_clip, tile_w=w, precise=precise))
 
+    def _project_srt(proj: Dict[str, Any]) -> str:
+        return subs_mod.to_srt(subs_mod.project_cues(db, proj))
+
     @app.post("/api/projects/{project_id}/preview")
-    def api_project_preview(project_id: int, height: int = Query(default=360, ge=144, le=1080)) -> Dict[str, Any]:
+    def api_project_preview(
+        project_id: int,
+        height: int = Query(default=360, ge=144, le=1080),
+        subtitles: bool = Query(default=False, description="Titulky z přepisu řeči"),
+        music: bool = Query(default=True, description="Přimíchat hudbu projektu"),
+        wait: bool = Query(default=True, description="Počkat na dokončení (jinak běží na pozadí)"),
+    ) -> Dict[str, Any]:
         """Vyrenderuje náhledové MP4 celého střihu (nízké rozlišení) do data/exports/previews."""
         proj = _project_or_404(project_id)
-        if not preview_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="Jiný náhled se právě renderuje, zkuste to za chvíli.")
+        if not proj["items"]:
+            raise HTTPException(status_code=400, detail="Projekt je prázdný.")
+        srt = _project_srt(proj) if subtitles else None
         try:
-            result = storyboard.render_preview(cfg, proj, storyboard.preview_path(cfg, proj), height=height)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            preview_job.start(proj, height=height, subtitles=srt or None, music=music)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
-        finally:
-            preview_lock.release()
-        result["url"] = f"/api/projects/{project_id}/preview.mp4"
-        return result
+        if not wait:
+            return preview_job.status()
+        st = preview_job.wait()
+        if st.get("stage") == "error":
+            raise HTTPException(status_code=409, detail=st.get("error") or "Náhled selhal.")
+        if st.get("stage") == "stopped":
+            raise HTTPException(status_code=409, detail="Náhled byl zastaven.")
+        return st.get("result") or {}
+
+    @app.get("/api/preview/status")
+    def api_preview_status() -> Dict[str, Any]:
+        return preview_job.status()
+
+    @app.post("/api/preview/stop")
+    def api_preview_stop() -> Dict[str, Any]:
+        return preview_job.stop()
 
     @app.get("/api/projects/{project_id}/preview.mp4")
     def api_project_preview_file(project_id: int) -> FileResponse:
@@ -921,13 +1049,342 @@ def create_app(
         proj = _project_or_404(project_id)
         if not proj["items"]:
             raise HTTPException(status_code=400, detail="Projekt je prázdný.")
-        if fmt not in ("xml", "csv"):
-            raise HTTPException(status_code=400, detail="Formát musí být xml nebo csv.")
-        content = build_xmeml(proj, cfg) if fmt == "xml" else build_csv(proj, cfg)
+        if fmt not in ("xml", "csv", "srt", "vtt"):
+            raise HTTPException(status_code=400, detail="Formát musí být xml, csv, srt nebo vtt.")
+        cues = subs_mod.project_cues(db, proj)
+        if fmt in ("srt", "vtt") and not cues:
+            raise HTTPException(status_code=400, detail="V záběrech projektu není přepsaná řeč — titulky nejsou z čeho udělat.")
+        content = {"xml": lambda: build_xmeml(proj, cfg), "csv": lambda: build_csv(proj, cfg),
+                   "srt": lambda: subs_mod.to_srt(cues), "vtt": lambda: subs_mod.to_vtt(cues)}[fmt]()
         out = cfg.data_path / "exports" / f"{safe_filename(proj['name'], 60)}.{fmt}"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(content, encoding="utf-8")
-        return {"path": str(out), "format": fmt, "items": len(proj["items"])}
+        res: Dict[str, Any] = {"path": str(out), "format": fmt, "items": len(proj["items"]), "subtitles": len(cues)}
+        if fmt == "xml" and cues:
+            # Titulky vedle XML — v Premiere / DaVinci: Import → titulky (SRT) na stopu nad videem
+            srt = out.with_suffix(".srt")
+            srt.write_text(subs_mod.to_srt(cues), encoding="utf-8")
+            res["srt_path"] = str(srt)
+        return res
+
+    @app.get("/api/projects/{project_id}/subtitles.{fmt}")
+    def api_project_subtitles(project_id: int, fmt: str, download: bool = Query(default=False)) -> Response:
+        proj = _project_or_404(project_id)
+        if fmt not in ("srt", "vtt"):
+            raise HTTPException(status_code=404, detail="Formát titulků je srt nebo vtt.")
+        cues = subs_mod.project_cues(db, proj)
+        content = subs_mod.to_srt(cues) if fmt == "srt" else subs_mod.to_vtt(cues)
+        if download:
+            return _download(content, f"{safe_filename(proj['name'])}.{fmt}", "text/plain; charset=utf-8")
+        return Response(content=content, media_type="text/vtt; charset=utf-8" if fmt == "vtt" else "text/plain; charset=utf-8",
+                        headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/projects/{project_id}/subtitles")
+    def api_project_subtitle_cues(project_id: int) -> Dict[str, Any]:
+        cues = subs_mod.project_cues(db, _project_or_404(project_id))
+        return {"cues": cues, "summary": subs_mod.summary(cues)}
+
+    # --- Hudba a střih do rytmu ---
+
+    def _music_dir() -> Path:
+        d = cfg.data_path / "music"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _analyze_music_file(path: Path) -> Dict[str, Any]:
+        try:
+            y = music_mod.load_music(str(path))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return music_mod.analyze_music(y)
+
+    def _music_payload(project_id: int) -> Dict[str, Any]:
+        proj = _project_or_404(project_id)
+        mus = proj.get("music")
+        if mus and mus.get("analysis"):
+            an = mus["analysis"]
+            mus = {**mus, "tempo": an.get("tempo"), "duration": an.get("duration"),
+                   "beats_on_timeline": music_mod.beats_in_range(an, float(mus.get("offset_sec") or 0.0),
+                                                                 float(proj.get("total_sec") or 0.0))}
+        return {"project": proj, "music": mus}
+
+    def _set_music(project_id: int, path: Path, payload: Optional[MusicRequest] = None) -> Dict[str, Any]:
+        analysis = _analyze_music_file(path)
+        offset = payload.offset_sec if payload and payload.offset_sec is not None else music_mod.suggest_offset(analysis)
+        mode = payload.audio_mode if payload and payload.audio_mode in ("music", "mix", "original") else None
+        db.set_project_music(project_id, str(path), analysis, offset_sec=offset,
+                             volume=payload.volume if payload else None, audio_mode=mode or "music")
+        return _music_payload(project_id)
+
+    @app.post("/api/projects/{project_id}/music")
+    def api_project_music_set(project_id: int, payload: MusicRequest) -> Dict[str, Any]:
+        """Nastaví hudbu podle cesty na disku a najde v ní tempo a beaty."""
+        _project_or_404(project_id)
+        if payload.path:
+            path = Path(payload.path.strip().strip('"'))
+            if not path.is_file():
+                raise HTTPException(status_code=404, detail="Soubor s hudbou nebyl nalezen.")
+            return _set_music(project_id, path, payload)
+        mode = payload.audio_mode if payload.audio_mode in ("music", "mix", "original") else None
+        if payload.audio_mode is not None and mode is None:
+            raise HTTPException(status_code=400, detail="Režim zvuku je music, mix nebo original.")
+        proj = _project_or_404(project_id)
+        if not proj.get("music"):
+            raise HTTPException(status_code=400, detail="Projekt zatím nemá hudbu — nejdřív ji vyberte.")
+        db.set_project_music(project_id, proj["music"]["path"], None, offset_sec=payload.offset_sec,
+                             volume=payload.volume, audio_mode=mode)
+        return _music_payload(project_id)
+
+    @app.post("/api/projects/{project_id}/music/upload")
+    async def api_project_music_upload(project_id: int, file: UploadFile = File(...)) -> Dict[str, Any]:
+        """Nahraje hudbu z prohlížeče (uloží se do data/music) a najde v ní beaty."""
+        _project_or_404(project_id)
+        name = safe_filename(Path(file.filename or "hudba").stem, 60) + (Path(file.filename or "").suffix.lower() or ".mp3")
+        dest = _music_dir() / f"{project_id:03d}_{name}"
+        with dest.open("wb") as fh:
+            while True:
+                chunk = await file.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        return await run_in_threadpool(_set_music, project_id, dest, None)
+
+    @app.delete("/api/projects/{project_id}/music")
+    def api_project_music_delete(project_id: int) -> Dict[str, Any]:
+        if not db.set_project_music(project_id, None):
+            raise HTTPException(status_code=404, detail="Projekt nebyl nalezen.")
+        return _music_payload(project_id)
+
+    @app.get("/api/projects/{project_id}/music")
+    def api_project_music(project_id: int) -> Dict[str, Any]:
+        return _music_payload(project_id)
+
+    @app.get("/api/projects/{project_id}/music/file")
+    def api_project_music_file(project_id: int) -> FileResponse:
+        mus = _project_or_404(project_id).get("music")
+        if not mus or not Path(mus["path"]).is_file():
+            raise HTTPException(status_code=404, detail="Hudba nebyla nalezena.")
+        mime, _ = mimetypes.guess_type(mus["path"])
+        return FileResponse(mus["path"], media_type=mime or "audio/mpeg")
+
+    @app.post("/api/projects/{project_id}/fit-to-beats")
+    def api_project_fit_beats(project_id: int, payload: FitBeatsRequest) -> Dict[str, Any]:
+        """Upraví délky záběrů tak, aby každý střih padl na beat (nebo začátek taktu) hudby."""
+        proj = _project_or_404(project_id)
+        mus = proj.get("music")
+        if not mus or not mus.get("analysis"):
+            raise HTTPException(status_code=400, detail="Projekt nemá hudbu — nejdřív ji vyberte.")
+        if not proj["items"]:
+            raise HTTPException(status_code=400, detail="Projekt je prázdný.")
+        try:
+            times, summary = music_mod.fit_clips_to_beats(
+                proj["items"], mus["analysis"], float(mus.get("offset_sec") or 0.0),
+                beats_per_clip=payload.beats_per_clip, unit="bars" if payload.unit == "bars" else "beats",
+                min_clip_sec=payload.min_clip_sec,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        db.set_clip_times(project_id, times, "Střih do hudby")
+        out = _music_payload(project_id)
+        out["fit"] = summary
+        return out
+
+    # --- Historie úprav (Ctrl+Z / Ctrl+Y) ---
+
+    @app.post("/api/projects/{project_id}/undo")
+    def api_project_undo(project_id: int) -> Dict[str, Any]:
+        _project_or_404(project_id)
+        label = db.undo_clip_project(project_id)
+        if label is None:
+            raise HTTPException(status_code=409, detail="Není co vrátit.")
+        return {"undone": label, "project": _project_or_404(project_id)}
+
+    @app.post("/api/projects/{project_id}/redo")
+    def api_project_redo(project_id: int) -> Dict[str, Any]:
+        _project_or_404(project_id)
+        label = db.redo_clip_project(project_id)
+        if label is None:
+            raise HTTPException(status_code=409, detail="Není co zopakovat.")
+        return {"redone": label, "project": _project_or_404(project_id)}
+
+    # --- Analýza záběrů: kvalita, nejlepší momenty, zvuky, popisy pro agenta ---
+
+    @app.get("/api/analysis/status")
+    def api_analysis_status() -> Dict[str, Any]:
+        st = analysis_jobs.status()
+        st["enabled"] = {"analysis": bool(cfg.enable_shot_analysis), "audio": bool(cfg.enable_audio_tags)}
+        st["audio_model"] = analyzer.audio_model_name
+        st["flags"] = flag_counts(db)
+        return st
+
+    @app.post("/api/analysis/start")
+    def api_analysis_start() -> Dict[str, Any]:
+        db.set_meta("analysis_paused", "0")
+        try:
+            return analysis_jobs.start(user=True)
+        except JobBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.post("/api/analysis/stop")
+    def api_analysis_stop() -> Dict[str, Any]:
+        db.set_meta("analysis_paused", "1")
+        return analysis_jobs.stop(user=True)
+
+    @app.get("/api/analysis/vocabulary")
+    def api_analysis_vocabulary() -> Dict[str, Any]:
+        return {"sounds": [cs for cs, _en in SOUND_LABELS if cs != "ticho"], "shot_types": [cs for cs, _en in SHOT_TYPES]}
+
+    @app.get("/api/media/{media_id}/analysis")
+    def api_media_analysis(
+        media_id: int,
+        in_sec: Optional[float] = Query(default=None, ge=0),
+        out_sec: Optional[float] = Query(default=None, ge=0),
+        seconds: bool = Query(default=False, description="Přidat hodnoty po sekundách (graf)"),
+    ) -> Dict[str, Any]:
+        _media_row_or_404(media_id)
+        out: Dict[str, Any] = {"media_id": media_id, "analysis": analyzer.media_analysis(media_id)}
+        if in_sec is not None:
+            out["range"] = analyzer.range_quality(media_id, in_sec, out_sec if out_sec is not None else in_sec + 1)
+        if seconds:
+            out["seconds"] = analyzer.seconds(media_id, in_sec, out_sec)
+        return out
+
+    @app.post("/api/media/{media_id}/analyze")
+    def api_media_analyze(media_id: int) -> Dict[str, Any]:
+        """Analyzovat hned teď (otevřené video)."""
+        _media_row_or_404(media_id)
+        if index_jobs.is_running:
+            raise HTTPException(status_code=409, detail="Právě běží indexace — analýza se doplní potom.")
+        try:
+            res = analyzer.process_media(media_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
+        if res.get("skipped"):
+            raise HTTPException(status_code=503, detail=f"Nejde analyzovat: {res['skipped']}.")
+        return {"result": res, "analysis": analyzer.media_analysis(media_id)}
+
+    @app.get("/api/media/{media_id}/highlights")
+    def api_media_highlights(
+        media_id: int,
+        length: float = Query(default=4.0, ge=1.0, le=60.0),
+        count: int = Query(default=5, ge=1, le=20),
+    ) -> Dict[str, Any]:
+        """Nejlepší momenty videa (ostré, stabilní, kde se něco děje / je slyšet / jsou lidé)."""
+        media = _media_row_or_404(media_id)
+        if media["media_type"] != "video":
+            raise HTTPException(status_code=400, detail="Nejlepší momenty jsou jen u videí.")
+        hl = analyzer.highlights(media_id, length=length, count=count)
+        return {"media_id": media_id, "highlights": hl, "analyzed": analyzer.media_analysis(media_id) is not None}
+
+    @app.post("/api/shots/describe")
+    def api_shots_describe(payload: DescribeRequest) -> Dict[str, Any]:
+        """Popis záběrů pro agenta v jednom volání (typ, kvalita, děj, kdo/co, řeč, zvuky, nejlepší moment)."""
+        refs: List[Dict[str, Any]] = [r.model_dump() for r in payload.shots]
+        if payload.project_id is not None:
+            proj = _project_or_404(payload.project_id)
+            refs += [{"media_id": it["media_id"], "in_sec": it["in_sec"], "out_sec": it["out_sec"], "item_id": it["id"],
+                      "position": n} for n, it in enumerate(proj["items"], start=1)]
+        if not refs:
+            raise HTTPException(status_code=400, detail="Žádné záběry k popsání.")
+        out = []
+        for ref in refs[:60]:
+            try:
+                d = describe_shot(db, analyzer, int(ref["media_id"]), ref.get("in_sec"), ref.get("out_sec"))
+            except KeyError:
+                d = {"media_id": ref["media_id"], "error": "Médium nebylo nalezeno."}
+            for k in ("item_id", "position"):
+                if k in ref:
+                    d[k] = ref[k]
+            out.append(d)
+        return {"shots": out, "truncated": len(refs) > 60}
+
+    # --- Akce (výlety, oslavy…) ---
+
+    @app.get("/api/events")
+    def api_events(q: str = Query(default=""), limit: int = Query(default=500, ge=1, le=5000)) -> Dict[str, Any]:
+        return {"events": events_mod.list_events(db, q, limit)}
+
+    @app.post("/api/events/rebuild")
+    def api_events_rebuild() -> Dict[str, Any]:
+        res = events_mod.rebuild_events(db, cfg.event_gap_hours, cfg.event_max_km)
+        return {**res, "events": events_mod.list_events(db)}
+
+    @app.get("/api/events/{event_id}")
+    def api_event(event_id: int) -> Dict[str, Any]:
+        ev = events_mod.get_event(db, event_id)
+        if not ev:
+            raise HTTPException(status_code=404, detail="Akce nebyla nalezena.")
+        return {"event": ev}
+
+    @app.patch("/api/events/{event_id}")
+    def api_event_rename(event_id: int, payload: EventRename) -> Dict[str, Any]:
+        if not events_mod.rename_event(db, event_id, payload.name):
+            raise HTTPException(status_code=404, detail="Akce nebyla nalezena.")
+        return {"event": events_mod.get_event(db, event_id)}
+
+    # --- Kolekce (oblíbené, B-roll…) a uložená hledání ---
+
+    def _collection_or_404(cid: int) -> Dict[str, Any]:
+        col = db.get_collection(cid)
+        if not col:
+            raise HTTPException(status_code=404, detail="Kolekce nebyla nalezena.")
+        return col
+
+    @app.get("/api/collections")
+    def api_collections() -> Dict[str, Any]:
+        return {"collections": db.list_collections()}
+
+    @app.post("/api/collections")
+    def api_collection_create(payload: CollectionCreate) -> Dict[str, Any]:
+        cid = db.create_collection(payload.name.strip(), payload.note)
+        return {"collection": _collection_or_404(cid), "collections": db.list_collections()}
+
+    @app.get("/api/collections/{collection_id}")
+    def api_collection(collection_id: int) -> Dict[str, Any]:
+        return {"collection": _collection_or_404(collection_id)}
+
+    @app.patch("/api/collections/{collection_id}")
+    def api_collection_update(collection_id: int, payload: CollectionUpdate) -> Dict[str, Any]:
+        col = _collection_or_404(collection_id)
+        db.rename_collection(collection_id, (payload.name or col["name"]).strip(),
+                             payload.note if payload.note is not None else None)
+        return {"collection": _collection_or_404(collection_id)}
+
+    @app.delete("/api/collections/{collection_id}")
+    def api_collection_delete(collection_id: int) -> Dict[str, Any]:
+        if not db.delete_collection(collection_id):
+            raise HTTPException(status_code=404, detail="Kolekce nebyla nalezena.")
+        return {"collections": db.list_collections()}
+
+    @app.post("/api/collections/{collection_id}/items")
+    def api_collection_add(collection_id: int, payload: CollectionItemsAdd) -> Dict[str, Any]:
+        try:
+            added = db.add_collection_items(collection_id, [it.model_dump() for it in payload.items])
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Kolekce nebyla nalezena.")
+        return {"added": added, "collection": _collection_or_404(collection_id)}
+
+    @app.delete("/api/collection-items/{item_id}")
+    def api_collection_item_delete(item_id: int) -> Dict[str, Any]:
+        if not db.delete_collection_item(item_id):
+            raise HTTPException(status_code=404, detail="Položka nebyla nalezena.")
+        return {"ok": True}
+
+    @app.get("/api/saved-searches")
+    def api_saved_searches() -> Dict[str, Any]:
+        return {"searches": db.list_saved_searches()}
+
+    @app.post("/api/saved-searches")
+    def api_saved_search_create(payload: SavedSearchCreate) -> Dict[str, Any]:
+        params = {k: v for k, v in payload.params.items() if v not in (None, "", [], False)}
+        sid = db.save_search(payload.name.strip(), params)
+        return {"id": sid, "searches": db.list_saved_searches()}
+
+    @app.delete("/api/saved-searches/{search_id}")
+    def api_saved_search_delete(search_id: int) -> Dict[str, Any]:
+        if not db.delete_saved_search(search_id):
+            raise HTTPException(status_code=404, detail="Uložené hledání nebylo nalezeno.")
+        return {"searches": db.list_saved_searches()}
 
     @app.post("/api/index/stop")
     def api_index_stop() -> Dict[str, Any]:
@@ -1074,6 +1531,11 @@ def create_app(
         orientation: Optional[str] = Query(default=None),
         min_resolution: Optional[int] = Query(default=None, ge=0),
         min_fps: Optional[float] = Query(default=None, ge=0),
+        usable_only: bool = Query(default=False, description="Skrýt rozmazané / roztřesené záběry"),
+        sound: str = Query(default="", description="Jen videa s tímto zvukem (potlesk, motor, smích…)"),
+        shot_type: Optional[str] = Query(default=None, description="detail | blízký záběr | polocelek | celek | letecký (dron)"),
+        event_id: Optional[int] = Query(default=None),
+        collection_id: Optional[int] = Query(default=None),
     ) -> Dict[str, Any]:
         obj_list = [o.strip() for o in (objects or "").split(",") if o.strip()]
         pid_list: List[int] = []
@@ -1108,6 +1570,11 @@ def create_app(
             orientation=orientation or None,
             min_resolution=min_resolution or None,
             min_fps=min_fps or None,
+            usable_only=usable_only,
+            sound=sound or "",
+            shot_type=shot_type or None,
+            event_id=event_id,
+            collection_id=collection_id,
         )
         return search_engine.search(sq)
 
@@ -1156,6 +1623,9 @@ def create_app(
         custom_object_ids: Optional[str] = Query(default=None),
         source_ids: Optional[str] = Query(default=None),
         folder: Optional[str] = Query(default=None),
+        usable_only: bool = Query(default=False),
+        event_id: Optional[int] = Query(default=None),
+        collection_id: Optional[int] = Query(default=None),
     ) -> Dict[str, Any]:
         """Všechna místa, kde vznikly fotky/videa odpovídající filtrům galerie."""
         sq = SearchQuery(
@@ -1173,6 +1643,9 @@ def create_app(
             custom_object_ids=[int(x) for x in (custom_object_ids or "").split(",") if x.strip().isdigit()],
             source_ids=_ids(source_ids),
             folder=folder or None,
+            usable_only=usable_only,
+            event_id=event_id,
+            collection_id=collection_id,
         )
         return search_engine.map_points(sq)
 
@@ -1186,6 +1659,10 @@ def create_app(
         detail["abs_path"] = str(abs_path) if abs_path is not None else None
         detail.update(custom_engine.media_annotations(media_id))
         detail["ai"] = ai_engine.media_ai(media_id)
+        detail["analysis"] = analyzer.media_analysis(media_id)
+        detail["collections"] = db.collections_of_media(media_id)
+        ev = db._get_conn().execute("SELECT event_id FROM event_media WHERE media_id = ?", (media_id,)).fetchone()
+        detail["event"] = events_mod.get_event(db, int(ev["event_id"])) if ev else None
         return detail
 
     @app.post("/api/media/{media_id}/describe")

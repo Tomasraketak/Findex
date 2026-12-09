@@ -23,7 +23,7 @@ import queue
 import signal
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -129,6 +129,108 @@ class PreparedPhoto:
     error: Optional[str] = None
 
 
+def _thumb_and_sharpness(
+    im: Image.Image, thumbs_dir: Path, key_seed: str, max_size: int, quality: int
+) -> Tuple[str, float]:
+    rel = save_webp_thumbnail(im, thumbs_dir=thumbs_dir, key_seed=key_seed, max_size=max_size, quality=quality)
+    return rel, compute_frame_sharpness_score(im)
+
+
+class _VideoDecode:
+    """
+    Metadata + dekódování 1 FPS snímků jednoho videa ve vlastním vlákně.
+
+    Indexer spouští dekódování dalšího videa ve chvíli, kdy je aktuální video celé přečtené
+    (zbývá jen GPU práce nad frontou a zápis) — disk tak nečte dva soubory naráz, ale grafika
+    mezi videi nečeká na otevření souboru a první snímky.
+    """
+
+    def __init__(
+        self,
+        indexer: "ArchiveIndexer",
+        cand: ScanCandidate,
+        qsize: int,
+        on_decoded: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self.indexer = indexer
+        self.cand = cand
+        self.queue: "queue.Queue[Any]" = queue.Queue(maxsize=qsize)
+        self.stop = threading.Event()
+        self.meta_ready = threading.Event()
+        self.meta: Optional[Dict[str, Any]] = None
+        self.error: List[BaseException] = []
+        self._on_decoded = on_decoded
+        self.thread = threading.Thread(target=self._run, name=f"findex-vdec-{cand.filename[:18]}", daemon=True)
+        self.thread.start()
+
+    def _stopped(self) -> bool:
+        return self.stop.is_set() or self.indexer.stop_event.is_set()
+
+    def _run(self) -> None:
+        ix = self.indexer
+        try:
+            self.meta = extract_video_metadata(
+                self.cand.abs_path, filename=self.cand.filename, mtime=self.cand.mtime, geocoder=ix.geocoder
+            )
+        except BaseException as exc:  # noqa: BLE001
+            self.error.append(exc)
+            self.meta_ready.set()
+            self._finish()
+            return
+        self.meta_ready.set()
+        gen = iter_video_frames_1fps(
+            self.cand.abs_path,
+            src_width=self.meta.get("width"),
+            src_height=self.meta.get("height"),
+            config=ix.config,
+        )
+        try:
+            for ts, frame_img in gen:
+                if self._stopped():
+                    break
+                while not self._stopped():
+                    try:
+                        self.queue.put((ts, frame_img), timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:  # noqa: BLE001
+            self.error.append(exc)
+        finally:
+            try:
+                gen.close()
+            except Exception:
+                pass
+            self._finish()
+
+    def _finish(self) -> None:
+        cb, self._on_decoded = self._on_decoded, None
+        if cb is not None and not self._stopped():
+            try:
+                cb()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Předčítání dalšího videa selhalo: %s", exc)
+        _put_sentinel(self.queue, self.stop)
+
+    def wait_meta(self) -> Optional[Dict[str, Any]]:
+        while not self.meta_ready.wait(0.2):
+            if self.indexer.stop_event.is_set():
+                return None
+        if self.meta is None and self.error:
+            raise self.error[0]
+        return self.meta
+
+    def close(self) -> None:
+        self.stop.set()
+        # uvolnit frontu, ať se dekodér neblokuje na put()
+        try:
+            while True:
+                self.queue.get_nowait()
+        except queue.Empty:
+            pass
+        self.thread.join(timeout=10)
+
+
 class ArchiveIndexer:
     """Inkrementální, přerušitelný indexer fotek a videí optimalizovaný pro externí USB HDD."""
 
@@ -156,6 +258,11 @@ class ArchiveIndexer:
         self.faces = FaceEngine(config, mock_ai=mock_ai)
         self.stop_event = threading.Event()
         self._error_log_lock = threading.Lock()
+        # Náhledy (WebP), ostrost a OCR klíčových snímků běží na CPU jádrech mimo GPU vlákno,
+        # takže grafika nečeká, než se uloží obrázek nebo přečte text.
+        self._cpu_workers = max(2, min(int(config.cpu_workers or 8), os.cpu_count() or 4))
+        self._cpu_pool: Optional[ThreadPoolExecutor] = None
+        self._cpu_slots = threading.BoundedSemaphore(self._cpu_workers * 4)
         self.relinked = 0
         self.db.set_source_aliases(config.get_sources())
 
@@ -666,10 +773,35 @@ class ArchiveIndexer:
 
         return {"indexed": indexed_ok, "errors": indexed_err}
 
+    def _cpu_submit(self, fn: Callable[..., Any], *args: Any) -> "Future[Any]":
+        """Pošle CPU práci do sdíleného poolu (omezený počet rozpracovaných úloh = omezená RAM)."""
+        if self._cpu_pool is None:
+            self._cpu_pool = ThreadPoolExecutor(max_workers=self._cpu_workers, thread_name_prefix="findex-cpu")
+        self._cpu_slots.acquire()
+        try:
+            fut = self._cpu_pool.submit(fn, *args)
+        except BaseException:
+            self._cpu_slots.release()
+            raise
+        fut.add_done_callback(lambda _f: self._cpu_slots.release())
+        return fut
+
+    def _shutdown_cpu_pool(self) -> None:
+        pool, self._cpu_pool = self._cpu_pool, None
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    def _start_video_decode(
+        self, cand: ScanCandidate, on_decoded: Optional[Callable[[], None]] = None
+    ) -> "_VideoDecode":
+        qsize = max(64, max(4, int(self.config.siglip_batch_size or 64)) * 2)
+        return _VideoDecode(self, cand, qsize, on_decoded)
+
     def _index_single_video(
         self,
         cand: ScanCandidate,
         frame_pbar: Optional[tqdm] = None,
+        decode: Optional["_VideoDecode"] = None,
     ) -> Tuple[bool, int, Optional[str]]:
         """
         Zaindexuje jedno video sekvenčně přesně na 1 FPS:
@@ -678,10 +810,12 @@ class ArchiveIndexer:
         - Volitelné RapidOCR na klíčových snímcích při změně scény.
         - Atomický zápis celého videa do SQLite a float16 vektorů.
         """
+        if decode is None:
+            decode = self._start_video_decode(cand)
         try:
-            meta = extract_video_metadata(
-                cand.abs_path, filename=cand.filename, mtime=cand.mtime, geocoder=self.geocoder
-            )
+            meta = decode.wait_meta()
+            if meta is None:  # zastaveno
+                return False, 0, None
 
             cand_duration = float(meta.get("duration_sec") or 0.0)
             frame_records: List[Dict[str, Any]] = []
@@ -696,11 +830,11 @@ class ArchiveIndexer:
 
             best_cover_thumb: Optional[str] = None
             best_cover_score: float = -1.0
-            video_ocr_lines: List[str] = []
+            video_ocr_lines: List[Any] = []  # Future[str] v pořadí klíčových snímků
+            keyframe_jobs: List[Any] = []  # Future[(thumb_rel, sharpness)]
 
             def flush_frame_chunk() -> None:
                 nonlocal last_rep_vec, last_rep_thumb, last_rep_local_idx
-                nonlocal best_cover_thumb, best_cover_score
                 if not buf_imgs:
                     return
 
@@ -733,33 +867,30 @@ class ArchiveIndexer:
                         rep_local_idx = last_rep_local_idx
                         frame_records[last_rep_local_idx]["end_timestamp_sec"] = ts
                     else:
-                        thumb_rel = save_webp_thumbnail(
+                        # Náhled + ostrost (pro titulní snímek) na CPU jádrech; cesta k náhledu
+                        # je daná klíčem, výsledek se vyzvedne před zápisem do databáze.
+                        thumb_rel = self._cpu_submit(
+                            _thumb_and_sharpness,
                             im,
-                            thumbs_dir=self.config.thumbs_dir,
-                            key_seed=f"vframe:{cand.key}:{ts:.3f}:{cand.mtime}",
-                            max_size=self.config.thumb_max_size,
-                            quality=self.config.thumb_quality,
+                            self.config.thumbs_dir,
+                            f"vframe:{cand.key}:{ts:.3f}:{cand.mtime}",
+                            self.config.thumb_max_size,
+                            self.config.thumb_quality,
                         )
                         rep_local_idx = len(frame_records)
                         last_rep_vec = cur_vec
                         last_rep_thumb = thumb_rel
                         last_rep_local_idx = rep_local_idx
+                        keyframe_jobs.append(thumb_rel)
 
-                        # Titulní náhled videa: vybrat ostrý ne-černý snímek
-                        sharp = compute_frame_sharpness_score(im)
-                        if sharp > best_cover_score:
-                            best_cover_score = sharp
-                            best_cover_thumb = thumb_rel
-
-                        # OCR na klíčových snímcích při změně scény
+                        # OCR na klíčových snímcích při změně scény (pool instancí, souběžně)
                         if (
                             self.ocr is not None
                             and self.config.enable_ocr
                             and self.config.enable_video_keyframe_ocr
                         ):
-                            frame_ocr = self.ocr.extract_text(im)
-                            if frame_ocr:
-                                video_ocr_lines.append(frame_ocr)
+                            frame_ocr = self._cpu_submit(self.ocr.extract_text, im)
+                            video_ocr_lines.append(frame_ocr)
 
                     # Detekce obličejů na každém 1FPS snímku
                     frame_faces: List[Dict[str, Any]] = []
@@ -808,50 +939,15 @@ class ArchiveIndexer:
                 buf_ts.clear()
                 buf_imgs.clear()
 
-            # Dekódovat 1 FPS snímky v produkčním vlákně souběžně s GPU inferencí
-            frame_q: queue.Queue[Any] = queue.Queue(maxsize=max(64, gpu_batch_n * 2))
-            decode_stop = threading.Event()
-            decode_error: List[BaseException] = []
-
-            def _decode_frames_worker() -> None:
-                gen = iter_video_frames_1fps(
-                    cand.abs_path,
-                    src_width=meta.get("width"),
-                    src_height=meta.get("height"),
-                    config=self.config,
-                )
-                try:
-                    for ts, frame_img in gen:
-                        if decode_stop.is_set() or self.stop_event.is_set():
-                            break
-                        while not decode_stop.is_set() and not self.stop_event.is_set():
-                            try:
-                                frame_q.put((ts, frame_img), timeout=0.2)
-                                break
-                            except queue.Full:
-                                continue
-                except BaseException as exc:
-                    decode_error.append(exc)
-                finally:
-                    try:
-                        gen.close()
-                    except Exception:
-                        pass
-                    _put_sentinel(frame_q, decode_stop)
-
-            t_dec = threading.Thread(
-                target=_decode_frames_worker,
-                name=f"findex-vdec-{cand.filename[:18]}",
-                daemon=True,
-            )
-            t_dec.start()
+            # 1 FPS snímky dekóduje vlákno _VideoDecode souběžně s GPU inferencí
+            frame_q = decode.queue
             target_chunk_n = min(gpu_batch_n, 16)
             try:
                 while not self.stop_event.is_set():
                     try:
                         item = frame_q.get(timeout=0.2)
                     except queue.Empty:
-                        if not t_dec.is_alive() and frame_q.empty():
+                        if not decode.thread.is_alive() and frame_q.empty():
                             break
                         continue
                     if item is _SENTINEL:
@@ -866,11 +962,23 @@ class ArchiveIndexer:
                 if buf_imgs and not self.stop_event.is_set():
                     flush_frame_chunk()
             finally:
-                decode_stop.set()
-                t_dec.join(timeout=10)
+                decode.close()
 
-            if decode_error and not self.stop_event.is_set():
-                raise decode_error[0]
+            if decode.error and not self.stop_event.is_set():
+                raise decode.error[0]
+
+            # Vyzvednout CPU výsledky (náhledy, ostrost, OCR) — pořadí jako dřív
+            for job in keyframe_jobs:
+                thumb_rel_done, sharp = job.result()
+                if sharp > best_cover_score:
+                    best_cover_score = sharp
+                    best_cover_thumb = thumb_rel_done
+            for fr in frame_records:
+                if isinstance(fr["thumb_rel_path"], Future):
+                    fr["thumb_rel_path"] = fr["thumb_rel_path"].result()[0]
+                if isinstance(fr["ocr_text"], Future):
+                    fr["ocr_text"] = fr["ocr_text"].result() or ""
+            video_ocr_lines = [x for x in (f.result() for f in video_ocr_lines) if x]
 
             if self.stop_event.is_set() and not frame_records:
                 return False, 0, None
@@ -934,6 +1042,7 @@ class ArchiveIndexer:
 
             return True, len(frame_records), None
         except Exception as exc:
+            decode.close()
             self._log_file_error(cand.rel_path, exc)
             with self.db.transaction() as conn:
                 self.db.upsert_media(
@@ -1050,8 +1159,21 @@ class ArchiveIndexer:
                     disable=not show_progress,
                     dynamic_ncols=True,
                 )
+                # Další video se začne číst, jakmile je to aktuální celé dekódované
+                prefetched: Dict[int, _VideoDecode] = {}
+                prefetch_lock = threading.Lock()
+
+                def _prefetch(i: int) -> Callable[[], None]:
+                    def start_next() -> None:
+                        if i >= len(videos) or self.stop_event.is_set():
+                            return
+                        with prefetch_lock:
+                            if i not in prefetched:
+                                prefetched[i] = self._start_video_decode(videos[i], on_decoded=_prefetch(i + 1))
+                    return start_next
+
                 try:
-                    for v_cand in videos:
+                    for v_i, v_cand in enumerate(videos):
                         if self.stop_event.is_set():
                             break
                         vid_pbar.set_description(f"Video: {v_cand.filename[:28]}")
@@ -1063,7 +1185,11 @@ class ArchiveIndexer:
                             "errors": photo_res["errors"] + videos_err,
                             "current": v_cand.rel_path,
                         })
-                        ok, n_frames, err = self._index_single_video(v_cand, frame_pbar=frame_pbar)
+                        with prefetch_lock:
+                            dec = prefetched.pop(v_i, None)
+                            if dec is None:
+                                dec = self._start_video_decode(v_cand, on_decoded=_prefetch(v_i + 1))
+                        ok, n_frames, err = self._index_single_video(v_cand, frame_pbar=frame_pbar, decode=dec)
                         if ok:
                             videos_ok += 1
                             total_video_frames += n_frames
@@ -1080,6 +1206,11 @@ class ArchiveIndexer:
                             "current": v_cand.rel_path,
                         })
                 finally:
+                    with prefetch_lock:
+                        leftovers = list(prefetched.values())
+                        prefetched.clear()
+                    for dec in leftovers:
+                        dec.close()
                     frame_pbar.close()
                     vid_pbar.close()
 
@@ -1100,6 +1231,7 @@ class ArchiveIndexer:
                 "elapsed_sec": elapsed,
             }
         finally:
+            self._shutdown_cpu_pool()
             if self.ocr is not None:
                 self.ocr.unload()
             self.faces.unload()
