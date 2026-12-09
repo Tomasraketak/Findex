@@ -33,8 +33,57 @@ def test_index_busts_cache_and_reports_build():
 
 def test_same_running_version_is_reused(monkeypatch):
     monkeypatch.setattr(cli, "_port_busy", lambda host, port: True)
-    monkeypatch.setattr(cli, "_http_json", lambda url, method="GET", timeout=3.0: {"stats": {}, "build": build_id()})
+    monkeypatch.setattr(
+        cli,
+        "_http_json",
+        lambda url, method="GET", timeout=3.0: {"stats": {}, "build": build_id(), "build_frozen": True},
+    )
     assert cli._replace_running_instance("127.0.0.1", 8765, "http://127.0.0.1:8765") == "same"
+
+
+def test_legacy_unfrozen_server_and_force_restart_are_replaced(monkeypatch):
+    busy = [True]
+    shutdowns = []
+
+    def fake_http(url, method="GET", timeout=3.0):
+        if method == "POST" and url.endswith("/api/shutdown"):
+            shutdowns.append(url)
+            busy[0] = False
+            return {"ok": True}
+        return {"stats": {}, "build": build_id()}  # starší server bez build_frozen
+
+    monkeypatch.setattr(cli, "_port_busy", lambda host, port: busy[0])
+    monkeypatch.setattr(cli, "_http_json", fake_http)
+    assert cli._replace_running_instance("127.0.0.1", 8765, "http://127.0.0.1:8765") == "free"
+    assert len(shutdowns) == 1
+
+    # force_restart=True musí ukončit i server s build_frozen=True
+    busy[0] = True
+
+    def fake_http_frozen(url, method="GET", timeout=3.0):
+        if method == "POST" and url.endswith("/api/shutdown"):
+            shutdowns.append(url)
+            busy[0] = False
+            return {"ok": True}
+        return {"stats": {}, "build": build_id(), "build_frozen": True}
+
+    monkeypatch.setattr(cli, "_http_json", fake_http_frozen)
+    assert cli._replace_running_instance("127.0.0.1", 8765, "http://127.0.0.1:8765", force_restart=True) == "free"
+    assert len(shutdowns) == 2
+
+
+def test_server_freezes_build_id_at_boot(monkeypatch):
+    from findex import server as srv
+
+    cur = ["aaaa111"]
+    monkeypatch.setattr(srv, "build_id", lambda: cur[0])
+    with tempfile.TemporaryDirectory() as t:
+        client = _client(Path(t))
+        assert client.get("/api/status").json()["build"] == "aaaa111"
+        assert client.get("/api/status").json()["build_frozen"] is True
+        # Po git pull se změní HEAD na disku, ale běžící server musí dál hlásit původní build
+        cur[0] = "bbbb222"
+        assert client.get("/api/status").json()["build"] == "aaaa111"
 
 
 def test_foreign_program_on_port_is_left_alone(monkeypatch):

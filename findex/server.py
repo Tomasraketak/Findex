@@ -601,13 +601,15 @@ def create_app(
     if STATIC_DIR.is_dir():
         app.mount("/static", _NoCacheStatic(directory=str(STATIC_DIR)), name="static")
 
+    boot_build = build_id()
+
     @app.get("/", include_in_schema=False)
     def serve_index() -> Response:
         index_html = STATIC_DIR / "index.html"
         if not index_html.is_file():
             raise HTTPException(status_code=404, detail="UI soubory (static/index.html) chybí.")
         # Verze v adresách app.js / styles.css — po aktualizaci se vždy načtou nové
-        ver = build_id()
+        ver = boot_build
         html = index_html.read_text(encoding="utf-8")
         html = html.replace('/static/styles.css"', f'/static/styles.css?v={ver}"')
         html = html.replace('/static/app.js"', f'/static/app.js?v={ver}"')
@@ -625,12 +627,12 @@ def create_app(
         def _stop_jobs() -> None:
             for job in (analysis_jobs, ai_jobs, custom_jobs, index_jobs):
                 try:
-                    job.shutdown()
+                    job.shutdown(timeout=4.0)
                 except Exception:
                     pass
 
-        gpu_runtime.exit_process_soon(before_exit=_stop_jobs, delay=0.3)
-        return {"ok": True, "build": build_id()}
+        gpu_runtime.exit_process_soon(before_exit=_stop_jobs, delay=0.2)
+        return {"ok": True, "build": boot_build}
 
     @app.get("/thumbs/{rel_path:path}", include_in_schema=False)
     def serve_thumbnail(rel_path: str) -> FileResponse:
@@ -664,7 +666,8 @@ def create_app(
         vram = get_gpu_vram_info()
         return {
             "version": __version__,
-            "build": build_id(),
+            "build": boot_build,
+            "build_frozen": True,
             "archive": archive.to_dict(),
             "stats": stats,
             "vectors": {

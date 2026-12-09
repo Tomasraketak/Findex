@@ -19,8 +19,8 @@ from findex.cli import main as cli_main
 
 def main() -> int:
     args = sys.argv[1:]
-    if not args:
-        return cli_main(["serve", "--open-browser"])
+    if not args or args[0].startswith("-"):
+        return cli_main(["serve", "--open-browser", *args])
     return cli_main(args)
 
 

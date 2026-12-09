@@ -173,7 +173,8 @@ def main() -> int:
     py_exec = _venv_python(APP_DIR)
     ensure_gpu_acceleration(py_exec, force=_DEPS_REINSTALLED)
 
-    cmd = [py_exec, app_py] + sys.argv[1:]
+    extra = ["--restart"] if (updated or _DEPS_REINSTALLED) and "--restart" not in sys.argv[1:] else []
+    cmd = [py_exec, app_py] + extra + sys.argv[1:]
     return subprocess.call(cmd, cwd=APP_DIR)
 
 

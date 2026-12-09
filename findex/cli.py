@@ -208,7 +208,7 @@ def _windows_pids_on_port(port: int) -> List[int]:
     return sorted(pids)
 
 
-def _replace_running_instance(host: str, port: int, url: str) -> str:
+def _replace_running_instance(host: str, port: int, url: str, force_restart: bool = False) -> str:
     """
     Když na portu už běží Findex (např. starší verze, jejíž okno zůstalo otevřené na pozadí),
     ukončí ho, aby se spustila aktuální verze. Vrací "free", "same" (běží stejná verze) nebo "foreign".
@@ -221,20 +221,28 @@ def _replace_running_instance(host: str, port: int, url: str) -> str:
     if not status or "stats" not in status:
         return "foreign"
     current = build_id()
-    if status.get("build") == current:
+    # Starší verze před build_frozen četly .git/HEAD za běhu a po git pull hlásily nový hash, i když běžely na starém kódu
+    if not force_restart and status.get("build") == current and status.get("build_frozen"):
         return "same"
-    print(f"[Findex] Na pozadí běží starší verze ({status.get('build') or status.get('version')}) — ukončuji ji…")
-    if _http_json(f"{url}/api/shutdown", method="POST") is None and sys.platform == "win32":
-        # Starší verze ještě neumí /api/shutdown → ukončit proces, který drží port
+    reason = "vyžádán restart po aktualizaci" if force_restart else f"starší verze ({status.get('build') or status.get('version')})"
+    print(f"[Findex] Na pozadí běží předchozí server ({reason}) — ukončuji ho…")
+    shutdown_resp = _http_json(f"{url}/api/shutdown", method="POST")
+    if shutdown_resp is not None:
+        for _ in range(40):
+            if not _port_busy(host, port):
+                return "free"
+            time.sleep(0.25)
+    # Pokud /api/shutdown neexistuje nebo se server zasekl na dlouhé úloze, ukončit proces držíci port
+    if sys.platform == "win32":
         import subprocess
 
         for pid in _windows_pids_on_port(port):
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=0x08000000)
-    for _ in range(40):
-        if not _port_busy(host, port):
-            return "free"
-        time.sleep(0.25)
-    return "foreign"
+        for _ in range(20):
+            if not _port_busy(host, port):
+                return "free"
+            time.sleep(0.25)
+    return "free" if not _port_busy(host, port) else "foreign"
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -246,7 +254,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     port = int(args.port or cfg.port)
     url = f"http://{host}:{port}"
 
-    state = _replace_running_instance(host, port, url)
+    state = _replace_running_instance(host, port, url, force_restart=bool(getattr(args, "restart", False)))
     if state == "same":
         print(f"[Findex] Findex už běží na {url} — jen otevírám prohlížeč.")
         if args.open_browser:
@@ -338,6 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--host", default=None, help="Host adresa (výchozí 127.0.0.1)")
     p_srv.add_argument("--port", type=int, default=None, help="Port (výchozí 8765)")
     p_srv.add_argument("--open-browser", action="store_true", help="Automaticky otevřít prohlížeč po startu")
+    p_srv.add_argument("--restart", action="store_true", help="Vynutit restart už běžící instance Findexu")
     p_srv.add_argument("--mock-ai", action="store_true", help="Použít testovací mock AI enkodér")
     p_srv.set_defaults(func=cmd_serve)
 
