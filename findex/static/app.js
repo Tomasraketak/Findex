@@ -954,6 +954,7 @@
     if (d.gps_lat != null && d.gps_lon != null) {
       addMetaRow("GPS", `${Number(d.gps_lat).toFixed(5)}, ${Number(d.gps_lon).toFixed(5)} · na mapě`, () => showOnMap(d.gps_lat, d.gps_lon));
     }
+    renderLightboxLocationRow(metaGrid, d);
 
     // EXIF pills
     const exif = d.exif || {};
@@ -1053,6 +1054,282 @@
     if (!vp) return;
     vp.currentTime = Math.max(0, sec);
     vp.play().catch(() => {});
+  }
+
+  // --- Poloha v detailu: odkud je, jak je přesná, ruční nastavení ---
+  const GEO_SOURCE_LABELS = {
+    exif: "ze souboru (GPS)",
+    sidecar: "z doprovodného souboru",
+    gopro: "z GPS telemetrie kamery",
+    manual: "zadaná ručně",
+    track: "odhad podle importované trasy",
+    nearby: "odhad podle fotek ze stejné doby",
+    area: "přibližně podle okolních fotek",
+  };
+  const GEO_FILE_SOURCES = new Set(["exif", "sidecar", "gopro"]);
+
+  function renderLightboxLocationRow(metaGrid, d) {
+    const hasGps = d.gps_lat != null && d.gps_lon != null;
+    const src = hasGps ? d.gps_source || "exif" : null;
+    const dt = document.createElement("dt");
+    dt.textContent = "Poloha";
+    const dd = document.createElement("dd");
+    const main = document.createElement("span");
+    if (hasGps) {
+      const acc = d.gps_accuracy_m ? ` · ${fmtAccuracy(d.gps_accuracy_m)}` : "";
+      main.textContent = `${GEO_SOURCE_LABELS[src] || src}${acc}`;
+    } else {
+      main.textContent = "neznámá";
+    }
+    dd.appendChild(main);
+    if (hasGps && d.gps_note) {
+      const note = document.createElement("span");
+      note.className = "lb-loc-note";
+      note.textContent = d.gps_note;
+      dd.appendChild(note);
+    }
+    if (!GEO_FILE_SOURCES.has(src)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-link lb-loc-edit";
+      btn.textContent = src === "manual" ? "Upravit polohu…" : hasGps ? "Opravit polohu…" : "Nastavit polohu…";
+      btn.addEventListener("click", () => openLocationModal(d));
+      dd.appendChild(document.createElement("br"));
+      dd.appendChild(btn);
+    }
+    metaGrid.appendChild(dt);
+    metaGrid.appendChild(dd);
+  }
+
+  const locUi = { map: null, marker: null, base: null, media: null, latlon: null };
+
+  function parseCoords(text) {
+    const m = String(text || "").match(/(-?\d+(?:[.,]\d+)?)\s*[,;\s]\s*(-?\d+(?:[.,]\d+)?)/);
+    if (!m) return null;
+    const lat = parseFloat(m[1].replace(",", "."));
+    const lon = parseFloat(m[2].replace(",", "."));
+    if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+    return [lat, lon];
+  }
+
+  function setLocPoint(lat, lon, { pan = false, updateInput = true } = {}) {
+    locUi.latlon = [lat, lon];
+    if (updateInput) $("#loc-coords").value = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+    $("#loc-save").disabled = false;
+    if (!locUi.map) return;
+    if (locUi.marker) locUi.marker.setLatLng([lat, lon]);
+    else locUi.marker = L.marker([lat, lon], { icon: L.divIcon({ className: "fx-pin focus", iconSize: [20, 20] }) }).addTo(locUi.map);
+    if (pan) locUi.map.setView([lat, lon], Math.max(locUi.map.getZoom(), 14));
+  }
+
+  async function openLocationModal(d) {
+    locUi.media = d;
+    locUi.latlon = null;
+    $("#loc-save").disabled = true;
+    $("#loc-coords").value = "";
+    $("#loc-clear").classList.toggle("hidden", d.gps_source !== "manual");
+    $("#loc-title").textContent = d.gps_source === "manual" ? "Upravit ruční polohu" : "Nastavit polohu ručně";
+    document.querySelector('input[name="loc-scope"][value="single"]').checked = true;
+    $("#loc-modal").classList.remove("hidden");
+    apiJson(`/api/media/${d.id}/location-scopes`)
+      .then((sc) => {
+        const lbl = {
+          single: "jen tento soubor",
+          day: `celý den ${String(d.taken_at || "").slice(0, 10)} ze stejného přístroje`,
+          event: "celou akci",
+          folder: `celou složku ${d.folder || "(kořen)"}`,
+        };
+        for (const k of Object.keys(lbl)) {
+          const n = sc[k] || 0;
+          $(`#loc-scope-${k}`).textContent = k === "single" ? lbl[k] : `${lbl[k]} (${countFiles(n)})`;
+          const inp = document.querySelector(`input[name="loc-scope"][value="${k}"]`);
+          inp.disabled = k !== "single" && n <= 1;
+          inp.closest("label").classList.toggle("muted", inp.disabled);
+        }
+      })
+      .catch(() => {});
+    try {
+      await ensureLeaflet();
+    } catch (_) {
+      $("#loc-hint").textContent = "Mapu se nepodařilo načíst — vložte souřadnice ručně.";
+      return;
+    }
+    if (!locUi.map) {
+      locUi.map = L.map("loc-map", { zoomSnap: 0.5 }).setView([49.8, 15.5], 7);
+      const cfg = BASEMAPS.streets;
+      L.tileLayer(cfg.url, cfg.opts).addTo(locUi.map);
+      locUi.map.on("click", (e) => setLocPoint(e.latlng.lat, e.latlng.lng));
+    }
+    setTimeout(() => {
+      locUi.map.invalidateSize();
+      if (locUi.marker) {
+        locUi.map.removeLayer(locUi.marker);
+        locUi.marker = null;
+      }
+      if (d.gps_lat != null && d.gps_lon != null) {
+        setLocPoint(Number(d.gps_lat), Number(d.gps_lon), { pan: true });
+        $("#loc-save").disabled = d.gps_source !== "manual";
+      } else if (mapUi.map) {
+        locUi.map.setView(mapUi.map.getCenter(), mapUi.map.getZoom());
+      }
+    }, 0);
+  }
+
+  function closeLocationModal() {
+    $("#loc-modal").classList.add("hidden");
+  }
+
+  async function saveLocation(clear = false) {
+    const d = locUi.media;
+    if (!d) return;
+    const scope = (document.querySelector('input[name="loc-scope"]:checked') || {}).value || "single";
+    const body = clear ? { lat: null, lon: null, scope } : { lat: locUi.latlon[0], lon: locUi.latlon[1], scope };
+    $("#loc-save").disabled = true;
+    try {
+      const res = await apiJson(`/api/media/${d.id}/location`, { method: "POST", body: JSON.stringify(body) });
+      closeLocationModal();
+      showToast(clear ? "Ruční poloha smazána" : `Poloha uložena (${countFiles(res.updated)})`);
+      if (!$("#lightbox-modal").classList.contains("hidden")) {
+        openLightboxByMediaId(d.id, 0, [], state.lightboxIndex >= 0); // načíst detail s novou polohou
+      }
+      mapUi.key = null; // mapa se při příštím otevření načte znovu
+    } catch (e) {
+      showToast(e.message, "err");
+      $("#loc-save").disabled = false;
+    }
+  }
+
+  // --- Panel „Poloha“ v okně indexace ---
+  const geoUi = { timer: null, st: null };
+
+  function renderGeoStatus(st) {
+    geoUi.st = st;
+    const panel = $("#geo-panel");
+    if (!panel || !st) return;
+    const t = st.totals || {};
+    const fmt = (n) => Number(n || 0).toLocaleString("cs-CZ");
+    const parts = [`s polohou ${fmt(t.with_location)} z ${fmt(t.media)}`];
+    if (t.from_file) parts.push(`ze souboru ${fmt(t.from_file)}`);
+    if (t.derived) parts.push(`odhadnuto ${fmt(t.derived)}`);
+    if (t.manual) parts.push(`ručně ${fmt(t.manual)}`);
+    $("#geo-line").textContent = parts.join(" · ");
+    const running = !!st.running;
+    let title = "Poloha fotek a videí";
+    let cls = "";
+    if (running) {
+      title = st.stage_label || "Dohledávám polohu…";
+      cls = "ok";
+    } else if (st.stage === "error") {
+      title = "Dohledání polohy selhalo";
+      cls = "warn";
+    } else if (t.media && !t.without) {
+      title = "Všechny soubory mají polohu";
+      cls = "ok";
+    } else if (t.without) {
+      title = `Bez polohy: ${fmt(t.without)} souborů`;
+    }
+    panel.classList.toggle("ok", cls === "ok");
+    panel.classList.toggle("warn", cls === "warn");
+    $("#geo-title").textContent = title;
+    $("#geo-run").textContent = running ? "Zastavit" : "Dohledat";
+    $("#geo-track").classList.toggle("hidden", !running || !st.total);
+    if (running && st.total) $("#geo-fill").style.width = `${Math.min(100, (100 * (st.done || 0)) / st.total).toFixed(1)}%`;
+    let cur = "";
+    if (st.stage === "error" && st.error) {
+      cur = st.error;
+    } else if (running) {
+      cur = [st.current, st.total ? `${fmt(st.done)} / ${fmt(st.total)}` : ""].filter(Boolean).join(" · ");
+    } else if (st.result) {
+      const r = st.result;
+      const bits = [];
+      const found = (r.probe && r.probe.found) || {};
+      const nFound = (found.sidecar || 0) + (found.gopro || 0);
+      if (nFound) bits.push(`ze souborů vedle fotek a telemetrie: ${fmt(nFound)}`);
+      if (r.probe && r.probe.time_fixed) bits.push(`opraven čas u ${fmt(r.probe.time_fixed)} videí z telefonu`);
+      if (r.infer) {
+        const bs = r.infer.by_source || {};
+        if (bs.nearby) bits.push(`podle fotek ze stejné doby: ${fmt(bs.nearby)}`);
+        if (bs.track) bits.push(`podle trasy: ${fmt(bs.track)}`);
+        if (bs.area) bits.push(`přibližně (okolí): ${fmt(bs.area)}`);
+        if (r.infer.clock_shifted_devices) bits.push(`posun hodin zjištěn u ${fmt(r.infer.clock_shifted_devices)} přístrojů`);
+        if (r.infer.no_time) bits.push(`${fmt(r.infer.no_time)} bez spolehlivého data (jen datum souboru)`);
+      }
+      if (r.probe && r.probe.unavailable) bits.push(`${fmt(r.probe.unavailable)} souborů nejde otevřít`);
+      cur = bits.length ? `Poslední běh — ${bits.join(" · ")}` : "";
+    }
+    $("#geo-current").textContent = cur;
+    const list = $("#geo-track-list");
+    list.innerHTML = "";
+    for (const tr of st.tracks || []) {
+      const li = document.createElement("li");
+      const range = tr.t_from_str === tr.t_to_str ? tr.t_from_str : `${tr.t_from_str} – ${tr.t_to_str}`;
+      li.innerHTML = `<svg class="icon"><use href="#i-pin"/></svg><span class="geo-track-name" title="${escHtml(tr.name)}">${escHtml(tr.name)} · ${escHtml(range)} · ${fmt(tr.point_count)} bodů</span>`;
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn-link";
+      del.textContent = "Odebrat";
+      del.addEventListener("click", async () => {
+        if (!confirm(`Odebrat trasu „${tr.name}“? Polohy odhadnuté podle ní se přepočítají.`)) return;
+        try {
+          renderGeoStatus(await apiJson(`/api/geo/tracks/${tr.id}`, { method: "DELETE" }));
+          setTimeout(pollGeoStatus, 600);
+        } catch (e) {
+          showToast(e.message, "err");
+        }
+      });
+      li.appendChild(del);
+      list.appendChild(li);
+    }
+  }
+
+  async function pollGeoStatus() {
+    clearTimeout(geoUi.timer);
+    try {
+      renderGeoStatus(await apiJson("/api/geo/status"));
+    } catch (_) {
+      return;
+    }
+    const modalOpen = !$("#index-modal").classList.contains("hidden");
+    if (geoUi.st && geoUi.st.running) {
+      geoUi.timer = setTimeout(pollGeoStatus, 1000);
+      geoUi.wasRunning = true;
+    } else {
+      if (geoUi.wasRunning) mapUi.key = null;
+      geoUi.wasRunning = false;
+      if (modalOpen) geoUi.timer = setTimeout(pollGeoStatus, 6000);
+    }
+  }
+
+  async function toggleGeoJob(btn) {
+    btn.disabled = true;
+    try {
+      const running = geoUi.st && geoUi.st.running;
+      renderGeoStatus(await apiJson(`/api/geo/${running ? "stop" : "run"}`, { method: "POST" }));
+    } catch (e) {
+      showToast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+      setTimeout(pollGeoStatus, 400);
+    }
+  }
+
+  async function uploadGeoTrack(input) {
+    const file = input.files && input.files[0];
+    input.value = "";
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    showToast(`Načítám ${file.name}…`);
+    try {
+      const res = await fetch("/api/geo/tracks", { method: "POST", body: fd });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      showToast(`Trasa načtena: ${Number(data.track.point_count).toLocaleString("cs-CZ")} bodů — dopočítávám polohu`);
+      renderGeoStatus(data.status);
+      setTimeout(pollGeoStatus, 400);
+    } catch (e) {
+      showToast(`Trasu nejde načíst: ${e.message}`, "err");
+    }
   }
 
   function renderLightboxAi(d) {
@@ -3553,6 +3830,7 @@
     loadHardware();
     pollAiStatus();
     pollAnalysisStatus();
+    pollGeoStatus();
     if (autostart === true) startIndexing($("#index-start"));
   }
 
@@ -3667,8 +3945,14 @@
     });
   }
 
-  function pinIcon(type) {
-    return L.divIcon({ className: `fx-pin${type === "v" ? " video" : ""}`, iconSize: [14, 14] });
+  function pinIcon(type, approxM = 0) {
+    return L.divIcon({ className: `fx-pin${type === "v" ? " video" : ""}${approxM ? " approx" : ""}`, iconSize: [14, 14] });
+  }
+
+  function fmtAccuracy(m) {
+    const v = Number(m || 0);
+    if (!v) return "";
+    return v >= 1000 ? `±${(v / 1000).toLocaleString("cs-CZ", { maximumFractionDigits: 1 })} km` : `±${Math.round(v / 10) * 10} m`;
   }
 
   function buildMapLayers() {
@@ -3690,11 +3974,11 @@
       },
     });
     const markers = mapUi.points.map((p) => {
-      const m = L.marker([p[1], p[2]], { icon: pinIcon(p[3]), keyboard: false });
+      const m = L.marker([p[1], p[2]], { icon: pinIcon(p[3], p[6]), keyboard: false });
       m.bindPopup(
         () =>
           `${p[5] ? `<img src="${thumbUrl(p[5])}" alt="" data-open="${p[0]}" title="Otevřít" />` : `<button class="btn-link" data-open="${p[0]}">Otevřít</button>`}
-           <div class="fx-popup-meta">${p[3] === "v" ? "Video" : "Fotka"}${p[4] ? ` · ${escHtml(p[4])}` : ""}</div>`,
+           <div class="fx-popup-meta">${p[3] === "v" ? "Video" : "Fotka"}${p[4] ? ` · ${escHtml(p[4])}` : ""}${p[6] ? ` · odhad ${fmtAccuracy(p[6])}` : ""}</div>`,
         { className: "fx-popup", closeButton: false, minWidth: 180 }
       );
       return m;
@@ -3758,6 +4042,7 @@
     mapUi.points = data.points;
     mapUi.total = data.total;
     mapUi.withoutGps = data.without_gps;
+    mapUi.approx = data.approx || 0;
     if (!hasGalleryFilters()) $("#nav-map-count").textContent = data.total;
     buildMapLayers();
     const empty = !data.points.length;
@@ -3786,6 +4071,8 @@
     $("#map-count").textContent = countFiles(n);
     const notes = [];
     if (hasGalleryFilters()) notes.push("Platí filtry z galerie.");
+    const nApprox = mapUi.visible.filter((p) => p[6]).length;
+    if (nApprox) notes.push(`${countFiles(nApprox)} má polohu jen odhadnutou (duté tečky).`);
     if (mapUi.withoutGps) notes.push(`${countFiles(mapUi.withoutGps)} nemá polohu, na mapě nejsou.`);
     $("#map-filters-note").textContent = notes.join(" ");
     $("#map-to-gallery").disabled = n === 0;
@@ -4978,6 +5265,10 @@
       if (e.target.id === "person-zoom-modal") closePersonZoomModal();
     });
     document.addEventListener("keydown", (e) => {
+      if (!$("#loc-modal").classList.contains("hidden")) {
+        if (e.key === "Escape") closeLocationModal();
+        return; // šipky patří mapě, ne listování v detailu
+      }
       if (e.key === "Escape") {
         if (!$("#person-zoom-modal").classList.contains("hidden")) return closePersonZoomModal();
         if (!$("#merge-person-modal").classList.contains("hidden")) return closeDirectMergeModal();
@@ -5192,6 +5483,22 @@
     $("#ai-toggle").addEventListener("click", (e) => toggleAiJob(e.currentTarget));
     const anToggle = $("#analysis-toggle");
     if (anToggle) anToggle.addEventListener("click", (e) => toggleAnalysisJob(e.currentTarget));
+    $("#geo-run").addEventListener("click", (e) => toggleGeoJob(e.currentTarget));
+    $("#geo-track-file").addEventListener("change", (e) => uploadGeoTrack(e.currentTarget));
+
+    // Ruční poloha
+    $("#loc-close").addEventListener("click", closeLocationModal);
+    $("#loc-cancel").addEventListener("click", closeLocationModal);
+    $("#loc-clear").addEventListener("click", () => saveLocation(true));
+    $("#loc-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (locUi.latlon) saveLocation(false);
+    });
+    $("#loc-coords").addEventListener("input", (e) => {
+      const c = parseCoords(e.currentTarget.value);
+      if (c) setLocPoint(c[0], c[1], { pan: true, updateInput: false });
+      else $("#loc-save").disabled = true;
+    });
 
     // Mapa
     $$("#map-layer-seg .seg-btn").forEach((b) =>

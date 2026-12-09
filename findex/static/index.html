@@ -1205,6 +1205,37 @@
           <p class="muted-xs ai-line" id="analysis-current"></p>
         </div>
 
+        <!-- Poloha: dohledání v souborech vedle fotek, import trasy, odhad podle času -->
+        <div class="accel-panel ai-panel geo-panel" id="geo-panel" aria-live="polite">
+          <div class="accel-head">
+            <span class="accel-dot" id="geo-dot"></span>
+            <span class="accel-title" id="geo-title">Poloha fotek a videí</span>
+            <button type="button" class="btn-secondary btn-xs" id="geo-run" title="Znovu dohledat a dopočítat polohu">Dohledat</button>
+          </div>
+          <p class="muted-xs ai-line" id="geo-line">–</p>
+          <div class="progress-track hidden" id="geo-track"><span class="progress-fill" id="geo-fill"></span></div>
+          <p class="muted-xs ai-line" id="geo-current"></p>
+          <ul class="geo-track-list" id="geo-track-list"></ul>
+          <div class="geo-actions">
+            <label class="btn-link geo-import" title="GPX (Strava, Garmin, mapy.cz…), historie polohy Google (JSON nebo celý ZIP z Takeoutu), KML">
+              <input type="file" id="geo-track-file" accept=".gpx,.kml,.json,.zip" hidden />
+              Importovat trasu nebo historii polohy…
+            </label>
+          </div>
+          <details class="geo-help">
+            <summary class="muted-xs">Odkud se poloha bere a jak ji doplnit</summary>
+            <ul class="muted-xs">
+              <li><b>Ze souboru</b> — GPS v EXIF (telefony), soubory vedle fotek (.xmp z Lightroomu, .json z Google Fotek), DJI titulky .SRT, Sony .XML, telemetrie GoPro.</li>
+              <li><b>Podle fotek ze stejné doby</b> — když telefon s GPS fotil ve stejné chvíli jako fotoaparát. Posun hodin fotoaparátu (jiné časové pásmo) se pozná podle podobných záběrů.</li>
+              <li><b>Z trasy</b> — GPX ze Stravy / Garminu / hodinek nebo historie polohy Google.
+                Android: <i>Nastavení → Poloha → Služby určování polohy → Časová osa → Exportovat data časové osy</i>.
+                iPhone: <i>Google Mapy → profil → Vaše časová osa → ⋯ → Nastavení polohy a soukromí → Exportovat data časové osy</i>.
+                Starší data: takeout.google.com → Historie polohy (ZIP stačí nahrát celý).</li>
+              <li><b>Ručně</b> — v detailu fotky „Nastavit polohu“ (i pro celou složku, akci nebo den najednou).</li>
+            </ul>
+          </details>
+        </div>
+
         <!-- Připraveno ke spuštění -->
         <div id="index-idle">
           <p class="muted-sm">
@@ -1264,6 +1295,40 @@
         <div class="dialog-footer">
           <button type="button" class="btn-ghost" id="rename-cancel">Zrušit</button>
           <button type="submit" class="btn-primary" id="rename-submit-btn">Uložit jméno</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: RUČNÍ POLOHA (nad detailem fotky) -->
+  <div class="modal-backdrop hidden" id="loc-modal" role="dialog" aria-modal="true" aria-labelledby="loc-title">
+    <div class="dialog-card loc-card">
+      <div class="dialog-header">
+        <div>
+          <span class="kicker">Poloha</span>
+          <h3 id="loc-title">Nastavit polohu ručně</h3>
+        </div>
+        <button type="button" class="icon-btn" id="loc-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <form id="loc-form" class="dialog-body">
+        <p class="muted-xs" id="loc-hint">Klikněte do mapy na místo, kde záběr vznikl, nebo vložte souřadnice (třeba zkopírované z Google Map / Mapy.cz).</p>
+        <div id="loc-map" class="loc-map" aria-label="Mapa pro výběr polohy"></div>
+        <label class="field-label">
+          <span>Souřadnice</span>
+          <input type="text" id="loc-coords" class="input-md" placeholder="50.08700, 14.42100" autocomplete="off" />
+        </label>
+        <fieldset class="loc-scope">
+          <legend class="muted-xs">Použít pro</legend>
+          <label class="checkbox-label"><input type="radio" name="loc-scope" value="single" checked /><span id="loc-scope-single">jen tento soubor</span></label>
+          <label class="checkbox-label"><input type="radio" name="loc-scope" value="day" /><span id="loc-scope-day">celý den ze stejného přístroje</span></label>
+          <label class="checkbox-label"><input type="radio" name="loc-scope" value="event" /><span id="loc-scope-event">celou akci</span></label>
+          <label class="checkbox-label"><input type="radio" name="loc-scope" value="folder" /><span id="loc-scope-folder">celou složku</span></label>
+          <p class="muted-xs">Soubory s polohou z GPS se nikdy nepřepíšou.</p>
+        </fieldset>
+        <div class="dialog-footer">
+          <button type="button" class="btn-ghost hidden" id="loc-clear">Smazat ruční polohu</button>
+          <button type="button" class="btn-ghost" id="loc-cancel">Zrušit</button>
+          <button type="submit" class="btn-primary" id="loc-save" disabled>Uložit polohu</button>
         </div>
       </form>
     </div>

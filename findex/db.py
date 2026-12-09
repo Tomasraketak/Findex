@@ -73,6 +73,10 @@ CREATE TABLE IF NOT EXISTS media_files (
     indexed_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'ok',
     error_msg TEXT,
+    gps_source TEXT,
+    gps_accuracy_m REAL,
+    gps_note TEXT,
+    tz_offset_min INTEGER,
     UNIQUE(source_id, rel_path)
 );
 
@@ -359,6 +363,32 @@ CREATE TABLE IF NOT EXISTS audio_segments (
 );
 CREATE INDEX IF NOT EXISTS idx_audio_seg_media ON audio_segments(media_id, start_sec);
 
+-- Poloha: importované trasy (GPX, historie polohy Google, KML) — body v UTC (unix sekundy)
+CREATE TABLE IF NOT EXISTS geo_tracks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT '',
+    imported_at TEXT NOT NULL,
+    point_count INTEGER NOT NULL DEFAULT 0,
+    t_from REAL,
+    t_to REAL
+);
+CREATE TABLE IF NOT EXISTS geo_track_points (
+    track_id INTEGER NOT NULL REFERENCES geo_tracks(id) ON DELETE CASCADE,
+    t_utc REAL NOT NULL,
+    lat REAL NOT NULL,
+    lon REAL NOT NULL,
+    acc_m REAL
+);
+CREATE INDEX IF NOT EXISTS idx_geo_track_points_t ON geo_track_points(t_utc);
+-- Poloha: co už bylo u souboru dohledáno navíc (sidecar .xmp/.srt/.xml, GoPro telemetrie, čas videa)
+CREATE TABLE IF NOT EXISTS media_geo_probe (
+    media_id INTEGER PRIMARY KEY REFERENCES media_files(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    mtime REAL,
+    probed_at TEXT NOT NULL
+);
+
 -- Akce: automaticky seskupené fotky a videa podle času a místa
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -613,6 +643,8 @@ class FindexDB:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_media_source ON media_files(source_id, folder)")
         added = {
             "custom_object_examples": [("vec_dim", "INTEGER")],
+            "media_files": [("gps_source", "TEXT"), ("gps_accuracy_m", "REAL"), ("gps_note", "TEXT"),
+                            ("tz_offset_min", "INTEGER")],
             "custom_objects": [("learn_json", "TEXT")],
             "clip_projects": [("music_path", "TEXT"), ("music_offset", "REAL"), ("music_volume", "REAL"),
                               ("audio_mode", "TEXT"), ("music_beats_json", "TEXT")],
@@ -622,6 +654,10 @@ class FindexDB:
             for name, decl in cols:
                 if name not in have:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        # Poloha přečtená ze souboru (starší databáze zdroj polohy neukládaly)
+        conn.execute(
+            "UPDATE media_files SET gps_source = 'exif' WHERE gps_source IS NULL AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL"
+        )
         conn.commit()
         if "path_words" not in self._columns(conn, "media_fts"):
             # Fulltext dostal nové sloupce (AI popisy, slova z cesty) — vytvořit znovu a naplnit
@@ -756,8 +792,24 @@ class FindexDB:
         rel_path = str(record["rel_path"])
         source_id = int(record.get("source_id") or 1)
         existing = conn.execute(
-            "SELECT id FROM media_files WHERE source_id = ? AND rel_path = ?", (source_id, rel_path)
+            "SELECT id, gps_lat, gps_lon, gps_source, gps_accuracy_m, gps_note, city, admin1, country_code, country "
+            "FROM media_files WHERE source_id = ? AND rel_path = ?",
+            (source_id, rel_path),
         ).fetchone()
+        has_gps = record.get("gps_lat") is not None and record.get("gps_lon") is not None
+        if existing is not None and not has_gps and existing["gps_source"] == "manual":
+            # Ručně zadaná poloha přežije přeindexování změněného souboru (pokud soubor sám polohu nemá)
+            record = {
+                **record,
+                **{k: existing[k] for k in ("gps_lat", "gps_lon", "city", "admin1", "country_code", "country")},
+            }
+            geo_extra = ("manual", existing["gps_accuracy_m"], existing["gps_note"])
+        else:
+            geo_extra = ((record.get("gps_source") or "exif") if has_gps else None,
+                         record.get("gps_accuracy_m") if has_gps else None,
+                         record.get("gps_note") if has_gps else None)
+        tz_off = record.get("tz_offset_min")
+        tz_off = int(tz_off) if tz_off is not None else None
 
         now_iso = record.get("indexed_at") or utc_now_iso()
         exif_raw = record.get("exif_json", "{}")
@@ -808,10 +860,11 @@ class FindexDB:
                     width=?, height=?, duration_sec=?, fps=?, taken_at=?, taken_at_source=?,
                     camera_make=?, camera_model=?, gps_lat=?, gps_lon=?, city=?, admin1=?,
                     country_code=?, country=?, ocr_text=?, exif_json=?, thumb_rel_path=?,
-                    content_hash=?, embedding_idx=?, indexed_at=?, status=?, error_msg=?
+                    content_hash=?, embedding_idx=?, indexed_at=?, status=?, error_msg=?,
+                    gps_source=?, gps_accuracy_m=?, gps_note=?, tz_offset_min=?
                 WHERE id=?
                 """,
-                params + (media_id,),
+                params + geo_extra + (tz_off, media_id),
             )
             return media_id
 
@@ -822,16 +875,18 @@ class FindexDB:
                 width, height, duration_sec, fps, taken_at, taken_at_source,
                 camera_make, camera_model, gps_lat, gps_lon, city, admin1,
                 country_code, country, ocr_text, exif_json, thumb_rel_path,
-                content_hash, embedding_idx, indexed_at, status, error_msg, source_id
+                content_hash, embedding_idx, indexed_at, status, error_msg, source_id,
+                gps_source, gps_accuracy_m, gps_note, tz_offset_min
             ) VALUES (
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?
             )
             """,
-            params + (source_id,),
+            params + (source_id,) + geo_extra + (tz_off,),
         )
         return int(cur.lastrowid)
 
@@ -1669,6 +1724,9 @@ class FindexDB:
             "camera_model": row["camera_model"],
             "gps_lat": row["gps_lat"],
             "gps_lon": row["gps_lon"],
+            "gps_source": row["gps_source"],
+            "gps_accuracy_m": row["gps_accuracy_m"],
+            "gps_note": row["gps_note"],
             "city": row["city"],
             "admin1": row["admin1"],
             "country_code": row["country_code"],
