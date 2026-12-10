@@ -496,3 +496,51 @@ def test_clap_feats_handles_pooler_output_tensor_object(monkeypatch, tmp_path):
     assert vecs.shape == (1, 2)
     assert abs(float(vecs[0, 0]) - 0.6) < 1e-5
 
+
+def test_events_merge_and_survives_rebuild(tmp_path):
+    from findex.config import FindexConfig
+    from findex.server import create_app
+
+    cfg = FindexConfig(data_dir=str(tmp_path / "data"), cpu_workers=1, enable_ocr=False)
+    app = create_app(cfg, mock_ai=True)
+    db = app.state.db
+    # Dvě samostatné akce (10 dní od sebe) po 3 fotkách
+    for i in range(3):
+        db.upsert_media({
+            "rel_path": f"a_{i}.jpg", "filename": f"a_{i}.jpg", "folder": "vylet",
+            "media_type": "photo", "file_size": 100, "mtime": 1.0, "status": "ok",
+            "taken_at": f"2025-07-01 1{i}:00:00", "city": "Praha", "country": "Česko", "country_code": "CZ",
+        })
+    for i in range(3):
+        db.upsert_media({
+            "rel_path": f"b_{i}.jpg", "filename": f"b_{i}.jpg", "folder": "vylet",
+            "media_type": "photo", "file_size": 100, "mtime": 1.0, "status": "ok",
+            "taken_at": f"2025-07-12 1{i}:00:00", "city": "Brno", "country": "Česko", "country_code": "CZ",
+        })
+
+    c = TestClient(app)
+    evs = c.post("/api/events/rebuild").json()["events"]
+    assert len(evs) == 2
+
+    res = c.post(
+        "/api/events/merge",
+        json={"target_id": evs[0]["id"], "source_ids": [evs[1]["id"]], "name": "Celý letní sraz"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["merged_count"] == 1
+    assert len(body["events"]) == 1
+    ev = body["event"]
+    assert ev["name"] == "Celý letní sraz"
+    assert ev["media_count"] == 6
+    assert ev["manual_merged"] is True
+    assert ev["date_range"] == "1.–12. 7. 2025"
+
+    # Přepočet akcí po další indexaci nesmí ručně sloučenou akci znovu roztrhnout
+    evs_after = c.post("/api/events/rebuild").json()["events"]
+    assert len(evs_after) == 1
+    assert evs_after[0]["id"] == ev["id"]
+    assert evs_after[0]["name"] == "Celý letní sraz"
+    assert evs_after[0]["media_count"] == 6
+
+

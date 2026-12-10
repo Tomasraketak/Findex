@@ -394,6 +394,7 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     custom_name INTEGER NOT NULL DEFAULT 0,
+    manual_merged INTEGER NOT NULL DEFAULT 0,
     start_at TEXT,
     end_at TEXT,
     city TEXT,
@@ -648,6 +649,7 @@ class FindexDB:
             "custom_objects": [("learn_json", "TEXT")],
             "clip_projects": [("music_path", "TEXT"), ("music_offset", "REAL"), ("music_volume", "REAL"),
                               ("audio_mode", "TEXT"), ("music_beats_json", "TEXT")],
+            "events": [("manual_merged", "INTEGER NOT NULL DEFAULT 0")],
         }
         for table, cols in added.items():
             have = self._columns(conn, table)

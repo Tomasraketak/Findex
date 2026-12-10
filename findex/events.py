@@ -340,6 +340,35 @@ def rebuild_events(
 
     old_of: Dict[int, int] = {int(r["media_id"]): int(r["event_id"]) for r in conn.execute("SELECT media_id, event_id FROM event_media")}
     old_events = {int(r["id"]): r for r in conn.execute("SELECT * FROM events")}
+
+    # Ručně sloučené akce si svoje spojení uchovají i po budoucí indexaci / přepočtu
+    locked_eids = {eid for eid, r in old_events.items() if "manual_merged" in r.keys() and r["manual_merged"]}
+    if locked_eids and len(clusters) > 1:
+        parent = list(range(len(clusters)))
+
+        def _find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        owner_cluster: Dict[int, int] = {}
+        for idx, cl in enumerate(clusters):
+            for r in cl:
+                oeid = old_of.get(r["id"])
+                if oeid in locked_eids:
+                    if oeid in owner_cluster:
+                        ra, rb = _find(owner_cluster[oeid]), _find(idx)
+                        if ra != rb:
+                            parent[rb] = ra
+                    else:
+                        owner_cluster[oeid] = idx
+        grouped: Dict[int, List[Dict[str, Any]]] = {}
+        for idx, cl in enumerate(clusters):
+            grouped.setdefault(_find(idx), []).extend(cl)
+        clusters = [sorted(cl, key=lambda r: (r["t"], r["id"])) for cl in grouped.values()]
+        clusters.sort(key=lambda cl: (cl[0]["t"], cl[0]["id"]))
+
     used: set = set()
     now = utc_now_iso()
     kept_custom = 0
@@ -349,10 +378,16 @@ def rebuild_events(
             name, city, country = event_name(cl)
             votes = Counter(old_of[r["id"]] for r in cl if r["id"] in old_of)
             reuse = None
+            # Nejdřív preferuj ručně sloučenou akci, jinak většinovou shodu >= 50 %
             for eid, n in votes.most_common():
-                if eid not in used and eid in old_events and n >= len(cl) * 0.5:
+                if eid not in used and eid in locked_eids:
                     reuse = eid
                     break
+            if reuse is None:
+                for eid, n in votes.most_common():
+                    if eid not in used and eid in old_events and n >= len(cl) * 0.5:
+                        reuse = eid
+                        break
             videos = [r for r in cl if r["type"] == "video"]
             cover_pool = videos or cl
             cover = max(cover_pool, key=lambda r: (r["quality"] or 0.0, r["dur"]))["id"]
@@ -409,6 +444,7 @@ def event_dict(r: Any) -> Dict[str, Any]:
         "id": int(r["id"]),
         "name": str(r["name"]),
         "custom_name": bool(r["custom_name"]),
+        "manual_merged": bool(r["manual_merged"]) if "manual_merged" in r.keys() else False,
         "start_at": r["start_at"],
         "end_at": r["end_at"],
         "city": r["city"],
@@ -433,4 +469,109 @@ def get_event(db: FindexDB, event_id: int) -> Optional[Dict[str, Any]]:
 def rename_event(db: FindexDB, event_id: int, name: str) -> bool:
     with db.transaction() as tx:
         return tx.execute("UPDATE events SET name = ?, custom_name = 1 WHERE id = ?", (name.strip(), int(event_id))).rowcount > 0
+
+
+def merge_events(
+    db: FindexDB,
+    target_id: int,
+    source_ids: List[int],
+    name: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Sloučí více akcí do ``target_id``, přepočítá metadata a označí akci jako ručně sloučenou."""
+    tid = int(target_id)
+    src_ids = list(dict.fromkeys(int(s) for s in source_ids if int(s) != tid))
+    if not src_ids:
+        return None
+    all_ids = [tid] + src_ids
+    ph = ",".join("?" for _ in all_ids)
+    conn = db._get_conn()
+    ev_rows = {int(r["id"]): r for r in conn.execute(f"SELECT * FROM events WHERE id IN ({ph})", all_ids).fetchall()}
+    if tid not in ev_rows:
+        return None
+    present_src = [sid for sid in src_ids if sid in ev_rows]
+    if not present_src:
+        return None
+
+    media_raw = conn.execute(
+        f"""
+        SELECT m.id, m.taken_at, m.gps_lat, m.gps_lon, m.city, m.country, m.country_code, m.folder, m.media_type,
+               COALESCE(m.duration_sec, 0) AS dur, a.quality
+        FROM event_media em
+        JOIN media_files m ON m.id = em.media_id
+        LEFT JOIN media_analysis a ON a.media_id = m.id
+        WHERE em.event_id IN ({ph})
+        """,
+        all_ids,
+    ).fetchall()
+    cl: List[Dict[str, Any]] = []
+    for r in media_raw:
+        t = _parse(r["taken_at"]) or dt.datetime(1970, 1, 1)
+        cl.append({
+            "id": int(r["id"]),
+            "t": t,
+            "lat": r["gps_lat"],
+            "lon": r["gps_lon"],
+            "city": r["city"],
+            "country": r["country"],
+            "country_code": r["country_code"],
+            "folder": r["folder"],
+            "type": r["media_type"],
+            "dur": float(r["dur"] or 0),
+            "quality": r["quality"],
+        })
+    cl.sort(key=lambda r: (r["t"], r["id"]))
+
+    auto_name, city, country = event_name(cl) if cl else (str(ev_rows[tid]["name"]), ev_rows[tid]["city"], ev_rows[tid]["country"])
+    explicit = (name or "").strip()
+    if explicit:
+        final_name = explicit
+        custom_flag = 1
+    elif bool(ev_rows[tid]["custom_name"]):
+        final_name = str(ev_rows[tid]["name"])
+        custom_flag = 1
+    else:
+        custom_src = next((str(ev_rows[sid]["name"]) for sid in present_src if bool(ev_rows[sid]["custom_name"])), None)
+        if custom_src:
+            final_name = custom_src
+            custom_flag = 1
+        else:
+            final_name = auto_name
+            custom_flag = 0
+
+    videos = [r for r in cl if r["type"] == "video"]
+    cover_pool = videos or cl
+    cover = max(cover_pool, key=lambda r: (r["quality"] or 0.0, r["dur"]))["id"] if cover_pool else ev_rows[tid]["cover_media_id"]
+    start_at = cl[0]["t"].isoformat(sep=" ") if cl else ev_rows[tid]["start_at"]
+    end_at = cl[-1]["t"].isoformat(sep=" ") if cl else ev_rows[tid]["end_at"]
+    now = utc_now_iso()
+
+    src_ph = ",".join("?" for _ in present_src)
+    with db.transaction() as tx:
+        tx.execute(f"UPDATE event_media SET event_id = ? WHERE event_id IN ({src_ph})", [tid] + present_src)
+        tx.execute(
+            """
+            UPDATE events
+            SET name = ?, custom_name = ?, manual_merged = 1, city = ?, country = ?, cover_media_id = ?,
+                media_count = ?, photo_count = ?, video_count = ?, video_sec = ?,
+                start_at = ?, end_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                final_name,
+                custom_flag,
+                city,
+                country,
+                cover,
+                len(cl),
+                len(cl) - len(videos),
+                len(videos),
+                round(sum(r["dur"] for r in videos), 1),
+                start_at,
+                end_at,
+                now,
+                tid,
+            ),
+        )
+        tx.execute(f"DELETE FROM events WHERE id IN ({src_ph})", present_src)
+    return {"event": get_event(db, tid), "merged_count": len(present_src)}
 

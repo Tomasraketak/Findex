@@ -4828,9 +4828,27 @@ kbd {
 .saved-list { display: flex; flex-direction: column; gap: 6px; }
 .saved-row { display: flex; align-items: center; gap: 10px; }
 .saved-row .muted-xs { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#view-collections .section-head-row { margin-top: 26px; }
+#view-collections .section-head-row { margin-top: 26px; gap: 12px; flex-wrap: wrap; }
 #view-collections .section-head-row .section-title { margin: 0; }
+.events-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 #events-filter { max-width: 280px; }
+#events-merge-name { width: 230px; max-width: 100%; }
+.event-card { position: relative; }
+.event-card.merge-selectable { cursor: pointer; }
+.event-card.selected { border-color: var(--color-accent); box-shadow: var(--accent-glow); }
+.event-merge-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--color-accent);
+  color: #14110b;
+  font-size: 11px;
+  font-weight: 600;
+  pointer-events: none;
+}
 
 /* ===== Import z telefonu ===== */
 .btn-danger {

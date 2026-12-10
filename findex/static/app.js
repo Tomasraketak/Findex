@@ -5859,35 +5859,122 @@
     renderEventGrid();
   }
 
+  const eventMerge = { active: false, selected: [] };
+
+  function syncEventMergeBanner() {
+    const banner = $("#events-merge-banner");
+    const modeBtn = $("#btn-events-merge-mode");
+    const confirmBtn = $("#btn-events-confirm-merge");
+    const statusEl = $("#events-merge-status");
+    if (!banner) return;
+    banner.classList.toggle("hidden", !eventMerge.active);
+    if (modeBtn) modeBtn.classList.toggle("hidden", eventMerge.active);
+    const ids = eventMerge.selected;
+    if (confirmBtn) confirmBtn.disabled = ids.length < 2;
+    if (!statusEl) return;
+    if (ids.length === 0) {
+      statusEl.textContent = "Vyberte 2 nebo více akcí, které patří k sobě.";
+    } else if (ids.length === 1) {
+      const first = scope.events.find((e) => e.id === ids[0]);
+      statusEl.textContent = `Vybrána 1 akce („${first ? first.name : "#" + ids[0]}“) — vyberte alespoň ještě jednu.`;
+    } else {
+      const first = scope.events.find((e) => e.id === ids[0]);
+      statusEl.textContent = `Vybráno ${ids.length} akcí — sloučí se do „${first ? first.name : "#" + ids[0]}“.`;
+    }
+  }
+
+  function enterEventMergeMode(initialEventId = null) {
+    eventMerge.active = true;
+    eventMerge.selected = initialEventId != null ? [Number(initialEventId)] : [];
+    const nameInput = $("#events-merge-name");
+    if (nameInput) nameInput.value = "";
+    syncEventMergeBanner();
+    renderEventGrid();
+  }
+
+  function exitEventMergeMode() {
+    eventMerge.active = false;
+    eventMerge.selected = [];
+    const nameInput = $("#events-merge-name");
+    if (nameInput) nameInput.value = "";
+    syncEventMergeBanner();
+    renderEventGrid();
+  }
+
+  function toggleEventMergeSelect(eventId) {
+    const id = Number(eventId);
+    const idx = eventMerge.selected.indexOf(id);
+    if (idx >= 0) eventMerge.selected.splice(idx, 1);
+    else eventMerge.selected.push(id);
+    syncEventMergeBanner();
+    renderEventGrid();
+  }
+
+  async function confirmEventMerge(btn) {
+    if (eventMerge.selected.length < 2) return;
+    const targetId = eventMerge.selected[0];
+    const sourceIds = eventMerge.selected.slice(1);
+    const customName = ($("#events-merge-name")?.value || "").trim() || null;
+    await withBusy(btn, async () => {
+      try {
+        const res = await apiJson("/api/events/merge", {
+          method: "POST",
+          body: JSON.stringify({ target_id: targetId, source_ids: sourceIds, name: customName }),
+        });
+        const merged = res.event;
+        showToast(`Sloučeno ${sourceIds.length + 1} akcí do „${merged ? merged.name : "akce"}“`);
+        exitEventMergeMode();
+        await Promise.all([loadCollectionsView(), loadScopes()]);
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+  }
+
   function renderEventGrid() {
     const q = ($("#events-filter").value || "").trim().toLowerCase();
     const list = scope.events.filter((e) => !q || `${e.name} ${e.city || ""} ${e.country || ""} ${e.date_range || ""}`.toLowerCase().includes(q));
     const grid = $("#event-grid");
     grid.innerHTML = "";
     $("#events-empty").classList.toggle("hidden", scope.events.length > 0);
+    syncEventMergeBanner();
     for (const e of list.slice(0, 300)) {
       const card = document.createElement("article");
-      card.className = "event-card";
+      const selIdx = eventMerge.selected.indexOf(e.id);
+      const isSelected = eventMerge.active && selIdx >= 0;
+      card.className = "event-card" + (eventMerge.active ? " merge-selectable" : "") + (isSelected ? " selected" : "");
       const vids = e.video_count ? `${plural(e.video_count, "video", "videa", "videí")} (${fmtLen(e.video_sec)})` : "";
       const photos = e.photo_count ? plural(e.photo_count, "fotka", "fotky", "fotek") : "";
+      const badge = isSelected ? `<span class="event-merge-badge">${selIdx === 0 ? "Cíl" : `#${selIdx + 1}`}</span>` : "";
       card.innerHTML = `
+        ${badge}
         <button type="button" class="coll-cover">${e.cover_thumb ? `<img src="${thumbUrl(e.cover_thumb)}" alt="" loading="lazy" />` : icon("calendar")}</button>
         <div class="coll-body">
           <strong title="${escHtml(e.name)}">${escHtml(e.name)}</strong>
           <span class="muted-xs">${escHtml([e.date_range, vids, photos].filter(Boolean).join(" · "))}</span>
           <div class="coll-actions">
-            <button type="button" class="btn-link" data-act="open">Zobrazit</button>
-            <button type="button" class="btn-link" data-act="rename">Přejmenovat</button>
+            ${eventMerge.active
+              ? `<button type="button" class="btn-link" data-act="select">${isSelected ? "Odebrat z výběru" : "Vybrat ke sloučení"}</button>`
+              : `<button type="button" class="btn-link" data-act="open">Zobrazit</button>
+                 <button type="button" class="btn-link" data-act="rename">Přejmenovat</button>
+                 <button type="button" class="btn-link" data-act="merge">Sloučit</button>`}
           </div>
         </div>`;
-      card.querySelector(".coll-cover").onclick = () => applyScope({ event_id: e.id });
-      card.querySelector('[data-act="open"]').onclick = () => applyScope({ event_id: e.id });
-      card.querySelector('[data-act="rename"]').onclick = async () => {
-        const name = prompt("Název akce:", e.name);
-        if (!name || !name.trim()) return;
-        await apiJson(`/api/events/${e.id}`, { method: "PATCH", body: JSON.stringify({ name: name.trim() }) });
-        loadCollectionsView();
-      };
+      if (eventMerge.active) {
+        card.onclick = () => toggleEventMergeSelect(e.id);
+        card.querySelector(".coll-cover").onclick = (ev) => { ev.stopPropagation(); toggleEventMergeSelect(e.id); };
+        card.querySelector('[data-act="select"]').onclick = (ev) => { ev.stopPropagation(); toggleEventMergeSelect(e.id); };
+      } else {
+        card.querySelector(".coll-cover").onclick = () => applyScope({ event_id: e.id });
+        card.querySelector('[data-act="open"]').onclick = () => applyScope({ event_id: e.id });
+        card.querySelector('[data-act="rename"]').onclick = async () => {
+          const name = prompt("Název akce:", e.name);
+          if (!name || !name.trim()) return;
+          await apiJson(`/api/events/${e.id}`, { method: "PATCH", body: JSON.stringify({ name: name.trim() }) });
+          await Promise.all([loadCollectionsView(), loadScopes()]);
+        };
+        card.querySelector('[data-act="merge"]').onclick = () => enterEventMergeMode(e.id);
+      }
       grid.appendChild(card);
     }
   }
@@ -6232,6 +6319,9 @@
       })
     );
     $("#events-filter").addEventListener("input", renderEventGrid);
+    $("#btn-events-merge-mode")?.addEventListener("click", () => enterEventMergeMode());
+    $("#btn-events-cancel-merge")?.addEventListener("click", exitEventMergeMode);
+    $("#btn-events-confirm-merge")?.addEventListener("click", (e) => confirmEventMerge(e.currentTarget));
     // Střih: historie
     $("#edit-undo").addEventListener("click", () => historyStep("undo"));
     $("#edit-redo").addEventListener("click", () => historyStep("redo"));

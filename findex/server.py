@@ -295,6 +295,12 @@ class EventRename(BaseModel):
     name: str = Field(min_length=1, max_length=160)
 
 
+class EventMergeRequest(BaseModel):
+    target_id: int
+    source_ids: List[int] = Field(min_length=1)
+    name: Optional[str] = Field(default=None, max_length=160)
+
+
 class SheetTile(BaseModel):
     media_id: int
     t: float = 0.0
@@ -1554,6 +1560,16 @@ def create_app(
             home_country=cfg.event_home_country,
             trip_max_gap_days=cfg.event_trip_max_gap_days,
         )
+        return {**res, "events": events_mod.list_events(db)}
+
+    @app.post("/api/events/merge")
+    def api_events_merge(payload: EventMergeRequest) -> Dict[str, Any]:
+        src = [int(s) for s in payload.source_ids if int(s) != int(payload.target_id)]
+        if not src:
+            raise HTTPException(status_code=400, detail="Vyberte alespoň dvě různé akce ke sloučení.")
+        res = events_mod.merge_events(db, payload.target_id, src, name=payload.name)
+        if not res:
+            raise HTTPException(status_code=404, detail="Některá z vybraných akcí nebyla nalezena.")
         return {**res, "events": events_mod.list_events(db)}
 
     @app.get("/api/events/{event_id}")

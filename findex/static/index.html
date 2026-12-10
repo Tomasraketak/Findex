@@ -735,7 +735,21 @@
 
       <div class="section-head-row">
         <h2 class="section-title">Akce</h2>
-        <input type="search" id="events-filter" class="input-sm" placeholder="Hledat akci, místo, rok…" />
+        <div class="events-head-actions">
+          <input type="search" id="events-filter" class="input-sm" placeholder="Hledat akci, místo, rok…" />
+          <button type="button" class="btn-secondary" id="btn-events-merge-mode">Sloučit akce</button>
+        </div>
+      </div>
+      <div class="merge-banner hidden" id="events-merge-banner">
+        <div>
+          <strong>Režim slučování akcí:</strong>
+          <span id="events-merge-status">Vyberte 2 nebo více akcí, které patří k sobě.</span>
+        </div>
+        <div class="merge-banner-actions">
+          <input type="text" id="events-merge-name" class="input-sm" placeholder="Název sloučené akce (volitelné)…" />
+          <button type="button" class="btn-primary" id="btn-events-confirm-merge" disabled>Sloučit vybrané</button>
+          <button type="button" class="btn-ghost" id="btn-events-cancel-merge">Zrušit</button>
+        </div>
       </div>
       <div class="event-grid" id="event-grid"></div>
       <p class="muted-sm hidden" id="events-empty">Zatím žádné akce — vzniknou z fotek a videí s datem pořízení (aspoň 3 v jednom dni a místě).</p>
