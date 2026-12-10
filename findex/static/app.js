@@ -821,16 +821,20 @@
     await openLightboxByMediaId(item.id, matchedStart, matchedSegments, true);
   }
 
+  let lightboxSeq = 0;
+
   async function openLightboxByMediaId(mediaId, seekSec = 0, matchedSegments = [], showNav = false) {
+    const seq = ++lightboxSeq;
     try {
       const detail = await apiJson(`/api/media/${mediaId}`);
+      if (seq !== lightboxSeq) return;
       if (!showNav) state.lightboxIndex = -1;
       state.lightboxDetail = detail;
       renderLightbox(detail, seekSec, matchedSegments, showNav);
       setupLightboxClip(detail);
       $("#lightbox-modal").classList.remove("hidden");
     } catch (e) {
-      showToast(`Nelze načíst detail: ${e.message}`, "err");
+      if (seq === lightboxSeq) showToast(`Nelze načíst detail: ${e.message}`, "err");
     }
   }
 
@@ -872,6 +876,7 @@
       img.alt = d.filename;
       img.src = d.hdd_connected ? `/api/media/${d.id}/original` : thumbUrl(d.thumb_rel_path);
       img.onerror = () => {
+        img.onerror = null;
         if (d.thumb_rel_path) img.src = thumbUrl(d.thumb_rel_path);
       };
       stage.appendChild(img);
@@ -3954,9 +3959,17 @@
   const MAP_PAGE = 90;
   const mapUi = {
     map: null, loading: null, base: null, layer: "dots", cluster: null, heat: null,
-    points: [], visible: [], shown: 0, key: null, total: 0, withoutGps: 0,
+    points: [], visible: [], clusterPoints: null, shown: 0, key: null, total: 0, withoutGps: 0,
     tilesOk: 0, tilesBad: 0, focus: null, hover: null, pendingFocus: null, moveTimer: null,
   };
+  const MAP_MAX_SPIDERFY = 24;
+
+  function clearMapHover() {
+    if (mapUi.hover && mapUi.map) {
+      try { mapUi.map.removeLayer(mapUi.hover); } catch (_) {}
+    }
+    mapUi.hover = null;
+  }
 
   function countFiles(n) {
     const w = n === 1 ? "soubor" : n >= 2 && n <= 4 ? "soubory" : "souborů";
@@ -4026,17 +4039,29 @@
   }
 
   function initMap() {
-    const map = L.map("map-canvas", { worldCopyJump: true, preferCanvas: true, zoomSnap: 0.5 }).setView([49.8, 15.5], 7);
+    // zoomSnap: 1 je nutný pro Leaflet.markercluster (vnitřně indexuje shluky podle celočíselného zoomu)
+    const map = L.map("map-canvas", { worldCopyJump: true, preferCanvas: true, zoomSnap: 1 }).setView([49.8, 15.5], 7);
     mapUi.map = map;
     setBasemap(localStorage.getItem("findex-map-base") || "dark");
+    map.on("movestart zoomstart", clearMapHover);
     map.on("moveend", () => {
       clearTimeout(mapUi.moveTimer);
-      mapUi.moveTimer = setTimeout(updateMapVisible, 120);
+      mapUi.moveTimer = setTimeout(() => {
+        if (!mapUi.clusterPoints) updateMapVisible();
+      }, 120);
     });
     map.on("popupopen", (e) => {
       const el = e.popup.getElement();
-      const img = el && el.querySelector("[data-open]");
-      if (img) img.onclick = () => openLightboxByMediaId(Number(img.dataset.open));
+      if (!el) return;
+      el.querySelectorAll("[data-open]").forEach((node) => {
+        node.onclick = (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (window.L && L.DomEvent) L.DomEvent.stopPropagation(ev);
+          clearMapHover();
+          openLightboxByMediaId(Number(node.dataset.open));
+        };
+      });
     });
   }
 
@@ -4050,14 +4075,38 @@
     return v >= 1000 ? `±${(v / 1000).toLocaleString("cs-CZ", { maximumFractionDigits: 1 })} km` : `±${Math.round(v / 10) * 10} m`;
   }
 
+  function showClusterInPanel(points) {
+    mapUi.clusterPoints = points;
+    mapUi.visible = points;
+    mapUi.shown = 0;
+    $("#map-grid").innerHTML = "";
+    const n = points.length;
+    $("#map-count").textContent = `Shluk: ${countFiles(n)}`;
+    $("#map-filters-note").textContent = "Vybrán shluk na stejném místě — prohlížejte fotky přímo tady.";
+    $("#map-cluster-clear")?.classList.remove("hidden");
+    $("#map-to-gallery").disabled = n === 0;
+    renderMapGrid();
+  }
+
+  function clearClusterSelection() {
+    mapUi.clusterPoints = null;
+    $("#map-cluster-clear")?.classList.add("hidden");
+    updateMapVisible();
+  }
+
   function buildMapLayers() {
+    clearMapHover();
+    mapUi.clusterPoints = null;
+    $("#map-cluster-clear")?.classList.add("hidden");
     if (mapUi.cluster) mapUi.map.removeLayer(mapUi.cluster);
     if (mapUi.heat) mapUi.map.removeLayer(mapUi.heat);
     mapUi.cluster = L.markerClusterGroup({
       chunkedLoading: true,
       showCoverageOnHover: false,
       maxClusterRadius: 48,
-      spiderfyOnMaxZoom: true,
+      // Vlastní klik na shluk: velký shluk na stejném bodě NESMÍ volat spiderfy (jinak stovky DOM uzlů zaseknou prohlížeč)
+      spiderfyOnMaxZoom: false,
+      zoomToBoundsOnClick: false,
       iconCreateFunction: (c) => {
         const n = c.getChildCount();
         const size = n < 10 ? 34 : n < 100 ? 40 : n < 1000 ? 48 : 56;
@@ -4068,12 +4117,43 @@
         });
       },
     });
+    mapUi.cluster.on("clusterclick", (ev) => {
+      const cl = ev.layer;
+      const count = cl.getChildCount();
+      const bounds = cl.getBounds();
+      const spanM = bounds.getNorthEast().distanceTo(bounds.getSouthWest());
+      const maxZ = mapUi.map.getMaxZoom() || 18;
+      if (spanM > 8 && mapUi.map.getZoom() < maxZ) {
+        mapUi.clusterPoints = null;
+        $("#map-cluster-clear")?.classList.add("hidden");
+        mapUi.map.fitBounds(bounds, { padding: [50, 50], maxZoom: maxZ });
+        return;
+      }
+      if (count <= MAP_MAX_SPIDERFY) {
+        cl.spiderfy();
+        return;
+      }
+      // Velký shluk na jednom místě (např. 300+ fotek ze stejného místa): místo zamrznutí otevři v pravém panelu
+      const pts = cl.getAllChildMarkers().map((m) => m._fxPoint).filter(Boolean);
+      pts.sort((a, b) => (b[4] || "").localeCompare(a[4] || ""));
+      showClusterInPanel(pts);
+      const first = pts[0];
+      if (first) {
+        const html = `${first[5] ? `<img src="${thumbUrl(first[5])}" alt="" data-open="${first[0]}" title="Otevřít první fotku" />` : ""}
+          <div class="fx-popup-meta">${countFiles(pts.length)} na tomto místě · zobrazeno v panelu vpravo · <button type="button" class="btn-link" data-open="${first[0]}">Otevřít první</button></div>`;
+        L.popup({ className: "fx-popup", closeButton: true, minWidth: 200 })
+          .setLatLng(cl.getLatLng())
+          .setContent(html)
+          .openOn(mapUi.map);
+      }
+    });
     const markers = mapUi.points.map((p) => {
       const m = L.marker([p[1], p[2]], { icon: pinIcon(p[3], p[6]), keyboard: false });
+      m._fxPoint = p;
       m.bindPopup(
         () =>
-          `${p[5] ? `<img src="${thumbUrl(p[5])}" alt="" data-open="${p[0]}" title="Otevřít" />` : `<button class="btn-link" data-open="${p[0]}">Otevřít</button>`}
-           <div class="fx-popup-meta">${p[3] === "v" ? "Video" : "Fotka"}${p[4] ? ` · ${escHtml(p[4])}` : ""}${p[6] ? ` · odhad ${fmtAccuracy(p[6])}` : ""}</div>`,
+          `${p[5] ? `<img src="${thumbUrl(p[5])}" alt="" data-open="${p[0]}" title="Otevřít" onerror="this.style.display='none'" />` : ""}
+           <div class="fx-popup-meta">${p[3] === "v" ? "Video" : "Fotka"}${p[4] ? ` · ${escHtml(p[4])}` : ""}${p[6] ? ` · odhad ${fmtAccuracy(p[6])}` : ""} · <button type="button" class="btn-link" data-open="${p[0]}">Otevřít</button></div>`,
         { className: "fx-popup", closeButton: false, minWidth: 180 }
       );
       return m;
@@ -4096,10 +4176,19 @@
     if (!mapUi.map || !mapUi.cluster) return;
     const wantDots = mapUi.layer !== "heat";
     const wantHeat = mapUi.layer !== "dots";
-    if (wantDots) mapUi.cluster.addTo(mapUi.map);
-    else mapUi.map.removeLayer(mapUi.cluster);
-    if (wantHeat) mapUi.heat.addTo(mapUi.map);
-    else mapUi.map.removeLayer(mapUi.heat);
+    if (wantDots) {
+      if (!mapUi.map.hasLayer(mapUi.cluster)) mapUi.cluster.addTo(mapUi.map);
+    } else if (mapUi.map.hasLayer(mapUi.cluster)) {
+      mapUi.map.removeLayer(mapUi.cluster);
+    }
+    const sz = mapUi.map.getSize();
+    if (wantHeat && sz && sz.x > 0 && sz.y > 0) {
+      if (!mapUi.map.hasLayer(mapUi.heat)) {
+        try { mapUi.heat.addTo(mapUi.map); } catch (_) {}
+      }
+    } else if (mapUi.heat && mapUi.map.hasLayer(mapUi.heat)) {
+      mapUi.map.removeLayer(mapUi.heat);
+    }
     $$("#map-layer-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.layer === mapUi.layer));
   }
 
@@ -4155,6 +4244,8 @@
 
   function updateMapVisible() {
     if (!mapUi.map) return;
+    mapUi.clusterPoints = null;
+    $("#map-cluster-clear")?.classList.add("hidden");
     const b = mapUi.map.getBounds();
     const pad = b.pad(0.02);
     // worldCopyJump může posunout délku o ±360°
@@ -4185,15 +4276,18 @@
       btn.className = "map-thumb";
       btn.title = p[4] || "";
       btn.innerHTML = `${p[5] ? `<img src="${thumbUrl(p[5])}" alt="" loading="lazy" />` : ""}${p[3] === "v" ? '<span class="map-thumb-badge">video</span>' : ""}`;
-      btn.addEventListener("click", () => openLightboxByMediaId(p[0]));
+      btn.addEventListener("click", () => {
+        clearMapHover();
+        openLightboxByMediaId(p[0]);
+      });
       btn.addEventListener("mouseenter", () => {
-        if (mapUi.hover) mapUi.map.removeLayer(mapUi.hover);
-        mapUi.hover = L.circleMarker([p[1], p[2]], { radius: 11, color: "#fff", weight: 2, fillColor: "#f5a51c", fillOpacity: 0.9 }).addTo(mapUi.map);
+        clearMapHover();
+        if (!mapUi.map) return;
+        try {
+          mapUi.hover = L.circleMarker([p[1], p[2]], { radius: 11, color: "#fff", weight: 2, fillColor: "#f5a51c", fillOpacity: 0.9 }).addTo(mapUi.map);
+        } catch (_) {}
       });
-      btn.addEventListener("mouseleave", () => {
-        if (mapUi.hover) mapUi.map.removeLayer(mapUi.hover);
-        mapUi.hover = null;
-      });
+      btn.addEventListener("mouseleave", clearMapHover);
       frag.appendChild(btn);
     }
     grid.appendChild(frag);
@@ -4216,8 +4310,9 @@
       return;
     }
     if (!mapUi.map) initMap();
-    // Kontejner byl skrytý — Leaflet musí přepočítat velikost
-    setTimeout(() => mapUi.map && mapUi.map.invalidateSize(), 0);
+    // Kontejner byl skrytý — Leaflet musí přepočítat velikost ještě před heatLayer / fitBounds
+    mapUi.map.invalidateSize(false);
+    setTimeout(() => mapUi.map && mapUi.map.invalidateSize(false), 50);
     await loadMapPoints();
     if (mapUi.pendingFocus) focusOnMap(mapUi.pendingFocus);
   }
@@ -5608,6 +5703,7 @@
     $("#map-fit").addEventListener("click", fitMapToPoints);
     $("#map-more").addEventListener("click", renderMapGrid);
     $("#map-to-gallery").addEventListener("click", mapAreaToGallery);
+    $("#map-cluster-clear")?.addEventListener("click", clearClusterSelection);
     $("#index-modal").addEventListener("click", (e) => {
       if (e.target.id === "index-modal") closeIndexModal();
     });
