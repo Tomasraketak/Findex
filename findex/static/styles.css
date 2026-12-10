@@ -1523,7 +1523,7 @@ input[type="checkbox"] {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  z-index: 2000;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2355,7 +2355,7 @@ input[type="checkbox"] {
   position: fixed;
   right: 20px;
   bottom: 20px;
-  z-index: 200;
+  z-index: 2200;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -3626,7 +3626,7 @@ kbd {
   height: calc(100vh - var(--topbar-h));
   height: calc(100dvh - var(--topbar-h));
 }
-.map-stage { position: relative; min-height: 0; }
+.map-stage { position: relative; min-height: 0; z-index: 0; isolation: isolate; }
 #map-canvas { position: absolute; inset: 0; background: #11131d; }
 #map-canvas.map-base-dark .leaflet-tile-pane {
   filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(92%) saturate(85%);
@@ -4941,9 +4941,9 @@ kbd {
 .geo-help { margin-top: 8px; }
 .geo-help summary { cursor: pointer; }
 .geo-help ul { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
-#loc-modal { z-index: 120; }
+#loc-modal { z-index: 2100; }
 .loc-card { width: min(720px, 96vw); }
-.loc-map { height: min(380px, 48vh); border-radius: 10px; overflow: hidden; margin: 8px 0 12px; background: #11131c; }
+.loc-map { position: relative; z-index: 0; isolation: isolate; height: min(380px, 48vh); border-radius: 10px; overflow: hidden; margin: 8px 0 12px; background: #11131c; }
 .loc-scope { border: 0; padding: 0; margin: 8px 0 0; display: grid; gap: 4px; }
 .loc-scope legend { margin-bottom: 4px; }
 .lb-loc-note { display: block; font-size: 11.5px; color: var(--color-muted); margin-top: 2px; }
