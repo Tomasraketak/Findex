@@ -337,6 +337,14 @@
               </select>
               <button type="button" class="btn-ghost btn-xs" id="btn-save-search" title="Uložit aktuální dotaz a filtry"><svg class="icon"><use href="#i-star"/></svg>Uložit</button>
             </div>
+            <div class="export-wrap">
+              <select id="export-results-select" class="select-xs" title="Hromadně vyexportovat všechny vyfiltrované fotky a videa (názvy, umístění na disku, čas, místo, osoby, AI popis, hodnocení…)" aria-label="Exportovat vyfiltrované výsledky">
+                <option value="">Exportovat vše…</option>
+                <option value="csv">CSV tabulka (Excel)</option>
+                <option value="txt">TXT přehled</option>
+                <option value="json">JSON (všechna data)</option>
+              </select>
+            </div>
             <div class="sort-wrap">
               <label for="sort-select" class="muted-xs">Řazení:</label>
               <select id="sort-select" class="select-xs">

@@ -4715,7 +4715,8 @@ kbd {
 .qf-usable { padding: 6px 0 2px; font-size: 13px; }
 .qf-status:empty { display: none; }
 
-.saved-wrap { display: inline-flex; align-items: center; gap: 6px; }
+.saved-wrap,
+.export-wrap { display: inline-flex; align-items: center; gap: 6px; }
 .saved-wrap .icon { width: 14px; height: 14px; }
 
 .mini-tag.warn { border-color: rgba(242, 119, 122, 0.45); color: var(--color-danger); }

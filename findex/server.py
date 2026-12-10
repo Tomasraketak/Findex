@@ -1841,6 +1841,129 @@ def create_app(
         )
         return search_engine.search(sq)
 
+    @app.get("/api/search/export")
+    def api_search_export(
+        fmt: str = Query(default="csv", description="csv | txt | json"),
+        q: str = Query(default=""),
+        mode: str = Query(default="all"),
+        media_type: str = Query(default="all"),
+        date_from: Optional[str] = Query(default=None),
+        date_to: Optional[str] = Query(default=None),
+        time_from: Optional[str] = Query(default=None),
+        time_to: Optional[str] = Query(default=None),
+        location: Optional[str] = Query(default=None),
+        camera: Optional[str] = Query(default=None),
+        objects: Optional[str] = Query(default=None),
+        person_ids: Optional[str] = Query(default=None),
+        custom_object_ids: Optional[str] = Query(default=None),
+        source_ids: Optional[str] = Query(default=None),
+        folder: Optional[str] = Query(default=None),
+        bbox: Optional[str] = Query(default=None),
+        sort: str = Query(default="relevance"),
+        view: str = Query(default="files"),
+        min_duration: Optional[float] = Query(default=None, ge=0),
+        max_duration: Optional[float] = Query(default=None, ge=0),
+        orientation: Optional[str] = Query(default=None),
+        min_resolution: Optional[int] = Query(default=None, ge=0),
+        min_fps: Optional[float] = Query(default=None, ge=0),
+        usable_only: bool = Query(default=False),
+        sound: str = Query(default=""),
+        shot_type: Optional[str] = Query(default=None),
+        event_id: Optional[int] = Query(default=None),
+        collection_id: Optional[int] = Query(default=None),
+        similar_media_id: Optional[int] = Query(default=None),
+        similar_t: Optional[float] = Query(default=None, ge=0),
+    ) -> Response:
+        """Hromadný export všech vyfiltrovaných výsledků (CSV / TXT / JSON) včetně cest, osob, AI popisů a hodnocení."""
+        import datetime as _dt
+        from findex.search_export import enrich_export_rows, format_search_export
+
+        obj_list = [o.strip() for o in (objects or "").split(",") if o.strip()]
+        pid_list = [int(x) for x in (person_ids or "").split(",") if x.strip().isdigit()]
+        co_list = [int(x) for x in (custom_object_ids or "").split(",") if x.strip().isdigit()]
+
+        def _make_sq(offset: int, limit: int) -> SearchQuery:
+            return SearchQuery(
+                q=q,
+                custom_object_ids=co_list,
+                source_ids=_ids(source_ids),
+                mode=mode,
+                media_type=media_type,
+                date_from=date_from or None,
+                date_to=date_to or None,
+                time_from=time_from or None,
+                time_to=time_to or None,
+                location=location or None,
+                camera=camera or None,
+                objects=obj_list,
+                person_ids=pid_list,
+                folder=folder or None,
+                bbox=_parse_bbox(bbox),
+                sort=sort,
+                limit=limit,
+                offset=offset,
+                view=view,
+                min_duration=min_duration,
+                max_duration=max_duration,
+                orientation=orientation or None,
+                min_resolution=min_resolution,
+                min_fps=min_fps,
+                usable_only=usable_only,
+                sound=sound or "",
+                shot_type=shot_type or None,
+                event_id=event_id,
+                collection_id=collection_id,
+            )
+
+        all_items: List[Dict[str, Any]] = []
+        page_size = 500
+        max_export = 50000
+        offset = 0
+        while len(all_items) < max_export:
+            sq = _make_sq(offset, min(page_size, max_export - len(all_items)))
+            if similar_media_id is not None:
+                try:
+                    page = search_engine.similar(similar_media_id, similar_t, sq)
+                except KeyError:
+                    raise HTTPException(status_code=404, detail="Referenční médium nebylo nalezeno.")
+            else:
+                page = search_engine.search(sq)
+            chunk = page.get("items") or []
+            all_items.extend(chunk)
+            total = int(page.get("total") or 0)
+            offset += len(chunk)
+            if not chunk or offset >= total:
+                break
+
+        note_parts = []
+        if q.strip():
+            note_parts.append(f"dotaz: {q.strip()}")
+        if media_type and media_type != "all":
+            note_parts.append(f"typ: {media_type}")
+        if date_from or date_to:
+            note_parts.append(f"datum: {date_from or '…'}–{date_to or '…'}")
+        if location:
+            note_parts.append(f"místo: {location}")
+        if camera:
+            note_parts.append(f"zařízení: {camera}")
+        if folder:
+            note_parts.append(f"složka: {folder}")
+        if sound:
+            note_parts.append(f"zvuk: {sound}")
+        if usable_only:
+            note_parts.append("jen použitelné")
+        if similar_media_id is not None:
+            note_parts.append(f"podobné k #{similar_media_id}")
+
+        rows = enrich_export_rows(db, cfg, all_items)
+        payload, media_type_hdr, ext = format_search_export(rows, fmt=fmt, query_note=" · ".join(note_parts))
+        stamp = _dt.datetime.now().strftime("%Y-%m-%d")
+        return Response(
+            content=payload,
+            media_type=media_type_hdr,
+            headers={"Content-Disposition": f'attachment; filename="findex_export_{stamp}.{ext}"'},
+        )
+
     @app.get("/api/similar")
     def api_similar(
         media_id: int = Query(...),

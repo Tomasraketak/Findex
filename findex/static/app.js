@@ -717,10 +717,41 @@
         aiFlag;
       $("#load-more-wrap").classList.toggle("hidden", shown >= data.total);
       $("#gallery-empty").classList.toggle("hidden", data.total > 0 || Boolean(state.status && !state.status.stats.total_files));
+      const expSel = $("#export-results-select");
+      if (expSel) {
+        expSel.disabled = data.total === 0;
+        const firstOpt = expSel.options[0];
+        if (firstOpt) {
+          firstOpt.textContent = data.total > 0
+            ? `Exportovat vše (${data.total.toLocaleString("cs-CZ")})…`
+            : "Exportovat vše…";
+        }
+      }
       if (reset && shown < data.total) requestAnimationFrame(maybeAutoLoadMore);
     } catch (e) {
       if (seq === searchSeq) showToast(`Chyba vyhledávání: ${e.message}`, "err");
     }
+  }
+
+  function exportSearchResults(fmt) {
+    if (!fmt) return;
+    if (!state.search.total) {
+      showToast("Žádné vyfiltrované položky k exportu.");
+      return;
+    }
+    const params = filterParams();
+    if (state.search.bbox) params.set("bbox", state.search.bbox.join(","));
+    params.set("sort", state.search.sort);
+    params.set("view", state.search.view);
+    const sim = state.search.similar;
+    if (sim) {
+      params.set("similar_media_id", String(sim.media_id));
+      if (sim.t != null) params.set("similar_t", String(sim.t));
+    }
+    params.set("fmt", fmt);
+    const total = state.search.total;
+    showToast(`Exportuji ${total.toLocaleString("cs-CZ")} položek (${fmt.toUpperCase()})…`, "ok");
+    window.location.href = `/api/search/export?${params.toString()}`;
   }
 
   function renderMediaGrid(reset) {
@@ -5381,6 +5412,14 @@
       state.search.sort = e.target.value;
       runSearch(true);
     });
+    const exportSel = $("#export-results-select");
+    if (exportSel) {
+      exportSel.addEventListener("change", (e) => {
+        const fmt = e.target.value;
+        e.target.value = "";
+        if (fmt) exportSearchResults(fmt);
+      });
+    }
     $("#btn-clear-filters").addEventListener("click", () => {
       state.search.q = "";
       state.search.mode = "all";
