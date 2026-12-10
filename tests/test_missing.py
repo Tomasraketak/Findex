@@ -28,25 +28,41 @@ def test_missing_report_fix_and_remove():
         t0 = time.time()
         while c.get("/api/index/status").json()["running"] and time.time() - t0 < 60:
             time.sleep(0.1)
-        db = app.state.index_jobs.db if hasattr(app.state.index_jobs, "db") else app.state.ai_engine.db
+        db = app.state.ai_engine.db
         assert db._get_conn().execute("SELECT COUNT(*) FROM media_files").fetchone()[0] == 5
 
-        # Jen jinak zapsané jméno, smazaný soubor, smazaná složka
+        conn = db._get_conn()
+        ok_row = dict(conn.execute("SELECT * FROM media_files WHERE filename = 'ok.jpg'").fetchone())
+        cols = [k for k in ok_row if k != "id"]
+        with db.transaction() as tx:  # starý dvojník: stejný soubor pod cestou, která už neplatí
+            r = dict(ok_row, rel_path="stara/ok.jpg", folder="stara")
+            tx.execute(f"INSERT INTO media_files({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                       [r[k] for k in cols])
+        x_id = conn.execute("SELECT id FROM media_files WHERE filename = 'x.jpg'").fetchone()[0]
+
+        # Jen jinak zapsané jméno, smazaný soubor, smazaná složka, přesunutý soubor
         (arch / "vylet/Fotka.jpg").rename(arch / "vylet/fotka.JPG")
         (arch / "vylet/zmizi.jpg").unlink()
-        for p in (arch / "smazana").iterdir():
-            p.unlink()
+        (arch / "jinam").mkdir()
+        (arch / "smazana/x.jpg").rename(arch / "jinam/x.jpg")
+        (arch / "smazana/y.jpg").unlink()
         (arch / "smazana").rmdir()
+        before = sorted(str(p.relative_to(arch)) for p in arch.rglob("*"))
 
         rep = c.get("/api/originals/missing").json()
-        assert rep["counts"] == {"source_offline": 0, "folder_missing": 2, "file_missing": 1, "name_differs": 1}, rep
-        assert rep["renamed"] == 1 and rep["removable"] == 3
-        assert {f["folder"] for f in rep["folders"]} >= {"smazana", "vylet"}
+        assert rep["counts"] == {"source_offline": 0, "moved": 1, "duplicate_record": 1, "folder_missing": 1,
+                                 "file_missing": 1, "name_differs": 1}, rep
+        assert rep["renamed"] == 1 and rep["relinked"] == 1 and rep["removable"] == 3
+        assert {f["folder"] for f in rep["folders"]} >= {"smazana", "vylet", "stara"}
+        moved = conn.execute("SELECT rel_path FROM media_files WHERE id = ?", (x_id,)).fetchone()[0]
+        assert moved == "jinam/x.jpg"
 
         rep2 = c.get("/api/originals/missing").json()
-        assert rep2["counts"]["name_differs"] == 0 and rep2["missing"] == 3
+        assert rep2["counts"]["name_differs"] == 0 and rep2["counts"]["moved"] == 0 and rep2["missing"] == 3
 
         res = c.post("/api/originals/missing/remove").json()
         assert res["removed"] == 3
         rep3 = c.get("/api/originals/missing").json()
-        assert rep3["missing"] == 0 and rep3["total"] == 2
+        assert rep3["missing"] == 0 and rep3["total"] == 3
+        # Na disku se nic nezměnilo — kontrola ani úklid nic nemažou
+        assert sorted(str(p.relative_to(arch)) for p in arch.rglob("*")) == before

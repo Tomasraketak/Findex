@@ -1206,6 +1206,8 @@
     folder_missing: "Pokud složku jen přejmenujete zpět nebo ji přesunete do zdroje, příští indexace soubory přepojí bez nového počítání. Jinak je odeberte z indexu.",
     file_missing: "Smazané soubory odeberte z indexu. Přesunuté do jiné složky zdroje se po indexaci přepojí samy.",
     name_differs: "",
+    moved: "",
+    duplicate_record: "Soubor je v indexu i pod správnou cestou, tenhle starý záznam jde bez obav odebrat.",
   };
 
   async function checkMissing(manual) {
@@ -1226,7 +1228,11 @@
   function renderMissing(rep, manual) {
     const panel = $("#missing-panel");
     const fmt = (n) => Number(n || 0).toLocaleString("cs-CZ");
-    if (!rep || (!rep.missing && !rep.renamed)) {
+    const cnt = (rep && rep.counts) || {};
+    const gone = (cnt.file_missing || 0) + (cnt.folder_missing || 0) + (cnt.source_offline || 0);
+    const dupes = cnt.duplicate_record || 0;
+    const fixedNow = ((rep && rep.renamed) || 0) + ((rep && rep.relinked) || 0);
+    if (!rep || (!gone && !dupes && !fixedNow)) {
       if (manual) {
         $("#missing-title").textContent = "Všechny originály jsou na disku";
         panel.classList.remove("warn"); panel.classList.add("ok");
@@ -1241,29 +1247,31 @@
       return;
     }
     panel.classList.remove("hidden");
-    panel.classList.toggle("warn", !!rep.missing);
-    panel.classList.toggle("ok", !rep.missing);
-    $("#missing-title").textContent = rep.missing
-      ? `${fmt(rep.missing)} souborů v indexu nemá originál na disku`
-      : "Všechny originály jsou na disku";
+    panel.classList.toggle("warn", !!gone);
+    panel.classList.toggle("ok", !gone);
+    $("#missing-title").textContent = gone
+      ? `${fmt(gone)} souborů v indexu nemá originál na disku`
+      : dupes
+        ? `${fmt(dupes)} starých dvojníků v indexu — soubory na disku jsou`
+        : "Všechny originály jsou na disku";
     const vids = rep.by_type && rep.by_type.video ? Object.values(rep.by_type.video).reduce((a, b) => a + b, 0) : 0;
     $("#missing-line").textContent =
       `z ${fmt(rep.total)} v indexu` + (vids ? ` · z toho ${fmt(vids)} videí` : "") +
       " — tyto soubory úlohy na pozadí přeskakují (přepis řeči i hodnocení záběrů potřebují originál)." +
-      (rep.renamed ? ` Přepojeno ${fmt(rep.renamed)} souborů s jinak zapsaným jménem.` : "");
+      (fixedNow ? ` Přepojeno ${fmt(fixedNow)} souborů, které jsou na disku jinde nebo s jinak zapsaným jménem — popisy zůstaly.` : "");
     $("#missing-reasons").innerHTML = Object.entries(rep.counts || {})
-      .filter(([k, n]) => n > 0 && k !== "name_differs")
+      .filter(([k, n]) => n > 0 && k !== "name_differs" && k !== "moved")
       .map(([k, n]) => `<li><b>${fmt(n)}</b> — ${escHtml(rep.reasons[k] || k)}. ${escHtml(MISSING_HINTS[k] || "")}</li>`)
       .join("");
     const folders = rep.folders || [];
     $("#missing-details").classList.toggle("hidden", !folders.length);
     $("#missing-folders").innerHTML = folders
-      .filter((f) => f.reason !== "name_differs")
+      .filter((f) => f.reason !== "name_differs" && f.reason !== "moved")
       .map((f) => `<li>${escHtml(f.source)}: <code>${escHtml(f.folder)}</code> — ${fmt(f.count)} (${escHtml(rep.reasons[f.reason] || f.reason)})</li>`)
       .join("");
     const rm = $("#missing-remove");
     rm.classList.toggle("hidden", !rep.removable);
-    rm.textContent = `Odebrat z indexu ${fmt(rep.removable)} smazaných`;
+    rm.textContent = `Odebrat ${fmt(rep.removable)} záznamů z indexu (na disku se nic nemaže)`;
     $("#missing-note").textContent = rep.counts && rep.counts.source_offline
       ? "Záznamy z odpojených disků se neodebírají — disk se může vrátit."
       : "";
@@ -1271,7 +1279,7 @@
 
   async function removeMissing() {
     const btn = $("#missing-remove");
-    if (!confirm("Odebrat z indexu záznamy souborů, které na disku už nejsou? Na disku se nic nemaže; popisy a obličeje těchto souborů z indexu zmizí.")) return;
+    if (!confirm("Odebrat z indexu záznamy souborů, které na disku nejsou, a staré dvojníky? Žádný soubor na disku se nesmaže ani nepřesune — zmizí jen řádky v databázi Findexu (a jejich popisy).")) return;
     btn.disabled = true;
     try {
       const res = await apiJson("/api/originals/missing/remove", { method: "POST" });

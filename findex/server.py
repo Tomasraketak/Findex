@@ -1994,6 +1994,7 @@ def create_app(
         """Které záznamy nemají originál na disku a proč (jen čtení z disku). Jména s jiným zápisem rovnou přepojí."""
         rep = missing_mod.check_originals(db, cfg)
         rep["renamed"] = missing_mod.fix_names(db, rep.pop("_fixes"))
+        rep["relinked"] = missing_mod.relink_moved(db, rep.pop("_moves"))
         return rep
 
     @app.post("/api/originals/missing/remove")

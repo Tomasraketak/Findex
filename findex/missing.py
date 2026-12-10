@@ -21,6 +21,8 @@ from .db import FindexDB
 
 REASONS = {
     "source_offline": "disk nebo složka zdroje není připojená",
+    "moved": "soubor je na disku jinde (jiná složka nebo jiný zdroj) — přepojí se sám, popisy zůstanou",
+    "duplicate_record": "soubor je na disku a v indexu je ještě jednou pod jinou cestou — tenhle záznam je jen starý dvojník",
     "folder_missing": "složka už na disku není (smazaná, přejmenovaná nebo přesunutá)",
     "file_missing": "soubor ve složce už není (smazaný nebo přesunutý)",
     "name_differs": "jméno se liší jen velikostí písmen nebo diakritikou — opraví se samo",
@@ -59,7 +61,24 @@ def check_originals(db: FindexDB, config: FindexConfig, sample: int = 200) -> Di
     folders: Dict[Tuple[int, str, str], int] = {}
     items: List[Dict[str, Any]] = []
     fixes: List[Tuple[int, str, str]] = []  # (media_id, nový rel_path, nové jméno)
+    moves: List[Tuple[int, int, str]] = []  # (media_id, nový source_id, nový rel_path)
+    lost: List[Tuple[Any, int, str, str, str]] = []  # (row, sid, rel, folder, reason) — ke druhému průchodu
     ok = 0
+
+    def _tally(reason: str) -> None:
+        counts[reason] += 1
+
+    def record(r: Any, sid: int, rel: str, folder: str, reason: str) -> None:
+        mt = str(r["media_type"] or "photo")
+        by_type.setdefault(mt, {}).setdefault(reason, 0)
+        by_type[mt][reason] += 1
+        fk = (sid, folder, reason)
+        folders[fk] = folders.get(fk, 0) + 1
+        if len(items) < sample:
+            items.append({
+                "id": int(r["id"]), "source_id": sid, "source": labels.get(sid, f"zdroj {sid}"), "rel_path": rel,
+                "media_type": mt, "reason": reason,
+            })
 
     for r in rows:
         sid = int(r["source_id"] or 1)
@@ -88,17 +107,29 @@ def check_originals(db: FindexDB, config: FindexConfig, sample: int = 200) -> Di
                     fixes.append((int(r["id"]), f"{folder}/{real}" if folder else real, real))
                 else:
                     reason = "file_missing"
-        counts[reason] += 1
-        mt = str(r["media_type"] or "photo")
-        by_type.setdefault(mt, {}).setdefault(reason, 0)
-        by_type[mt][reason] += 1
-        fk = (sid, folder, reason)
-        folders[fk] = folders.get(fk, 0) + 1
-        if len(items) < sample:
-            items.append({
-                "id": int(r["id"]), "source_id": sid, "source": labels.get(sid, f"zdroj {sid}"), "rel_path": rel,
-                "media_type": mt, "reason": reason,
-            })
+        if reason in ("file_missing", "folder_missing"):
+            lost.append((r, sid, rel, folder, reason))
+            continue
+        _tally(reason)
+        record(r, sid, rel, folder, reason)
+
+    # Druhý průchod: nejsou „chybějící“ soubory jen jinde? (stejné jméno a velikost kdekoli v připojených zdrojích)
+    if lost:
+        indexed = {(int(x["source_id"] or 1), str(x["rel_path"]).replace("\\", "/")) for x in rows}
+        disk = _disk_by_name_size(roots)
+        claimed: set = set()
+        for r, sid, rel, folder, reason in lost:
+            key = (_norm(str(r["filename"] or rel.rpartition("/")[2])), int(r["file_size"] or -1))
+            hits = disk.get(key, [])
+            free = [h for h in hits if h not in indexed and h not in claimed]
+            if free:
+                claimed.add(free[0])
+                moves.append((int(r["id"]), free[0][0], free[0][1]))
+                reason = "moved"
+            elif hits:
+                reason = "duplicate_record"
+            _tally(reason)
+            record(r, sid, rel, folder, reason)
 
     top_folders = sorted(folders.items(), key=lambda kv: -kv[1])[:30]
     return {
@@ -113,9 +144,59 @@ def check_originals(db: FindexDB, config: FindexConfig, sample: int = 200) -> Di
             for (s, f, why), n in top_folders
         ],
         "items": items,
-        "removable": counts["folder_missing"] + counts["file_missing"],
+        "removable": counts["folder_missing"] + counts["file_missing"] + counts["duplicate_record"],
         "_fixes": fixes,
+        "_moves": moves,
     }
+
+
+_SKIP_DIRS = {"$RECYCLE.BIN", "System Volume Information", "@eaDir", "__pycache__"}
+
+
+def _disk_by_name_size(roots: Dict[int, Optional[Path]]) -> Dict[Tuple[str, int], List[Tuple[int, str]]]:
+    """Všechny soubory v připojených zdrojích podle (jméno, velikost) — jen výpis složek, nic se neotevírá."""
+    out: Dict[Tuple[str, int], List[Tuple[int, str]]] = {}
+    for sid, root in roots.items():
+        if root is None:
+            continue
+        stack = [(str(root), "")]
+        while stack:
+            cur, rel_dir = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for e in it:
+                        if e.name.startswith("."):
+                            continue
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                if e.name not in _SKIP_DIRS:
+                                    stack.append((e.path, f"{rel_dir}/{e.name}" if rel_dir else e.name))
+                            elif e.is_file():
+                                rel = f"{rel_dir}/{e.name}" if rel_dir else e.name
+                                out.setdefault((_norm(e.name), int(e.stat().st_size)), []).append((sid, rel))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    return out
+
+
+def relink_moved(db: FindexDB, moves: List[Tuple[int, int, str]]) -> int:
+    """Přepojí záznamy na soubor, který se našel jinde (popisy, obličeje i vektory zůstanou)."""
+    done = 0
+    for mid, sid, rel in moves:
+        folder, _, name = rel.rpartition("/")
+        try:
+            with db.transaction() as tx:
+                tx.execute(
+                    "UPDATE media_files SET source_id = ?, rel_path = ?, folder = ?, filename = ? WHERE id = ?",
+                    (sid, rel, folder, name, mid),
+                )
+            db.sync_fts_for_media_ids([mid])
+            done += 1
+        except Exception:  # noqa: BLE001 — mezitím ho zaindexovala indexace (UNIQUE) → zůstane dvojníkem
+            continue
+    return done
 
 
 def fix_names(db: FindexDB, fixes: List[Tuple[int, str, str]]) -> int:
@@ -138,10 +219,10 @@ def remove_missing(
     conn = db._get_conn()
     n_rows = int(conn.execute("SELECT COUNT(*) FROM media_files").fetchone()[0])
     full = check_originals(db, config, sample=n_rows + 1)
-    fixed = fix_names(db, full["_fixes"])
+    fixed = fix_names(db, full["_fixes"]) + relink_moved(db, full["_moves"])
     removed = 0
     for it in full["items"]:
-        if it["reason"] in ("folder_missing", "file_missing"):
+        if it["reason"] in ("folder_missing", "file_missing", "duplicate_record"):
             forget(it["source_id"], it["rel_path"])
             removed += 1
     return {"removed": removed, "renamed": fixed, "kept_offline": full["counts"]["source_offline"]}

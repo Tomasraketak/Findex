@@ -323,7 +323,7 @@ def test_api_end_to_end():
 
     from findex.server import create_app
 
-    with tempfile.TemporaryDirectory() as t:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:
         tmp = Path(t)
         arch = tmp / "arch"
         arch.mkdir()
@@ -392,3 +392,5 @@ def test_api_end_to_end():
         assert r["media"]["gps_source"] != "manual"
         tr_id = c.get("/api/geo/status").json()["tracks"][0]["id"]
         assert c.delete(f"/api/geo/tracks/{tr_id}").status_code == 200
+        wait("/api/geo/status")
+        time.sleep(0.5)  # přepočet akcí běží na pozadí ve vlastním vlákně
