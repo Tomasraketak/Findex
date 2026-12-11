@@ -17,6 +17,7 @@ Architektura producer-consumer:
 from __future__ import annotations
 
 import datetime
+import gc
 import logging
 import os
 import queue
@@ -36,6 +37,8 @@ from findex.config import (
     FindexConfig,
     PHOTO_EXTENSIONS,
     VIDEO_EXTENSIONS,
+    clear_resolve_cache,
+    relative_subpath,
     resolve_archive_root,
     source_statuses,
 )
@@ -61,7 +64,42 @@ from findex.vision import (
 logger = logging.getLogger(__name__)
 
 _SENTINEL = object()
-_IGNORED_DIRS = frozenset({"$RECYCLE.BIN", "System Volume Information", "@eaDir", "__pycache__"})
+# Systémové, odpadkové a vývojářské složky, které při indexaci celého disku nikdy nechceme procházet
+_IGNORED_DIRS_LOWER = frozenset(
+    {
+        "$recycle.bin",
+        "system volume information",
+        "recovery",
+        "config.msi",
+        "msocache",
+        "perflogs",
+        "found.000",
+        "$windows.~bt",
+        "$windows.~ws",
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "windowsapps",
+        "@eadir",
+        "#recycle",
+        "lost+found",
+        "__macosx",
+        "__pycache__",
+        "node_modules",
+    }
+)
+_MAX_PHOTO_BYTES = 300 * 1024 * 1024  # 300 MB ochrana proti poškozeným obřím souborům v RAM
+
+
+def _cuda_empty_cache() -> None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def _put_cancellable(q: "queue.Queue[Any]", item: Any, stop_event: threading.Event) -> bool:
@@ -323,6 +361,27 @@ class ArchiveIndexer:
         skipped = 0
 
         root_resolved = archive_root.resolve()
+        # Nikdy neindexovat vlastní interní data Findexu (náhledy WebP, výřezy obličejů…),
+        # pokud leží na stejném disku, který uživatel indexuje celý.
+        excluded_roots: List[str] = []
+        for p in (
+            self.config.data_path,
+            self.config.thumbs_dir,
+            self.config.faces_dir,
+            self.config.custom_objects_dir,
+            self.config.models_cache_path,
+        ):
+            try:
+                excluded_roots.append(str(Path(p).resolve()))
+            except OSError:
+                pass
+
+        def _is_excluded_dir(abs_dir_path: str) -> bool:
+            for ex in excluded_roots:
+                if relative_subpath(abs_dir_path, ex) == "":
+                    return True
+            return False
+
         scanned = 0
         # Iterativní zásobník (abs_dir, rel_dir_posix) zachovávající deterministické setříděné pořadí
         stack: List[Tuple[str, str]] = [(str(root_resolved), "")]
@@ -342,7 +401,7 @@ class ArchiveIndexer:
                             continue
                         try:
                             if entry.is_dir(follow_symlinks=False):
-                                if name not in _IGNORED_DIRS:
+                                if name.lower() not in _IGNORED_DIRS_LOWER and not _is_excluded_dir(entry.path):
                                     sub_rel = f"{rel_dir}/{name}" if rel_dir else name
                                     subdirs.append((entry.path, sub_rel))
                                 continue
@@ -438,10 +497,9 @@ class ArchiveIndexer:
                 gone.setdefault((name, int(size)), []).append((mid, float(mtime), rel))
         if not gone:
             return photos, videos, 0
-        relinked = 0
+        pending_updates: List[Tuple[int, str, str, str, float]] = []
 
         def keep(c: ScanCandidate) -> bool:
-            nonlocal relinked
             if c.rel_path in existing:
                 return True  # změněný soubor na stejném místě → indexovat
             pool = gone.get((c.filename.lower(), int(c.file_size)))
@@ -450,13 +508,13 @@ class ArchiveIndexer:
             for i, (mid, mtime, _old) in enumerate(pool):
                 if same_file_signature(c.file_size, mtime, c.file_size, c.mtime):
                     pool.pop(i)
-                    self.db.relink_media(mid, c.rel_path, c.folder, c.filename, c.mtime)
-                    relinked += 1
+                    pending_updates.append((int(mid), c.rel_path, c.folder, c.filename, float(c.mtime)))
                     return False
             return True
 
         photos = [c for c in photos if keep(c)]
         videos = [c for c in videos if keep(c)]
+        relinked = self.db.relink_media_batch(pending_updates) if pending_updates else 0
         self.relinked += relinked
         if relinked:
             logger.info("Přesunuté soubory: %d přepojeno bez nové indexace", relinked)
@@ -512,15 +570,42 @@ class ArchiveIndexer:
         ok_items = [p for p in batch if p.error is None and p.rgb_image is not None]
         err_items = [p for p in batch if p.error is not None or p.rgb_image is None]
 
-        # 1. SigLIP 2 embeddingy (dávkově na GPU)
+        # 1. SigLIP 2 embeddingy (dávkově na GPU, s půlením při OOM nebo chybě jednoho obrázku)
         visual_vecs: Optional[np.ndarray] = None
         if ok_items and self.config.enable_siglip:
-            visual_vecs = self.vision.encode_images([p.rgb_image for p in ok_items])  # type: ignore[arg-type]
+            try:
+                visual_vecs = self.vision.encode_images([p.rgb_image for p in ok_items])  # type: ignore[arg-type]
+            except Exception as exc:
+                _cuda_empty_cache()
+                gc.collect()
+                if len(batch) > 1:
+                    logger.warning("GPU dávka SigLIP (%d fotek) selhala (%s) — dělím na poloviny", len(batch), exc)
+                    mid_i = len(batch) // 2
+                    ok1, err1 = self._commit_photo_batch(batch[:mid_i])
+                    ok2, err2 = self._commit_photo_batch(batch[mid_i:])
+                    return ok1 + ok2, err1 + err2
+                logger.warning("SigLIP selhal pro %s: %s", ok_items[0].candidate.rel_path, exc)
+                self._log_file_error(ok_items[0].candidate.rel_path, exc)
+                ok_items[0].error = f"GPU chyba (SigLIP): {exc}"
+                err_items.extend(ok_items)
+                ok_items = []
 
-        # 2. YOLO11m detekce objektů (dávkově na GPU)
+        # 2. YOLO11m detekce objektů (dávkově na GPU, s půlením při OOM)
         batch_dets: List[List[Dict[str, Any]]] = [[] for _ in ok_items]
         if ok_items and self.config.enable_objects:
-            batch_dets = self.vision.detect_objects([p.rgb_image for p in ok_items])  # type: ignore[arg-type]
+            try:
+                batch_dets = self.vision.detect_objects([p.rgb_image for p in ok_items])  # type: ignore[arg-type]
+            except Exception as exc:
+                _cuda_empty_cache()
+                gc.collect()
+                if len(batch) > 1:
+                    logger.warning("GPU dávka YOLO (%d fotek) selhala (%s) — dělím na poloviny", len(batch), exc)
+                    mid_i = len(batch) // 2
+                    ok1, err1 = self._commit_photo_batch(batch[:mid_i])
+                    ok2, err2 = self._commit_photo_batch(batch[mid_i:])
+                    return ok1 + ok2, err1 + err2
+                logger.warning("YOLO selhal pro %s: %s — ukládám bez detekcí objektů", ok_items[0].candidate.rel_path, exc)
+                batch_dets = [[] for _ in ok_items]
 
         # 3. InsightFace detekce obličejů + 512D embeddingy + WebP výřezy
         batch_faces: List[List[Dict[str, Any]]] = [[] for _ in ok_items]
@@ -646,6 +731,10 @@ class ArchiveIndexer:
                     if self.stop_event.is_set():
                         break
                     try:
+                        if cand.file_size > _MAX_PHOTO_BYTES:
+                            raise ValueError(
+                                f"Soubor fotky je příliš velký ({cand.file_size // (1024 * 1024)} MB > 300 MB)"
+                            )
                         raw_bytes = cand.abs_path.read_bytes()
                         if not _put_cancellable(raw_q, (cand, raw_bytes, None), self.stop_event):
                             break
@@ -712,6 +801,7 @@ class ArchiveIndexer:
         batch: List[PreparedPhoto] = []
         indexed_ok = 0
         indexed_err = 0
+        batches_done = 0
         last_rel = ""
 
         pbar = tqdm(
@@ -735,10 +825,14 @@ class ArchiveIndexer:
                     ok_c, err_c = self._commit_photo_batch(batch)
                     indexed_ok += ok_c
                     indexed_err += err_c
+                    batches_done += 1
                     pbar.update(len(batch))
                     pbar.set_postfix_str(self._vram_postfix())
                     batch.clear()
                     target_n = commit_n
+                    if batches_done % 10 == 0:
+                        gc.collect()
+                        _cuda_empty_cache()
                     self._emit({
                         "stage": "photos",
                         "done": indexed_ok + indexed_err,
@@ -770,6 +864,7 @@ class ArchiveIndexer:
             pbar.close()
             t_reader.join(timeout=5)
             t_cpu.join(timeout=5)
+            gc.collect()
 
         return {"indexed": indexed_ok, "errors": indexed_err}
 
@@ -1061,6 +1156,51 @@ class ArchiveIndexer:
                 )
             return False, 0, str(exc)
 
+    def _consolidate_overlapping_sources(self) -> Dict[int, int]:
+        """
+        Pojistka před spuštěním skenu: pokud má uživatel v konfiguraci současně nadřazený disk
+        i starší podsložky uvnitř něj, sloučí podsložky pod nadřazený zdroj bez nové indexace.
+        Vrátí mapu ``{pohlcené_source_id: cílové_source_id}``.
+        """
+        pairs = source_statuses(self.config)
+        if len(pairs) < 2:
+            return {}
+        resolved_map: List[Tuple[int, str, str]] = []
+        for src, st in pairs:
+            p = str(st.resolved_path or src.get("root") or "").strip()
+            if p:
+                resolved_map.append((int(src["id"]), p, str(src.get("alias") or "")))
+        # Mělčí (nadřazené) cesty jako první
+        resolved_map.sort(key=lambda item: (len(item[1].replace("\\", "/").strip("/")), item[0]))
+
+        absorbed: Dict[int, int] = {}
+        changed = False
+        for i, (pid, proot, palias) in enumerate(resolved_map):
+            if pid in absorbed:
+                continue
+            for cid, croot, calias in resolved_map[i + 1 :]:
+                if cid in absorbed:
+                    continue
+                prefix = relative_subpath(croot, proot)
+                if prefix is not None:
+                    res = self.db.adopt_source_media(cid, pid, prefix)
+                    self.config.remove_source(cid)
+                    absorbed[cid] = pid
+                    changed = True
+                    logger.info(
+                        "Sloučena podsložka „%s“ (#%d) pod nadřazený zdroj „%s“ (#%d): %d položek zachováno",
+                        calias,
+                        cid,
+                        palias,
+                        pid,
+                        res["moved"],
+                    )
+        if changed:
+            self.config.save()
+            clear_resolve_cache()
+            self.db.set_source_aliases(self.config.get_sources())
+        return absorbed
+
     def run(
         self,
         archive_override: Optional[Path | str] = None,
@@ -1089,7 +1229,12 @@ class ArchiveIndexer:
                     sid = int(src["id"])
             targets.append((sid, root, ""))
         else:
-            wanted = {int(i) for i in source_ids} if source_ids else None
+            absorbed = self._consolidate_overlapping_sources()
+            wanted = (
+                {absorbed.get(int(i), int(i)) for i in source_ids}
+                if source_ids
+                else None
+            )
             for src, st in source_statuses(self.config):
                 if wanted is not None and int(src["id"]) not in wanted:
                     continue
@@ -1203,6 +1348,9 @@ class ArchiveIndexer:
                         videos_bytes_done += v_size
                         vid_pbar.update(1)
                         vid_pbar.set_postfix_str(self._vram_postfix())
+                        if (videos_ok + videos_err) % 5 == 0:
+                            gc.collect()
+                            _cuda_empty_cache()
                         self._emit({
                             "stage": "videos",
                             "done": videos_ok + videos_err,

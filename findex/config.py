@@ -614,3 +614,115 @@ def resolve_media_abs_path(config: FindexConfig, rel_path: str, source_id: Optio
     except ValueError:
         return None
     return candidate if candidate.is_file() else None
+
+
+def _split_norm_path(raw: str) -> Tuple[str, List[str], bool]:
+    """Rozloží cestu na ``(anchor, části, case_insensitive)`` pro spolehlivé porovnání Windows i POSIX cest."""
+    s = str(raw or "").strip()
+    if not s:
+        return "", [], False
+    # Windows disk (např. D:\Fotky\2024 nebo d:/fotky) nebo UNC (\\server\share\...)
+    is_win_drive = len(s) >= 2 and s[0].isalpha() and s[1] == ":"
+    is_unc = s.startswith("\\\\") or s.startswith("//")
+    if is_win_drive:
+        if os.name == "nt":
+            try:
+                p = Path(s)
+                if p.exists():
+                    s = str(p.resolve())
+            except OSError:
+                pass
+        norm = s.replace("\\", "/")
+        anchor = norm[:2].lower()
+        rest = [part for part in norm[2:].split("/") if part and part != "."]
+        return anchor, rest, True
+    if is_unc:
+        norm = s.replace("\\", "/").lstrip("/")
+        parts = [part for part in norm.split("/") if part and part != "."]
+        if len(parts) >= 2:
+            anchor = "//" + "/".join(parts[:2]).lower()
+            return anchor, parts[2:], True
+        return "//", parts, True
+    try:
+        p = Path(s)
+        if p.exists():
+            p = p.resolve()
+        s = p.as_posix()
+    except OSError:
+        s = s.replace("\\", "/")
+    anchor = "/" if s.startswith("/") else ""
+    rest = [part for part in s.split("/") if part and part != "."]
+    return anchor, rest, os.name == "nt"
+
+
+def relative_subpath(child_path: Path | str, parent_path: Path | str) -> Optional[str]:
+    """
+    Zjistí, zda ``child_path`` leží uvnitř ``parent_path`` (nebo jsou shodné).
+    - Stejná cesta → ``""``
+    - ``child_path`` je podsložka ``parent_path`` → relativní POSIX cesta (např. ``"Fotky/2024"``)
+    - Jinak → ``None``
+    """
+    c_anchor, c_parts, c_ci = _split_norm_path(str(child_path))
+    p_anchor, p_parts, p_ci = _split_norm_path(str(parent_path))
+    if not c_anchor and not c_parts:
+        return None
+    if not p_anchor and not p_parts:
+        return None
+    if c_anchor != p_anchor:
+        return None
+    if len(c_parts) < len(p_parts):
+        return None
+    ci = c_ci or p_ci
+    for a, b in zip(c_parts[: len(p_parts)], p_parts):
+        if (a.lower() != b.lower()) if ci else (a != b):
+            return None
+    tail = c_parts[len(p_parts) :]
+    return "/".join(tail)
+
+
+def find_overlapping_sources(
+    config: FindexConfig,
+    candidate_root: str,
+    exclude_source_id: Optional[int] = None,
+    candidate_volume_label: str = "",
+    candidate_subpath: str = "",
+) -> Dict[str, Any]:
+    """
+    Zjistí vztah nové/upravené cesty k existujícím zdrojům:
+    - ``same``: zdroj se stejnou cestou
+    - ``parent``: existující nadřazený zdroj, který už ``candidate_root`` obsahuje
+    - ``children``: seznam ``(source_dict, prefix_posix)`` existujících podsložek uvnitř ``candidate_root``
+    """
+    same: Optional[Dict[str, Any]] = None
+    parent: Optional[Dict[str, Any]] = None
+    children: List[Tuple[Dict[str, Any], str]] = []
+    cand_vol = (candidate_volume_label or "").strip().lower()
+    cand_sub = (candidate_subpath or "").replace("\\", "/").strip("/")
+
+    for src, st in source_statuses(config):
+        sid = int(src["id"])
+        if exclude_source_id is not None and sid == int(exclude_source_id):
+            continue
+        existing_path = str(st.resolved_path or src.get("root") or "").strip()
+        rel_c_in_e: Optional[str] = None
+        rel_e_in_c: Optional[str] = None
+        if existing_path and candidate_root:
+            rel_c_in_e = relative_subpath(candidate_root, existing_path)
+            rel_e_in_c = relative_subpath(existing_path, candidate_root)
+        # Fallback při odpojeném disku se stejným názvem svazku (jiné písmeno disku)
+        if rel_c_in_e is None and rel_e_in_c is None and cand_vol:
+            src_vol = str(src.get("volume_label") or "").strip().lower()
+            if src_vol and src_vol == cand_vol:
+                src_sub = str(src.get("subpath") or "").replace("\\", "/").strip("/")
+                rel_c_in_e = relative_subpath("/" + cand_sub, "/" + src_sub)
+                rel_e_in_c = relative_subpath("/" + src_sub, "/" + cand_sub)
+
+        if rel_c_in_e == "" or rel_e_in_c == "":
+            same = src
+        elif rel_c_in_e is not None:
+            parent = src
+        elif rel_e_in_c is not None:
+            children.append((src, rel_e_in_c))
+
+    return {"same": same, "parent": parent, "children": children}
+

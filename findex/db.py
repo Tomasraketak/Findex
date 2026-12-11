@@ -709,12 +709,146 @@ class FindexDB:
 
     def relink_media(self, media_id: int, rel_path: str, folder: str, filename: str, mtime: float) -> None:
         """Soubor se jen přesunul / přejmenoval — přepsat cestu, AI výsledky zůstávají (žádná nová indexace)."""
+        self.relink_media_batch([(int(media_id), rel_path, folder, filename, float(mtime))])
+
+    def relink_media_batch(self, updates: Sequence[Tuple[int, str, str, str, float]]) -> int:
+        """Dávkově přepojí přesunuté soubory v jedné transakci (rychlé a bezpečné i pro tisíce souborů)."""
+        if not updates:
+            return 0
+        mids: List[int] = []
         with self.transaction() as conn:
-            conn.execute(
-                "UPDATE media_files SET rel_path = ?, folder = ?, filename = ?, mtime = ? WHERE id = ?",
-                (rel_path, folder, filename, float(mtime), int(media_id)),
-            )
-            self.sync_fts_for_media_ids([int(media_id)], conn=conn)
+            for mid, rel_path, folder, filename, mtime in updates:
+                conn.execute(
+                    "UPDATE media_files SET rel_path = ?, folder = ?, filename = ?, mtime = ? WHERE id = ?",
+                    (rel_path, folder, filename, float(mtime), int(mid)),
+                )
+                mids.append(int(mid))
+        for i in range(0, len(mids), 500):
+            self.sync_fts_for_media_ids(mids[i : i + 500])
+        return len(mids)
+
+    @staticmethod
+    def _media_richness(conn: sqlite3.Connection, media_id: int) -> Tuple[int, int, int, int, int]:
+        """Skóre „bohatosti“ záznamu při řešení kolize překrytých zdrojů (přednost má hotový popis/přepis/analýza)."""
+        row = conn.execute("SELECT status FROM media_files WHERE id = ?", (media_id,)).fetchone()
+        is_ok = 1 if (row and row["status"] == "ok") else 0
+        ai = conn.execute(
+            "SELECT caption, transcript FROM media_ai_text WHERE media_id = ?", (media_id,)
+        ).fetchone()
+        has_cap = 1 if (ai and str(ai["caption"] or "").strip()) else 0
+        has_tr = 1 if (ai and str(ai["transcript"] or "").strip()) else 0
+        an = conn.execute(
+            "SELECT 1 FROM media_analysis WHERE media_id = ? AND analyzed_at IS NOT NULL", (media_id,)
+        ).fetchone()
+        has_an = 1 if an else 0
+        faces_n = int(conn.execute("SELECT COUNT(*) FROM faces WHERE media_id = ?", (media_id,)).fetchone()[0])
+        return (is_ok, has_cap + has_tr, has_an, faces_n, -int(media_id))
+
+    def adopt_source_media(
+        self,
+        from_source_id: int,
+        to_source_id: int,
+        prefix: str,
+    ) -> Dict[str, int]:
+        """
+        Převede již zaindexovaná média ze zdroje ``from_source_id`` pod nadřazený zdroj ``to_source_id``
+        předřazením relativního prefixu ``prefix`` (např. ``"Fotky/2024"``).
+
+        Zachová všechna ``media_files.id``, tedy beze ztráty zůstanou:
+        AI popisy, přepisy řeči (Whisper), hodnocení záběrů, obličeje/osoby, předměty,
+        akce, kolekce, vlastní objekty, náhledy i embeddingy.
+        """
+        src_id = int(from_source_id)
+        dst_id = int(to_source_id)
+        clean_prefix = str(prefix or "").replace("\\", "/").strip("/")
+        if src_id == dst_id and not clean_prefix:
+            return {"moved": 0, "deduped": 0}
+
+        moved_ids: List[int] = []
+        deduped = 0
+
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id, rel_path, folder FROM media_files WHERE source_id = ? ORDER BY id ASC",
+                (src_id,),
+            ).fetchall()
+            if not rows:
+                if src_id != dst_id:
+                    try:
+                        conn.execute(
+                            "UPDATE phone_imports SET source_id = ? WHERE source_id = ?",
+                            (dst_id, src_id),
+                        )
+                    except sqlite3.OperationalError:
+                        pass
+                return {"moved": 0, "deduped": 0}
+
+            existing_dst: Dict[str, int] = {}
+            if src_id != dst_id:
+                for er in conn.execute(
+                    "SELECT id, rel_path FROM media_files WHERE source_id = ?",
+                    (dst_id,),
+                ).fetchall():
+                    existing_dst[str(er["rel_path"])] = int(er["id"])
+
+            plan: List[Tuple[int, str, str]] = []
+            for r in rows:
+                mid = int(r["id"])
+                old_rel = str(r["rel_path"] or "").replace("\\", "/").lstrip("/")
+                old_folder = str(r["folder"] or "").replace("\\", "/").strip("/")
+                new_rel = f"{clean_prefix}/{old_rel}" if clean_prefix else old_rel
+                new_folder = (
+                    f"{clean_prefix}/{old_folder}"
+                    if (clean_prefix and old_folder)
+                    else (clean_prefix or old_folder)
+                )
+
+                if src_id != dst_id and new_rel in existing_dst:
+                    other_id = existing_dst[new_rel]
+                    if self._media_richness(conn, mid) > self._media_richness(conn, other_id):
+                        conn.execute("DELETE FROM media_fts WHERE media_id = ?", (other_id,))
+                        conn.execute("DELETE FROM media_files WHERE id = ?", (other_id,))
+                        existing_dst[new_rel] = mid
+                        plan.append((mid, new_rel, new_folder))
+                    else:
+                        conn.execute("DELETE FROM media_fts WHERE media_id = ?", (mid,))
+                        conn.execute("DELETE FROM media_files WHERE id = ?", (mid,))
+                    deduped += 1
+                    continue
+
+                plan.append((mid, new_rel, new_folder))
+
+            if src_id == dst_id and plan:
+                # Dvoukrokový přesun brání dočasné kolizi UNIQUE(source_id, rel_path) u vnořených cest
+                conn.executemany(
+                    "UPDATE media_files SET rel_path = ? WHERE id = ?",
+                    [(f"__findex_mig_{mid}__/{new_rel}", mid) for mid, new_rel, _ in plan],
+                )
+                conn.executemany(
+                    "UPDATE media_files SET rel_path = ?, folder = ? WHERE id = ?",
+                    [(new_rel, new_folder, mid) for mid, new_rel, new_folder in plan],
+                )
+            elif plan:
+                conn.executemany(
+                    "UPDATE media_files SET source_id = ?, rel_path = ?, folder = ? WHERE id = ?",
+                    [(dst_id, new_rel, new_folder, mid) for mid, new_rel, new_folder in plan],
+                )
+
+            moved_ids = [mid for mid, _, _ in plan]
+
+            if src_id != dst_id:
+                try:
+                    conn.execute(
+                        "UPDATE phone_imports SET source_id = ? WHERE source_id = ?",
+                        (dst_id, src_id),
+                    )
+                except sqlite3.OperationalError:
+                    pass
+
+        for i in range(0, len(moved_ids), 500):
+            self.sync_fts_for_media_ids(moved_ids[i : i + 500])
+
+        return {"moved": len(moved_ids), "deduped": deduped}
 
     def set_source_aliases(self, sources: Iterable[Dict[str, Any]]) -> None:
         self.source_aliases = {int(s["id"]): str(s.get("alias") or "") for s in sources}

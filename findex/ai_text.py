@@ -510,19 +510,25 @@ class AiTextEngine:
     def _fetch_pending_rows(self, ids: Sequence[int]) -> List[Dict[str, Any]]:
         if not ids:
             return []
-        ph = ",".join("?" for _ in ids)
-        rows = self.db._get_conn().execute(
-            f"""
-            SELECT m.id, m.filename, m.rel_path, m.source_id, m.folder, m.thumb_rel_path,
-                   m.media_type, m.duration_sec,
-                   a.caption_at, a.transcript_at, a.transcript
-            FROM media_files m LEFT JOIN media_ai_text a ON a.media_id = m.id
-            WHERE m.id IN ({ph})
-            """,
-            [int(i) for i in ids],
-        ).fetchall()
-        by_id = {int(r["id"]): dict(r) for r in rows}
-        return [by_id[int(i)] for i in ids if int(i) in by_id]
+        by_id: Dict[int, Dict[str, Any]] = {}
+        conn = self.db._get_conn()
+        clean = [int(i) for i in ids]
+        for start in range(0, len(clean), 500):
+            chunk = clean[start : start + 500]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT m.id, m.filename, m.rel_path, m.source_id, m.folder, m.thumb_rel_path,
+                       m.media_type, m.duration_sec,
+                       a.caption_at, a.transcript_at, a.transcript
+                FROM media_files m LEFT JOIN media_ai_text a ON a.media_id = m.id
+                WHERE m.id IN ({ph})
+                """,
+                chunk,
+            ).fetchall()
+            for r in rows:
+                by_id[int(r["id"])] = dict(r)
+        return [by_id[i] for i in clean if i in by_id]
 
     def run_pending(
         self,

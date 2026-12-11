@@ -263,24 +263,19 @@ class FaceEngine:
         return out
 
 
-def _chunked_cosine_dbscan(
-    embeddings: np.ndarray,
+def _weighted_cosine_dbscan(
+    vecs: np.ndarray,
+    weights: np.ndarray,
     eps: float = 0.42,
     min_samples: int = 2,
     chunk_size: int = 2048,
 ) -> np.ndarray:
-    """
-    Paměťově úsporný DBSCAN s kosinovou vzdáleností ``1 - dot(u, v) <= eps``.
-    Místo alokace plné N×N matice (která by u 50 000 obličejů zabrala 10 GB RAM)
-    počítá sousedy po blocích v float32.
-    """
-    n = embeddings.shape[0]
+    """Vážený kosinový DBSCAN s blokovým výpočtem sousedů."""
+    n = vecs.shape[0]
     if n == 0:
         return np.empty(0, dtype=np.int32)
 
-    vecs = l2_normalize(embeddings).astype(np.float32)
     sim_threshold = 1.0 - float(eps)
-
     neighbors: List[np.ndarray] = [np.empty(0, dtype=np.int32)] * n
     for start in range(0, n, chunk_size):
         end = min(start + chunk_size, n)
@@ -299,7 +294,7 @@ def _chunked_cosine_dbscan(
             continue
         visited[i] = True
         nbrs = neighbors[i]
-        if nbrs.size < min_samples:
+        if int(weights[nbrs].sum()) < min_samples:
             continue
         labels[i] = cluster_id
         queue: deque[int] = deque(int(x) for x in nbrs if int(x) != i)
@@ -308,7 +303,7 @@ def _chunked_cosine_dbscan(
             if not visited[j]:
                 visited[j] = True
                 j_nbrs = neighbors[j]
-                if j_nbrs.size >= min_samples:
+                if int(weights[j_nbrs].sum()) >= min_samples:
                     for nxt in j_nbrs:
                         nxt_i = int(nxt)
                         if not visited[nxt_i] or labels[nxt_i] == -1:
@@ -318,6 +313,89 @@ def _chunked_cosine_dbscan(
         cluster_id += 1
 
     return labels
+
+
+def _chunked_cosine_dbscan(
+    embeddings: np.ndarray,
+    eps: float = 0.42,
+    min_samples: int = 2,
+    chunk_size: int = 2048,
+) -> np.ndarray:
+    """
+    Paměťově úsporný DBSCAN s kosinovou vzdáleností ``1 - dot(u, v) <= eps``.
+    - Do 15 000 obličejů běží přímý blokový DBSCAN.
+    - Nad 15 000 obličejů (celý disk + 1FPS videa) nejprve sloučí téměř totožné obličeje
+      (podobnost >= 0.88) do vážených zástupců, čímž srazí spotřebu RAM i čas o řády.
+    """
+    n = embeddings.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.int32)
+
+    vecs = l2_normalize(embeddings).astype(np.float32)
+    if n <= 15_000:
+        return _weighted_cosine_dbscan(
+            vecs, np.ones(n, dtype=np.int32), eps=eps, min_samples=min_samples, chunk_size=chunk_size
+        )
+
+    # Rychlá redukce téměř identických obličejů (typicky po sobě jdoucí 1FPS snímky videa)
+    merge_sim = max(0.88, 1.0 - float(eps) * 0.25)
+    rep_sums: List[np.ndarray] = []
+    rep_vecs: List[np.ndarray] = []
+    rep_counts: List[int] = []
+    assign = np.empty(n, dtype=np.int32)
+
+    # Dávková kontrola proti dosavadním zástupcům po blocích 1024 obličejů
+    block = 1024
+    for start in range(0, n, block):
+        end = min(start + block, n)
+        sub = vecs[start:end]
+        if rep_vecs:
+            rep_mat = np.vstack(rep_vecs)
+            sims = sub @ rep_mat.T
+            best_idx = np.argmax(sims, axis=1)
+            best_sim = sims[np.arange(end - start), best_idx]
+        else:
+            best_idx = np.zeros(end - start, dtype=np.int32)
+            best_sim = np.full(end - start, -1.0, dtype=np.float32)
+
+        new_start_idx = len(rep_vecs)
+        for off in range(end - start):
+            v = sub[off]
+            if float(best_sim[off]) >= merge_sim:
+                r_i = int(best_idx[off])
+                rep_sums[r_i] = rep_sums[r_i] + v
+                rep_counts[r_i] += 1
+                assign[start + off] = r_i
+                continue
+            # Zkontrolovat i nově přidané zástupce v rámci tohoto bloku
+            matched = -1
+            if len(rep_vecs) > new_start_idx:
+                tail_mat = np.vstack(rep_vecs[new_start_idx:])
+                t_sims = tail_mat @ v
+                bi = int(np.argmax(t_sims))
+                if float(t_sims[bi]) >= merge_sim:
+                    matched = new_start_idx + bi
+            if matched >= 0:
+                rep_sums[matched] = rep_sums[matched] + v
+                rep_counts[matched] += 1
+                assign[start + off] = matched
+            else:
+                r_i = len(rep_vecs)
+                rep_sums.append(v.copy())
+                rep_vecs.append(v.copy())
+                rep_counts.append(1)
+                assign[start + off] = r_i
+        # Obnovit normalizované centroidy zástupců po bloku
+        for r_i in range(len(rep_vecs)):
+            if rep_counts[r_i] > 1:
+                rep_vecs[r_i] = l2_normalize(rep_sums[r_i]).astype(np.float32)
+
+    rep_mat_final = np.vstack(rep_vecs).astype(np.float32)
+    weights = np.asarray(rep_counts, dtype=np.int32)
+    rep_labels = _weighted_cosine_dbscan(
+        rep_mat_final, weights, eps=eps, min_samples=min_samples, chunk_size=chunk_size
+    )
+    return rep_labels[assign]
 
 
 def cluster_faces(
@@ -354,10 +432,11 @@ def cluster_faces(
                 int(r["id"])
                 for r in conn.execute("SELECT id FROM persons WHERE is_named = 0 AND is_hidden = 0").fetchall()
             ]
-            if unnamed_ids:
-                ph = ",".join("?" for _ in unnamed_ids)
-                conn.execute(f"UPDATE faces SET person_id = NULL WHERE person_id IN ({ph})", tuple(unnamed_ids))
-                conn.execute(f"DELETE FROM persons WHERE id IN ({ph})", tuple(unnamed_ids))
+            for start in range(0, len(unnamed_ids), 500):
+                chunk = unnamed_ids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                conn.execute(f"UPDATE faces SET person_id = NULL WHERE person_id IN ({ph})", tuple(chunk))
+                conn.execute(f"DELETE FROM persons WHERE id IN ({ph})", tuple(chunk))
 
         # 1. Spočítat centroidy existujících osob (primárně pojmenovaných, případně všech ne-skrytých)
         existing_persons = conn.execute(
@@ -406,23 +485,27 @@ def cluster_faces(
         remaining_rows: List[Any] = []
         remaining_vecs_list: List[np.ndarray] = []
 
-        # Fáze A: Přiřazení k již existujícím osobám
+        # Fáze A: Přiřazení k již existujícím osobám (po blocích 4096 řádků kvůli nízké RAM)
         if centroid_vecs and unassigned_vecs.shape[0] > 0:
             centroid_mat = np.vstack(centroid_vecs).astype(np.float32)  # (P, D)
-            sims = unassigned_vecs @ centroid_mat.T  # (U, P)
-            best_p_idx = np.argmax(sims, axis=1)
-            best_sims = sims[np.arange(sims.shape[0]), best_p_idx]
-
             updates: List[Tuple[int, int]] = []
-            for row, vec, p_idx, sim_val in zip(unassigned_rows, unassigned_vecs, best_p_idx, best_sims):
-                if float(sim_val) >= assign_thresh:
-                    pid = centroid_ids[int(p_idx)]
-                    updates.append((pid, int(row["id"])))
-                    affected_media_ids.add(int(row["media_id"]))
-                    assigned_to_existing += 1
-                else:
-                    remaining_rows.append(row)
-                    remaining_vecs_list.append(vec)
+            u_total = unassigned_vecs.shape[0]
+            for start in range(0, u_total, 4096):
+                end = min(start + 4096, u_total)
+                sub_vecs = unassigned_vecs[start:end]
+                sims = sub_vecs @ centroid_mat.T  # (<=4096, P)
+                best_p_idx = np.argmax(sims, axis=1)
+                best_sims = sims[np.arange(sims.shape[0]), best_p_idx]
+                for off, (p_idx, sim_val) in enumerate(zip(best_p_idx, best_sims)):
+                    row = unassigned_rows[start + off]
+                    if float(sim_val) >= assign_thresh:
+                        pid = centroid_ids[int(p_idx)]
+                        updates.append((pid, int(row["id"])))
+                        affected_media_ids.add(int(row["media_id"]))
+                        assigned_to_existing += 1
+                    else:
+                        remaining_rows.append(row)
+                        remaining_vecs_list.append(sub_vecs[off])
             if updates:
                 conn.executemany("UPDATE faces SET person_id = ? WHERE id = ?", updates)
         else:

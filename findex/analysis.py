@@ -975,13 +975,19 @@ class ShotAnalyzer:
     def _fetch_pending_rows(self, ids: Sequence[int]) -> List[Dict[str, Any]]:
         if not ids:
             return []
-        ph = ",".join("?" for _ in ids)
-        rows = self.db._get_conn().execute(
-            f"SELECT id, filename, rel_path, source_id, media_type, duration_sec FROM media_files WHERE id IN ({ph})",
-            [int(i) for i in ids],
-        ).fetchall()
-        by_id = {int(r["id"]): dict(r) for r in rows}
-        return [by_id[int(i)] for i in ids if int(i) in by_id]
+        by_id: Dict[int, Dict[str, Any]] = {}
+        conn = self.db._get_conn()
+        clean = [int(i) for i in ids]
+        for start in range(0, len(clean), 500):
+            chunk = clean[start : start + 500]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT id, filename, rel_path, source_id, media_type, duration_sec FROM media_files WHERE id IN ({ph})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                by_id[int(r["id"])] = dict(r)
+        return [by_id[i] for i in clean if i in by_id]
 
     def run_pending(self, progress: Optional[Callable[[Dict[str, Any]], None]] = None,
                     stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:

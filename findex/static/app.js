@@ -3417,12 +3417,27 @@
     await withBusy(btn, async () => {
       try {
         const res = await apiJson("/api/sources", { method: "POST", body: JSON.stringify(payload) });
-        showToast(`Přidáno: „${res.source.alias}“`);
+        const adoptedIds = Array.isArray(res.adopted_source_ids) ? res.adopted_source_ids : [];
+        if (adoptedIds.length) {
+          state.search.source_ids = state.search.source_ids.filter((x) => !adoptedIds.includes(x));
+        }
+        const adoptedFiles = Number(res.adopted_files || 0);
+        const adoptedNames = Array.isArray(res.adopted_sources) ? res.adopted_sources : [];
+        if (adoptedNames.length) {
+          const preview = adoptedNames.slice(0, 3).join(", ") + (adoptedNames.length > 3 ? ` (+${adoptedNames.length - 3})` : "");
+          showToast(
+            `Přidáno „${res.source.alias}“ — převzato ${adoptedFiles.toLocaleString("cs-CZ")} už hotových souborů z podsložek (${preview}), nic se nebude dělat znovu.`,
+            "ok"
+          );
+        } else {
+          showToast(`Přidáno: „${res.source.alias}“`);
+        }
         closeNewSource();
         $("#src-manual").reset();
         $("#cfg-advanced").open = false;
-        await loadStatus();
+        await Promise.all([loadStatus(), loadFacets()]);
         renderSourceList();
+        if (adoptedNames.length) runSearch(true);
         if (thenIndex && res.source.connected) {
           $("#settings-modal").classList.add("hidden");
           openIndexModal([res.source.id], true);

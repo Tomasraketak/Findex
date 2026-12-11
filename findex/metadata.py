@@ -23,6 +23,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from PIL import ExifTags, Image, ImageOps
 
+# Povolit běžná velká panoramata (100–250 MP) bez DecompressionBombError, ale blokovat gigapixelové poškozené hlavičky
+Image.MAX_IMAGE_PIXELS = 250_000_000
+
 from findex.coco_cz import country_name_cz
 from findex.env_check import CREATE_NO_WINDOW, find_ffmpeg_executable, find_ffprobe_executable
 

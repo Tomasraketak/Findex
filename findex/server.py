@@ -33,6 +33,8 @@ from findex import __version__
 from findex.config import (
     FindexConfig,
     clear_resolve_cache,
+    find_overlapping_sources,
+    relative_subpath,
     resolve_archive_root,
     resolve_media_abs_path,
     source_statuses,
@@ -772,6 +774,51 @@ def create_app(
         except OSError:
             return a.strip().lower() == b.strip().lower()
 
+    def _any_write_job_running() -> bool:
+        return bool(
+            index_jobs.is_running
+            or custom_jobs.is_running
+            or ai_jobs.is_running
+            or analysis_jobs.is_running
+        )
+
+    def _adopt_child_sources(
+        parent_id: int,
+        parent_root: str,
+        parent_volume_label: str = "",
+        parent_subpath: str = "",
+    ) -> Dict[str, Any]:
+        """Převede všechny podsložkové zdroje uvnitř ``parent_root`` pod ``parent_id`` bez ztráty AI dat."""
+        ov = find_overlapping_sources(
+            cfg,
+            parent_root,
+            exclude_source_id=parent_id,
+            candidate_volume_label=parent_volume_label,
+            candidate_subpath=parent_subpath,
+        )
+        children = ov["children"]
+        if not children:
+            return {"adopted_sources": [], "adopted_source_ids": [], "adopted_files": 0, "deduped_files": 0}
+        adopted_names: List[str] = []
+        adopted_ids: List[int] = []
+        total_moved = 0
+        total_deduped = 0
+        for child, prefix in children:
+            cid = int(child["id"])
+            res = db.adopt_source_media(cid, parent_id, prefix)
+            total_moved += int(res["moved"])
+            total_deduped += int(res["deduped"])
+            adopted_names.append(str(child.get("alias") or child.get("root") or f"#{cid}"))
+            adopted_ids.append(cid)
+            cfg.remove_source(cid)
+        _sources_changed()
+        return {
+            "adopted_sources": adopted_names,
+            "adopted_source_ids": adopted_ids,
+            "adopted_files": total_moved,
+            "deduped_files": total_deduped,
+        }
+
     @app.get("/api/sources")
     def api_sources() -> Dict[str, Any]:
         return {"sources": _sources_payload()}
@@ -784,17 +831,46 @@ def create_app(
         if not Path(root).is_dir() and not payload.volume_label.strip():
             raise HTTPException(status_code=400, detail=f"Složka „{root}“ neexistuje nebo není dostupná.")
         alias = payload.alias.strip()
+        vol = payload.volume_label.strip()
+        sub = payload.subpath.strip()
+
+        overlap = find_overlapping_sources(
+            cfg, root, candidate_volume_label=vol, candidate_subpath=sub
+        )
+        if overlap["same"] is not None:
+            s = overlap["same"]
+            raise HTTPException(status_code=409, detail=f"Tahle složka už je přidaná jako „{s['alias']}“.")
+        if overlap["parent"] is not None:
+            p = overlap["parent"]
+            raise HTTPException(
+                status_code=409,
+                detail=f"Tato složka už je součástí existujícího zdroje „{p['alias']}“ ({p['root']}). "
+                       f"Stačí spustit indexaci zdroje „{p['alias']}“ — hotové soubory se přeskočí.",
+            )
+
+        child_ids = {int(c["id"]) for c, _ in overlap["children"]}
+        if child_ids and _any_write_job_running():
+            raise HTTPException(
+                status_code=409,
+                detail="Právě běží indexace nebo AI zpracování — před přechodem z podsložek na celý disk úlohu dokončete nebo zastavte.",
+            )
+
         for src in cfg.get_sources():
-            if src["root"] and _same_place(src["root"], root):
-                raise HTTPException(status_code=409, detail=f"Tahle složka už je přidaná jako „{src['alias']}“.")
             if alias and src["alias"].lower() == alias.lower():
                 raise HTTPException(status_code=409, detail=f"Název „{alias}“ už má jiný zdroj — zvolte jiný.")
+
         src = cfg.add_source(
-            root, alias=alias, volume_label=payload.volume_label.strip(),
-            subpath=payload.subpath.strip(), marker_file=payload.marker_file.strip(),
+            root, alias=alias, volume_label=vol,
+            subpath=sub, marker_file=payload.marker_file.strip(),
         )
         _sources_changed()
-        return {"source": next(s for s in _sources_payload() if s["id"] == src["id"]), "sources": _sources_payload()}
+        adopted = _adopt_child_sources(int(src["id"]), root, parent_volume_label=vol, parent_subpath=sub)
+        sources_now = _sources_payload()
+        return {
+            "source": next(s for s in sources_now if s["id"] == src["id"]),
+            "sources": sources_now,
+            **adopted,
+        }
 
     @app.patch("/api/sources/{source_id}")
     def api_source_update(source_id: int, payload: SourceUpdate) -> Dict[str, Any]:
@@ -803,17 +879,63 @@ def create_app(
             raise HTTPException(status_code=404, detail="Zdroj nebyl nalezen.")
         changes = payload.model_dump(exclude_none=True) if hasattr(payload, "model_dump") else payload.dict(exclude_none=True)
         changes = {k: str(v).strip() for k, v in changes.items()}
+        new_root = changes.get("root") or str(cur.get("root") or "")
+        old_root = str(cur.get("root") or "")
+        up_prefix: Optional[str] = None
+        overlap = None
+        if "root" in changes and changes["root"] and not _same_place(old_root, new_root):
+            overlap = find_overlapping_sources(
+                cfg,
+                new_root,
+                exclude_source_id=source_id,
+                candidate_volume_label=changes.get("volume_label", str(cur.get("volume_label") or "")),
+                candidate_subpath=changes.get("subpath", str(cur.get("subpath") or "")),
+            )
+            if overlap["same"] is not None:
+                raise HTTPException(status_code=409, detail=f"Tahle složka už je přidaná jako „{overlap['same']['alias']}“.")
+            if overlap["parent"] is not None:
+                p = overlap["parent"]
+                raise HTTPException(status_code=409, detail=f"Tato složka už je součástí zdroje „{p['alias']}“.")
+            up_prefix = relative_subpath(old_root, new_root)
+            if (up_prefix or overlap["children"]) and _any_write_job_running():
+                raise HTTPException(
+                    status_code=409,
+                    detail="Právě běží indexace nebo AI zpracování — před změnou kořene zdroje úlohu dokončete nebo zastavte.",
+                )
+
+        child_ids = {int(c["id"]) for c, _ in (overlap["children"] if overlap else [])}
         if "alias" in changes:
             if not changes["alias"]:
                 raise HTTPException(status_code=400, detail="Název nesmí být prázdný.")
-            if any(s["alias"].lower() == changes["alias"].lower() and s["id"] != source_id for s in cfg.get_sources()):
+            if any(
+                s["alias"].lower() == changes["alias"].lower()
+                and s["id"] != source_id
+                and int(s["id"]) not in child_ids
+                for s in cfg.get_sources()
+            ):
                 raise HTTPException(status_code=409, detail=f"Název „{changes['alias']}“ už má jiný zdroj.")
+
         cfg.update_source(source_id, **changes)
         _sources_changed()
+        adopted = {"adopted_sources": [], "adopted_source_ids": [], "adopted_files": 0, "deduped_files": 0}
+        if up_prefix:
+            res_up = db.adopt_source_media(source_id, source_id, up_prefix)
+            adopted["adopted_files"] += int(res_up["moved"])
+        if overlap and overlap["children"]:
+            sub_res = _adopt_child_sources(
+                source_id,
+                new_root,
+                parent_volume_label=changes.get("volume_label", str(cur.get("volume_label") or "")),
+                parent_subpath=changes.get("subpath", str(cur.get("subpath") or "")),
+            )
+            adopted["adopted_sources"] = sub_res["adopted_sources"]
+            adopted["adopted_source_ids"] = sub_res["adopted_source_ids"]
+            adopted["adopted_files"] += int(sub_res["adopted_files"])
+            adopted["deduped_files"] += int(sub_res["deduped_files"])
         if changes.get("alias") and changes["alias"] != cur["alias"]:
             # Alias je ve fulltextu — přepočítat na pozadí
             threading.Thread(target=db.resync_fts_for_source, args=(source_id,), daemon=True).start()
-        return {"sources": _sources_payload()}
+        return {"sources": _sources_payload(), **adopted}
 
     @app.delete("/api/sources/{source_id}")
     def api_source_delete(source_id: int, purge: bool = Query(default=True)) -> Dict[str, Any]:
@@ -935,22 +1057,37 @@ def create_app(
     def api_update_archive_config(payload: ArchiveConfigUpdate) -> Dict[str, Any]:
         """Starší rozhraní (jeden archiv): upraví první zdroj, nebo ho vytvoří."""
         root = payload.archive_root.strip()
+        vol = payload.archive_volume_label.strip()
+        sub = payload.archive_subpath.strip()
         first = cfg.get_source(None)
+        up_prefix: Optional[str] = None
         if first is None:
             if root:
-                cfg.add_source(
-                    root, volume_label=payload.archive_volume_label.strip(),
-                    subpath=payload.archive_subpath.strip(), marker_file=payload.archive_marker_file.strip(),
+                first = cfg.add_source(
+                    root, volume_label=vol,
+                    subpath=sub, marker_file=payload.archive_marker_file.strip(),
                 )
         else:
+            old_root = str(first.get("root") or "")
             new_alias = None
-            if root and not _same_place(first["root"] or "", root):
+            if root and not _same_place(old_root, root):
                 new_alias = Path(root.rstrip("/\\")).name or None
+                up_prefix = relative_subpath(old_root, root)
             cfg.update_source(
-                first["id"], root=root, alias=new_alias, volume_label=payload.archive_volume_label.strip(),
-                subpath=payload.archive_subpath.strip(), marker_file=payload.archive_marker_file.strip(),
+                first["id"], root=root, alias=new_alias, volume_label=vol,
+                subpath=sub, marker_file=payload.archive_marker_file.strip(),
             )
         _sources_changed()
+        adopted = {"adopted_sources": [], "adopted_source_ids": [], "adopted_files": 0, "deduped_files": 0}
+        if first is not None and root:
+            if up_prefix:
+                res_up = db.adopt_source_media(int(first["id"]), int(first["id"]), up_prefix)
+                adopted["adopted_files"] += int(res_up["moved"])
+            sub_res = _adopt_child_sources(int(first["id"]), root, parent_volume_label=vol, parent_subpath=sub)
+            adopted["adopted_sources"] = sub_res["adopted_sources"]
+            adopted["adopted_source_ids"] = sub_res["adopted_source_ids"]
+            adopted["adopted_files"] += int(sub_res["adopted_files"])
+            adopted["deduped_files"] += int(sub_res["deduped_files"])
         archive = resolve_archive_root(cfg)
         return {
             "saved": True,
@@ -961,6 +1098,7 @@ def create_app(
                 "archive_marker_file": cfg.archive_marker_file,
                 "archive_subpath": cfg.archive_subpath,
             },
+            **adopted,
         }
 
     @app.post("/api/config/pick-folder")

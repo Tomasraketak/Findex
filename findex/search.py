@@ -420,52 +420,54 @@ class SearchEngine:
             for mid, hits in self._custom_object_video_hits(clean_coids, set(media_ids)).items():
                 filter_video_hits[mid].extend(hits)
         if media_ids and (clean_objects or clean_pids):
-            ph_m = ",".join("?" for _ in media_ids)
-            if clean_pids:
-                ph_p = ",".join("?" for _ in clean_pids)
-                f_rows = conn.execute(
-                    f"""
-                    SELECT f.media_id, f.timestamp_sec, vf.thumb_rel_path, MAX(f.det_score) AS sc
-                    FROM faces f
-                    LEFT JOIN video_frames vf ON vf.id = f.frame_id
-                    WHERE f.media_id IN ({ph_m})
-                      AND f.timestamp_sec IS NOT NULL
-                      AND f.person_id IN ({ph_p})
-                    GROUP BY f.media_id, f.timestamp_sec
-                    """,
-                    tuple(media_ids) + tuple(clean_pids),
-                ).fetchall()
-                for fr in f_rows:
-                    filter_video_hits[int(fr["media_id"])].append(
-                        {
-                            "timestamp_sec": float(fr["timestamp_sec"]),
-                            "thumb_rel_path": fr["thumb_rel_path"],
-                            "score": float(fr["sc"] or 0.8),
-                        }
-                    )
-            if clean_objects:
-                ph_o = ",".join("?" for _ in clean_objects)
-                d_rows = conn.execute(
-                    f"""
-                    SELECT d.media_id, d.timestamp_sec, vf.thumb_rel_path, MAX(d.confidence) AS sc
-                    FROM detections d
-                    LEFT JOIN video_frames vf ON vf.id = d.frame_id
-                    WHERE d.media_id IN ({ph_m})
-                      AND d.timestamp_sec IS NOT NULL
-                      AND (LOWER(d.label_en) IN ({ph_o}) OR LOWER(d.label_cs) IN ({ph_o}))
-                      AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides co WHERE co.detection_id = d.id)
-                    GROUP BY d.media_id, d.timestamp_sec
-                    """,
-                    tuple(media_ids) + tuple(clean_objects) + tuple(clean_objects),
-                ).fetchall()
-                for dr in d_rows:
-                    filter_video_hits[int(dr["media_id"])].append(
-                        {
-                            "timestamp_sec": float(dr["timestamp_sec"]),
-                            "thumb_rel_path": dr["thumb_rel_path"],
-                            "score": float(dr["sc"] or 0.7),
-                        }
-                    )
+            ph_p = ",".join("?" for _ in clean_pids) if clean_pids else ""
+            ph_o = ",".join("?" for _ in clean_objects) if clean_objects else ""
+            for i in range(0, len(media_ids), 500):
+                chunk_m = media_ids[i : i + 500]
+                ph_m = ",".join("?" for _ in chunk_m)
+                if clean_pids:
+                    f_rows = conn.execute(
+                        f"""
+                        SELECT f.media_id, f.timestamp_sec, vf.thumb_rel_path, MAX(f.det_score) AS sc
+                        FROM faces f
+                        LEFT JOIN video_frames vf ON vf.id = f.frame_id
+                        WHERE f.media_id IN ({ph_m})
+                          AND f.timestamp_sec IS NOT NULL
+                          AND f.person_id IN ({ph_p})
+                        GROUP BY f.media_id, f.timestamp_sec
+                        """,
+                        tuple(chunk_m) + tuple(clean_pids),
+                    ).fetchall()
+                    for fr in f_rows:
+                        filter_video_hits[int(fr["media_id"])].append(
+                            {
+                                "timestamp_sec": float(fr["timestamp_sec"]),
+                                "thumb_rel_path": fr["thumb_rel_path"],
+                                "score": float(fr["sc"] or 0.8),
+                            }
+                        )
+                if clean_objects:
+                    d_rows = conn.execute(
+                        f"""
+                        SELECT d.media_id, d.timestamp_sec, vf.thumb_rel_path, MAX(d.confidence) AS sc
+                        FROM detections d
+                        LEFT JOIN video_frames vf ON vf.id = d.frame_id
+                        WHERE d.media_id IN ({ph_m})
+                          AND d.timestamp_sec IS NOT NULL
+                          AND (LOWER(d.label_en) IN ({ph_o}) OR LOWER(d.label_cs) IN ({ph_o}))
+                          AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides co WHERE co.detection_id = d.id)
+                        GROUP BY d.media_id, d.timestamp_sec
+                        """,
+                        tuple(chunk_m) + tuple(clean_objects) + tuple(clean_objects),
+                    ).fetchall()
+                    for dr in d_rows:
+                        filter_video_hits[int(dr["media_id"])].append(
+                            {
+                                "timestamp_sec": float(dr["timestamp_sec"]),
+                                "thumb_rel_path": dr["thumb_rel_path"],
+                                "score": float(dr["sc"] or 0.7),
+                            }
+                        )
 
         return media_ids, filter_video_hits
 
