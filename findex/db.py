@@ -91,6 +91,7 @@ CREATE INDEX IF NOT EXISTS idx_media_embedding ON media_files(embedding_idx);
 CREATE INDEX IF NOT EXISTS idx_media_dup_key ON media_files(media_type, file_size, width, height);
 CREATE INDEX IF NOT EXISTS idx_media_hash ON media_files(content_hash);
 CREATE INDEX IF NOT EXISTS idx_media_status ON media_files(status);
+CREATE INDEX IF NOT EXISTS idx_media_status_taken ON media_files(status, taken_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_media_gps ON media_files(status, taken_at DESC) WHERE gps_lat IS NOT NULL AND gps_lon IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS video_frames (
@@ -122,6 +123,8 @@ CREATE INDEX IF NOT EXISTS idx_det_media ON detections(media_id);
 CREATE INDEX IF NOT EXISTS idx_det_frame ON detections(frame_id);
 CREATE INDEX IF NOT EXISTS idx_det_label_en ON detections(label_en);
 CREATE INDEX IF NOT EXISTS idx_det_label_cs ON detections(label_cs);
+CREATE INDEX IF NOT EXISTS idx_det_label_en_nc_media ON detections(label_en COLLATE NOCASE, media_id);
+CREATE INDEX IF NOT EXISTS idx_det_label_cs_nc_media ON detections(label_cs COLLATE NOCASE, media_id);
 
 CREATE TABLE IF NOT EXISTS persons (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -150,6 +153,8 @@ CREATE TABLE IF NOT EXISTS faces (
 CREATE INDEX IF NOT EXISTS idx_faces_media ON faces(media_id);
 CREATE INDEX IF NOT EXISTS idx_faces_frame ON faces(frame_id);
 CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
+CREATE INDEX IF NOT EXISTS idx_faces_person_media ON faces(person_id, media_id);
+CREATE INDEX IF NOT EXISTS idx_faces_media_person ON faces(media_id, person_id);
 CREATE INDEX IF NOT EXISTS idx_faces_embedding ON faces(embedding_idx);
 
 CREATE TABLE IF NOT EXISTS duplicate_groups (
@@ -643,10 +648,17 @@ class FindexDB:
         if "source_id" not in self._columns(conn, "media_files"):
             self._rebuild_media_files_with_source(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_media_source ON media_files(source_id, folder)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_media_status_taken ON media_files(status, taken_at DESC, id DESC)")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_media_gps ON media_files(status, taken_at DESC) "
             "WHERE gps_lat IS NOT NULL AND gps_lon IS NOT NULL"
         )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_person_media ON faces(person_id, media_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_media_person ON faces(media_id, person_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_det_label_en_nc_media ON detections(label_en COLLATE NOCASE, media_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_det_label_cs_nc_media ON detections(label_cs COLLATE NOCASE, media_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_comatch_obj_media ON custom_object_matches(object_id, media_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_analysis_shot_type ON media_analysis(shot_type, media_id) WHERE shot_type IS NOT NULL")
         added = {
             "custom_object_examples": [("vec_dim", "INTEGER")],
             "media_files": [("gps_source", "TEXT"), ("gps_accuracy_m", "REAL"), ("gps_note", "TEXT"),

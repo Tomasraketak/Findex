@@ -239,13 +239,10 @@ class SearchEngine:
             logger.warning("Vizuální enkodér není dostupný pro dotaz '%s' (%s) — používám textové/objektové hledání.", clean, exc)
             return None
 
-    def _filter_candidate_media_ids(self, sq: SearchQuery) -> Tuple[List[int], Dict[int, List[Dict[str, Any]]]]:
-        """
-        Aplikuje všechny strukturované filtry postranního panelu a vrátí:
-        - seznam povolených ``media_id``
-        - u videí filtrovaných podle osoby/předmětu rovnou odpovídající časové výskyty pro seskupení!
-        """
-        conn = self.db._get_conn()
+    def _build_filter_where(
+        self, sq: SearchQuery
+    ) -> Tuple[str, List[Any], List[str], List[int], List[int]]:
+        """Sestaví SQL podmínku ``WHERE`` pro strukturované filtry postranního panelu."""
         clauses = ["m.status = 'ok'"]
         params: List[Any] = []
 
@@ -345,37 +342,41 @@ class SearchEngine:
             clauses.append("(m.folder = ? OR m.folder LIKE ? ESCAPE '\\')")
             params.extend([fld, f"{fld_like}/%"])
 
-        # Filtr podle jednoho či více detekovaných předmětů (AND kombinace)
+        # Filtr podle jednoho či více detekovaných předmětů (AND kombinace) — nekorelovaný IN nad indexy
         clean_objects = [o.strip().lower() for o in sq.objects if o and o.strip()]
         for obj in clean_objects:
             clauses.append(
                 """
-                EXISTS (
-                    SELECT 1 FROM detections d
-                    WHERE d.media_id = m.id
-                      AND (LOWER(d.label_en) = ? OR LOWER(d.label_cs) = ?)
+                m.id IN (
+                    SELECT d.media_id FROM detections d
+                    WHERE d.label_en = ? COLLATE NOCASE
+                      AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides co WHERE co.detection_id = d.id)
+                    UNION
+                    SELECT d.media_id FROM detections d
+                    WHERE d.label_cs = ? COLLATE NOCASE
                       AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides co WHERE co.detection_id = d.id)
                 )
                 """
             )
             params.extend([obj, obj])
 
-        # Filtr podle jedné či více osob (AND kombinace — např. Osoba A + Osoba B + pes)
+        # Filtr podle jedné či více osob (AND kombinace) — nekorelovaný IN přes pokrývající index (person_id, media_id)
         clean_pids = sorted({int(pid) for pid in sq.person_ids})
         for pid in clean_pids:
             clauses.append(
-                "EXISTS (SELECT 1 FROM faces f WHERE f.media_id = m.id AND f.person_id = ?)"
+                "m.id IN (SELECT media_id FROM faces WHERE person_id = ?)"
             )
             params.append(pid)
 
-        # Filtr podle vlastních (uživatelem naučených) předmětů
+        # Filtr podle vlastních (uživatelem naučených) předmětů — nekorelovaný IN
         clean_coids = sorted({int(c) for c in sq.custom_object_ids})
         for coid in clean_coids:
             clauses.append(
                 f"""
-                EXISTS (
-                    SELECT 1 FROM custom_object_matches cm JOIN custom_objects o ON o.id = cm.object_id
-                    WHERE cm.media_id = m.id AND cm.object_id = ? AND {ACTIVE_MATCH_SQL}
+                m.id IN (
+                    SELECT cm.media_id FROM custom_object_matches cm
+                    JOIN custom_objects o ON o.id = cm.object_id
+                    WHERE cm.object_id = ? AND {ACTIVE_MATCH_SQL}
                 )
                 """
             )
@@ -384,7 +385,7 @@ class SearchEngine:
         if sq.usable_only:
             clauses.append(f"NOT {UNUSABLE_SQL}")
         if sq.shot_type:
-            clauses.append("EXISTS (SELECT 1 FROM media_analysis sa WHERE sa.media_id = m.id AND sa.shot_type = ?)")
+            clauses.append("m.id IN (SELECT media_id FROM media_analysis WHERE shot_type = ?)")
             params.append(sq.shot_type.strip())
         if sq.event_id:
             clauses.append("m.id IN (SELECT media_id FROM event_media WHERE event_id = ?)")
@@ -394,14 +395,22 @@ class SearchEngine:
             params.append(int(sq.collection_id))
 
         where_sql = " AND ".join(clauses)
-        rows = conn.execute(
-            f"SELECT m.id FROM media_files m WHERE {where_sql}", tuple(params)
-        ).fetchall()
-        media_ids = [int(r["id"]) for r in rows]
+        return where_sql, params, clean_objects, clean_pids, clean_coids
 
+    def _collect_filter_video_hits(
+        self,
+        conn: Any,
+        media_ids: Sequence[int],
+        sq: SearchQuery,
+        clean_objects: Sequence[str],
+        clean_pids: Sequence[int],
+        clean_coids: Sequence[int],
+    ) -> Dict[int, List[Dict[str, Any]]]:
+        """Posbírá časové výskyty ve videích jen pro předaná ``media_ids``."""
         filter_video_hits: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
-        if media_ids and sq.collection_id:
-            # Uložené úseky z kolekce = rovnou záběry
+        if not media_ids:
+            return filter_video_hits
+        if sq.collection_id:
             allowed = set(media_ids)
             for cr in conn.execute(
                 "SELECT media_id, in_sec, out_sec FROM collection_items WHERE collection_id = ? AND in_sec IS NOT NULL",
@@ -413,13 +422,10 @@ class SearchEngine:
                         [{"start_sec": float(cr["in_sec"]) + SHOT_PAD_BEFORE,
                           "end_sec": max(float(cr["in_sec"]) + SHOT_PAD_BEFORE + 0.5, end - SHOT_PAD_AFTER + 1.0),
                           "score": 1.0}]))
-
-        # Pokud uživatel filtruje podle osoby nebo objektu a neexistuje sémantický dotaz,
-        # posbírat 1FPS časové výskyty videí pro zobrazení přesného časového úseku!
-        if media_ids and clean_coids:
+        if clean_coids:
             for mid, hits in self._custom_object_video_hits(clean_coids, set(media_ids)).items():
                 filter_video_hits[mid].extend(hits)
-        if media_ids and (clean_objects or clean_pids):
+        if clean_objects or clean_pids:
             ph_p = ",".join("?" for _ in clean_pids) if clean_pids else ""
             ph_o = ",".join("?" for _ in clean_objects) if clean_objects else ""
             for i in range(0, len(media_ids), 500):
@@ -454,7 +460,7 @@ class SearchEngine:
                         LEFT JOIN video_frames vf ON vf.id = d.frame_id
                         WHERE d.media_id IN ({ph_m})
                           AND d.timestamp_sec IS NOT NULL
-                          AND (LOWER(d.label_en) IN ({ph_o}) OR LOWER(d.label_cs) IN ({ph_o}))
+                          AND (d.label_en COLLATE NOCASE IN ({ph_o}) OR d.label_cs COLLATE NOCASE IN ({ph_o}))
                           AND NOT EXISTS (SELECT 1 FROM custom_detection_overrides co WHERE co.detection_id = d.id)
                         GROUP BY d.media_id, d.timestamp_sec
                         """,
@@ -468,7 +474,27 @@ class SearchEngine:
                                 "score": float(dr["sc"] or 0.7),
                             }
                         )
+        return filter_video_hits
 
+    def _filter_candidate_media_ids(
+        self, sq: SearchQuery, collect_video_hits: bool = True
+    ) -> Tuple[List[int], Dict[int, List[Dict[str, Any]]]]:
+        """
+        Aplikuje všechny strukturované filtry postranního panelu a vrátí:
+        - seznam povolených ``media_id``
+        - u videí filtrovaných podle osoby/předmětu rovnou odpovídající časové výskyty pro seskupení!
+        """
+        conn = self.db._get_conn()
+        where_sql, params, clean_objects, clean_pids, clean_coids = self._build_filter_where(sq)
+        rows = conn.execute(
+            f"SELECT m.id FROM media_files m WHERE {where_sql}", tuple(params)
+        ).fetchall()
+        media_ids = [int(r["id"]) for r in rows]
+        if not collect_video_hits or not media_ids:
+            return media_ids, defaultdict(list)
+        filter_video_hits = self._collect_filter_video_hits(
+            conn, media_ids, sq, clean_objects, clean_pids, clean_coids
+        )
         return media_ids, filter_video_hits
 
     @staticmethod
@@ -602,7 +628,7 @@ class SearchEngine:
             big = SearchQuery(**{**sq.__dict__, "limit": 5000, "offset": 0, "sort": "relevance"})
             ids = [int(it["id"]) for it in self.search(big)["items"]]
         else:
-            ids, _ = self._filter_candidate_media_ids(sq)
+            ids, _ = self._filter_candidate_media_ids(sq, collect_video_hits=False)
         for i in range(0, len(ids), 900):
             chunk = ids[i : i + 900]
             ph = ",".join("?" for _ in chunk)
@@ -735,23 +761,33 @@ class SearchEngine:
     def search(self, sq: SearchQuery) -> Dict[str, Any]:
         """Provede hybridní, vizuální nebo OCR vyhledávání a vrátí stránkované výsledky pro UI/CLI."""
         conn = self.db._get_conn()
+        query_text = (sq.q or "").strip()
+        sound_text = (sq.sound or "").strip()
+        mode = (sq.mode or "all").lower().strip()
+        if mode not in ("all", "visual", "ocr"):
+            mode = "all"
+        view = "shots" if (sq.view or "").lower() == "shots" else "files"
+
+        # Rychlá cesta pro čisté filtry (osoba, předmět, místo, datum, zařízení… bez textového dotazu):
+        # řazení i LIMIT/OFFSET běží přímo v SQLite, z DB se načítá jen aktuální stránka (např. 60 řádků)
+        # místo stahování a třídění desítek tisíc řádků v Pythonu!
+        if not query_text and not sound_text and view == "files":
+            return self._fast_filtered_search(conn, sq, mode)
+
         candidate_ids, filter_video_hits = self._filter_candidate_media_ids(sq)
         if not candidate_ids:
             return {
                 "total": 0,
                 "limit": sq.limit,
                 "offset": sq.offset,
-                "mode": sq.mode,
+                "mode": mode,
                 "query": sq.q,
                 "visual_active": False,
+                "view": view,
                 "items": [],
             }
 
         cand_set = set(candidate_ids)
-        query_text = (sq.q or "").strip()
-        mode = (sq.mode or "all").lower().strip()
-        if mode not in ("all", "visual", "ocr"):
-            mode = "all"
 
         scores: Dict[int, float] = {}
         match_reasons: Dict[int, set[str]] = defaultdict(set)
@@ -1149,6 +1185,113 @@ class SearchEngine:
 
         total_count = len(entries)
         page = entries[sq.offset : sq.offset + sq.limit]
+        return self._hydrate_page_items(
+            sq=sq,
+            conn=conn,
+            view=view,
+            mode=mode,
+            query_text=query_text,
+            visual_active=visual_active,
+            semantic=semantic,
+            total_count=total_count,
+            page=page,
+            meta_rows=meta_rows,
+            match_reasons=match_reasons,
+            video_hits=video_hits,
+            segments_by_mid=segments_by_mid,
+            quality=quality,
+        )
+
+    def _fast_filtered_search(self, conn: Any, sq: SearchQuery, mode: str) -> Dict[str, Any]:
+        """Přímý SQL dotaz s COUNT(*) + ORDER BY + LIMIT/OFFSET pro čisté filtry (osoby, předměty, místo, čas…)."""
+        where_sql, params, clean_objects, clean_pids, clean_coids = self._build_filter_where(sq)
+        total_count = int(
+            conn.execute(f"SELECT COUNT(*) FROM media_files m WHERE {where_sql}", tuple(params)).fetchone()[0]
+        )
+        if total_count == 0:
+            return {
+                "total": 0,
+                "limit": sq.limit,
+                "offset": sq.offset,
+                "mode": mode,
+                "query": "",
+                "visual_active": False,
+                "view": "files",
+                "items": [],
+            }
+
+        sort_mode = (sq.sort or "relevance").lower().strip()
+        if sort_mode == "oldest":
+            order_sql = "CASE WHEN m.taken_at IS NULL OR m.taken_at = '' THEN '9999-99-99' ELSE m.taken_at END ASC, m.id ASC"
+        elif sort_mode == "largest":
+            order_sql = "m.file_size DESC, COALESCE(m.taken_at, '') DESC, m.id DESC"
+        else:
+            order_sql = "COALESCE(m.taken_at, '') DESC, m.id DESC"
+
+        rows = conn.execute(
+            f"""
+            SELECT
+                m.id, m.source_id, m.rel_path, m.folder, m.filename, m.media_type, m.file_size,
+                m.width, m.height, m.duration_sec, m.fps, m.taken_at, m.camera_model,
+                m.city, m.country, m.ocr_text, m.thumb_rel_path
+            FROM media_files m
+            WHERE {where_sql}
+            ORDER BY {order_sql}
+            LIMIT ? OFFSET ?
+            """,
+            tuple(params) + (int(sq.limit), int(sq.offset)),
+        ).fetchall()
+
+        meta_rows: Dict[int, Any] = {}
+        page: List[Tuple[int, Optional[Dict[str, Any]], float]] = []
+        video_page_ids: List[int] = []
+        for r in rows:
+            mid = int(r["id"])
+            meta_rows[mid] = r
+            page.append((mid, None, 1.0))
+            if r["media_type"] == "video":
+                video_page_ids.append(mid)
+
+        # Časové výskyty ve videích načítáme JEN pro videa na aktuální stránce (typicky 0–15 místo stovek!)
+        video_hits = (
+            self._collect_filter_video_hits(conn, video_page_ids, sq, clean_objects, clean_pids, clean_coids)
+            if video_page_ids
+            else defaultdict(list)
+        )
+        return self._hydrate_page_items(
+            sq=sq,
+            conn=conn,
+            view="files",
+            mode=mode,
+            query_text="",
+            visual_active=False,
+            semantic=False,
+            total_count=total_count,
+            page=page,
+            meta_rows=meta_rows,
+            match_reasons=defaultdict(set),
+            video_hits=video_hits,
+            segments_by_mid={},
+            quality={},
+        )
+
+    def _hydrate_page_items(
+        self,
+        sq: SearchQuery,
+        conn: Any,
+        view: str,
+        mode: str,
+        query_text: str,
+        visual_active: bool,
+        semantic: bool,
+        total_count: int,
+        page: List[Tuple[int, Optional[Dict[str, Any]], float]],
+        meta_rows: Dict[int, Any],
+        match_reasons: Dict[int, set],
+        video_hits: Dict[int, List[Dict[str, Any]]],
+        segments_by_mid: Dict[int, List[Dict[str, Any]]],
+        quality: Dict[int, Dict[str, Any]],
+    ) -> Dict[str, Any]:
         page_ids = sorted({e[0] for e in page})
 
         page_objects: Dict[int, List[str]] = defaultdict(list)
@@ -1157,33 +1300,35 @@ class SearchEngine:
             quality = media_quality_map(conn, page_ids)
         shot_secs = seconds_map(conn, sorted({e[0] for e in page if e[1] is not None})) if view == "shots" else {}
         if page_ids:
-            ph = ",".join("?" for _ in page_ids)
-            for dr in conn.execute(
-                f"""
-                SELECT media_id, label_cs, MAX(confidence) AS conf
-                FROM detections
-                WHERE media_id IN ({ph})
-                GROUP BY media_id, label_cs
-                ORDER BY conf DESC
-                """,
-                tuple(page_ids),
-            ).fetchall():
-                lst = page_objects[int(dr["media_id"])]
-                if len(lst) < 6:
-                    lst.append(str(dr["label_cs"]))
+            for start in range(0, len(page_ids), 500):
+                sub_ids = page_ids[start : start + 500]
+                ph = ",".join("?" for _ in sub_ids)
+                for dr in conn.execute(
+                    f"""
+                    SELECT media_id, label_cs, MAX(confidence) AS conf
+                    FROM detections
+                    WHERE media_id IN ({ph})
+                    GROUP BY media_id, label_cs
+                    ORDER BY conf DESC
+                    """,
+                    tuple(sub_ids),
+                ).fetchall():
+                    lst = page_objects[int(dr["media_id"])]
+                    if len(lst) < 6:
+                        lst.append(str(dr["label_cs"]))
 
-            for pr in conn.execute(
-                f"""
-                SELECT DISTINCT f.media_id, p.id AS person_id, p.name
-                FROM faces f
-                JOIN persons p ON p.id = f.person_id
-                WHERE f.media_id IN ({ph}) AND p.is_hidden = 0
-                """,
-                tuple(page_ids),
-            ).fetchall():
-                page_persons[int(pr["media_id"])].append(
-                    {"id": int(pr["person_id"]), "name": str(pr["name"])}
-                )
+                for pr in conn.execute(
+                    f"""
+                    SELECT DISTINCT f.media_id, p.id AS person_id, p.name
+                    FROM faces f
+                    JOIN persons p ON p.id = f.person_id
+                    WHERE f.media_id IN ({ph}) AND p.is_hidden = 0
+                    """,
+                    tuple(sub_ids),
+                ).fetchall():
+                    page_persons[int(pr["media_id"])].append(
+                        {"id": int(pr["person_id"]), "name": str(pr["name"])}
+                    )
 
         items_out: List[Dict[str, Any]] = []
         for mid, shot, sc in page:
