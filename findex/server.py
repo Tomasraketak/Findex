@@ -12,6 +12,8 @@ Poskytuje:
 
 from __future__ import annotations
 
+import gzip
+import json
 import logging
 import re
 import mimetypes
@@ -23,7 +25,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -2133,6 +2135,7 @@ def create_app(
 
     @app.get("/api/map/points")
     def api_map_points(
+        request: Request,
         q: str = Query(default=""),
         mode: str = Query(default="all"),
         media_type: str = Query(default="all"),
@@ -2150,8 +2153,8 @@ def create_app(
         usable_only: bool = Query(default=False),
         event_id: Optional[int] = Query(default=None),
         collection_id: Optional[int] = Query(default=None),
-    ) -> Dict[str, Any]:
-        """Všechna místa, kde vznikly fotky/videa odpovídající filtrům galerie."""
+    ) -> Response:
+        """Všechna místa, kde vznikly fotky/videa odpovídající filtrům galerie (kompaktní gzip JSON)."""
         sq = SearchQuery(
             q=q,
             mode=mode,
@@ -2171,7 +2174,15 @@ def create_app(
             event_id=event_id,
             collection_id=collection_id,
         )
-        return search_engine.map_points(sq)
+        data = search_engine.map_points(sq)
+        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(raw) >= 4096 and "gzip" in (request.headers.get("accept-encoding") or "").lower():
+            return Response(
+                content=gzip.compress(raw, compresslevel=4),
+                media_type="application/json; charset=utf-8",
+                headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+            )
+        return Response(content=raw, media_type="application/json; charset=utf-8")
 
     # --- Poloha ---
 

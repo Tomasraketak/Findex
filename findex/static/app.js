@@ -4003,12 +4003,16 @@
     },
   };
   const MAP_PAGE = 90;
+  const MAP_CLUSTER_CELL_PX = 54;
+  const MAP_DEG2RAD = Math.PI / 180;
   const mapUi = {
-    map: null, loading: null, base: null, layer: "dots", cluster: null, heat: null,
-    points: [], visible: [], clusterPoints: null, shown: 0, key: null, total: 0, withoutGps: 0,
+    map: null, loading: null, heatLoading: null, base: null, layer: "dots",
+    markersLayer: null, heat: null, heatDirty: true, pinIcons: null,
+    points: [], lats: null, lons: null, normX: null, normY: null, approxFlag: null,
+    visible: [], clusterPoints: null, shown: 0, key: null, total: 0, withoutGps: 0, approx: 0,
     tilesOk: 0, tilesBad: 0, focus: null, hover: null, pendingFocus: null, moveTimer: null,
+    loadSeq: 0, panelScrollBound: false,
   };
-  const MAP_MAX_SPIDERFY = 24;
 
   function clearMapHover() {
     if (mapUi.hover && mapUi.map) {
@@ -4034,20 +4038,21 @@
 
   function ensureLeaflet() {
     if (!mapUi.loading) {
-      for (const href of ["/static/vendor/leaflet/leaflet.css", "/static/vendor/leaflet/MarkerCluster.css"]) {
-        const l = document.createElement("link");
-        l.rel = "stylesheet";
-        l.href = href;
-        document.head.appendChild(l);
-      }
-      mapUi.loading = loadScript("/static/vendor/leaflet/leaflet.js").then(() =>
-        Promise.all([
-          loadScript("/static/vendor/leaflet/leaflet-heat.js"),
-          loadScript("/static/vendor/leaflet/leaflet.markercluster.js"),
-        ])
-      );
+      const l = document.createElement("link");
+      l.rel = "stylesheet";
+      l.href = "/static/vendor/leaflet/leaflet.css";
+      document.head.appendChild(l);
+      mapUi.loading = loadScript("/static/vendor/leaflet/leaflet.js");
     }
     return mapUi.loading;
+  }
+
+  function ensureLeafletHeat() {
+    if (window.L && typeof L.heatLayer === "function") return Promise.resolve();
+    if (!mapUi.heatLoading) {
+      mapUi.heatLoading = ensureLeaflet().then(() => loadScript("/static/vendor/leaflet/leaflet-heat.js"));
+    }
+    return mapUi.heatLoading;
   }
 
   function setBasemap(name, useFallback = false) {
@@ -4085,16 +4090,16 @@
   }
 
   function initMap() {
-    // zoomSnap: 1 je nutný pro Leaflet.markercluster (vnitřně indexuje shluky podle celočíselného zoomu)
     const map = L.map("map-canvas", { worldCopyJump: true, preferCanvas: true, zoomSnap: 1 }).setView([49.8, 15.5], 7);
     mapUi.map = map;
+    mapUi.markersLayer = L.layerGroup().addTo(map);
     setBasemap(localStorage.getItem("findex-map-base") || "dark");
     map.on("movestart zoomstart", clearMapHover);
-    map.on("moveend", () => {
+    map.on("moveend zoomend", () => {
       clearTimeout(mapUi.moveTimer);
       mapUi.moveTimer = setTimeout(() => {
-        if (!mapUi.clusterPoints) updateMapVisible();
-      }, 120);
+        renderMapViewport();
+      }, 45);
     });
     map.on("popupopen", (e) => {
       const el = e.popup.getElement();
@@ -4109,16 +4114,75 @@
         };
       });
     });
+    if (!mapUi.panelScrollBound) {
+      mapUi.panelScrollBound = true;
+      const side = document.querySelector(".map-side");
+      const grid = $("#map-grid");
+      const onPanelScroll = (el) => {
+        if (!el || mapUi.shown >= mapUi.visible.length) return;
+        if (el.scrollTop + el.clientHeight >= el.scrollHeight - 280) {
+          renderMapGrid();
+        }
+      };
+      if (side) side.addEventListener("scroll", () => onPanelScroll(side), { passive: true });
+      if (grid) grid.addEventListener("scroll", () => onPanelScroll(grid), { passive: true });
+    }
   }
 
-  function pinIcon(type, approxM = 0) {
-    return L.divIcon({ className: `fx-pin${type === "v" ? " video" : ""}${approxM ? " approx" : ""}`, iconSize: [14, 14] });
+  function getPinIcon(type, approxM = 0) {
+    if (!mapUi.pinIcons) {
+      mapUi.pinIcons = {
+        p0: L.divIcon({ className: "fx-pin", iconSize: [14, 14] }),
+        p1: L.divIcon({ className: "fx-pin approx", iconSize: [14, 14] }),
+        v0: L.divIcon({ className: "fx-pin video", iconSize: [14, 14] }),
+        v1: L.divIcon({ className: "fx-pin video approx", iconSize: [14, 14] }),
+      };
+    }
+    return mapUi.pinIcons[(type === "v" ? "v" : "p") + (approxM ? "1" : "0")];
+  }
+
+  function makeClusterIcon(n) {
+    const size = n < 10 ? 34 : n < 100 ? 40 : n < 1000 ? 48 : 56;
+    const label = n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
+    return L.divIcon({
+      html: `<span>${label}</span>`,
+      className: `fx-cluster${n >= 100 ? " big" : ""}`,
+      iconSize: [size, size],
+    });
   }
 
   function fmtAccuracy(m) {
     const v = Number(m || 0);
     if (!v) return "";
     return v >= 1000 ? `±${(v / 1000).toLocaleString("cs-CZ", { maximumFractionDigits: 1 })} km` : `±${Math.round(v / 10) * 10} m`;
+  }
+
+  function indexMapPoints(points) {
+    const n = points.length;
+    const lats = new Float64Array(n);
+    const lons = new Float64Array(n);
+    const normX = new Float64Array(n);
+    const normY = new Float64Array(n);
+    const approxFlag = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const p = points[i];
+      const lat = Number(p[1]);
+      const lon = Number(p[2]);
+      lats[i] = lat;
+      lons[i] = lon;
+      normX[i] = (lon + 180) / 360;
+      const cl = lat < -85.05112878 ? -85.05112878 : lat > 85.05112878 ? 85.05112878 : lat;
+      const s = Math.sin(cl * MAP_DEG2RAD);
+      normY[i] = 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI);
+      approxFlag[i] = p[6] ? 1 : 0;
+    }
+    mapUi.points = points;
+    mapUi.lats = lats;
+    mapUi.lons = lons;
+    mapUi.normX = normX;
+    mapUi.normY = normY;
+    mapUi.approxFlag = approxFlag;
+    mapUi.heatDirty = true;
   }
 
   function showClusterInPanel(points) {
@@ -4137,111 +4201,250 @@
   function clearClusterSelection() {
     mapUi.clusterPoints = null;
     $("#map-cluster-clear")?.classList.add("hidden");
-    updateMapVisible();
+    renderMapViewport();
   }
 
-  function buildMapLayers() {
-    clearMapHover();
-    mapUi.clusterPoints = null;
-    $("#map-cluster-clear")?.classList.add("hidden");
-    if (mapUi.cluster) mapUi.map.removeLayer(mapUi.cluster);
-    if (mapUi.heat) mapUi.map.removeLayer(mapUi.heat);
-    mapUi.cluster = L.markerClusterGroup({
-      chunkedLoading: true,
-      showCoverageOnHover: false,
-      maxClusterRadius: 48,
-      // Vlastní klik na shluk: velký shluk na stejném bodě NESMÍ volat spiderfy (jinak stovky DOM uzlů zaseknou prohlížeč)
-      spiderfyOnMaxZoom: false,
-      zoomToBoundsOnClick: false,
-      iconCreateFunction: (c) => {
-        const n = c.getChildCount();
-        const size = n < 10 ? 34 : n < 100 ? 40 : n < 1000 ? 48 : 56;
-        return L.divIcon({
-          html: `<span>${n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : n}</span>`,
-          className: `fx-cluster${n >= 100 ? " big" : ""}`,
-          iconSize: [size, size],
-        });
-      },
-    });
-    mapUi.cluster.on("clusterclick", (ev) => {
-      const cl = ev.layer;
-      const count = cl.getChildCount();
-      const bounds = cl.getBounds();
-      const spanM = bounds.getNorthEast().distanceTo(bounds.getSouthWest());
-      const maxZ = mapUi.map.getMaxZoom() || 18;
-      if (spanM > 8 && mapUi.map.getZoom() < maxZ) {
-        mapUi.clusterPoints = null;
-        $("#map-cluster-clear")?.classList.add("hidden");
-        mapUi.map.fitBounds(bounds, { padding: [50, 50], maxZoom: maxZ });
-        return;
-      }
-      if (count <= MAP_MAX_SPIDERFY) {
-        cl.spiderfy();
-        return;
-      }
-      // Velký shluk na jednom místě (např. 300+ fotek ze stejného místa): místo zamrznutí otevři v pravém panelu
-      const pts = cl.getAllChildMarkers().map((m) => m._fxPoint).filter(Boolean);
-      pts.sort((a, b) => (b[4] || "").localeCompare(a[4] || ""));
-      showClusterInPanel(pts);
-      const first = pts[0];
-      if (first) {
-        const html = `${first[5] ? `<img src="${thumbUrl(first[5])}" alt="" data-open="${first[0]}" title="Otevřít první fotku" />` : ""}
-          <div class="fx-popup-meta">${countFiles(pts.length)} na tomto místě · zobrazeno v panelu vpravo · <button type="button" class="btn-link" data-open="${first[0]}">Otevřít první</button></div>`;
-        L.popup({ className: "fx-popup", closeButton: true, minWidth: 200 })
-          .setLatLng(cl.getLatLng())
-          .setContent(html)
-          .openOn(mapUi.map);
-      }
-    });
-    const markers = mapUi.points.map((p) => {
-      const m = L.marker([p[1], p[2]], { icon: pinIcon(p[3], p[6]), keyboard: false });
-      m._fxPoint = p;
-      m.bindPopup(
-        () =>
-          `${p[5] ? `<img src="${thumbUrl(p[5])}" alt="" data-open="${p[0]}" title="Otevřít" onerror="this.style.display='none'" />` : ""}
-           <div class="fx-popup-meta">${p[3] === "v" ? "Video" : "Fotka"}${p[4] ? ` · ${escHtml(p[4])}` : ""}${p[6] ? ` · odhad ${fmtAccuracy(p[6])}` : ""} · <button type="button" class="btn-link" data-open="${p[0]}">Otevřít</button></div>`,
-        { className: "fx-popup", closeButton: false, minWidth: 180 }
+  function openPinPopup(p, latLng) {
+    const html = `${p[5] ? `<img src="${thumbUrl(p[5])}" alt="" data-open="${p[0]}" title="Otevřít" onerror="this.style.display='none'" />` : ""}
+      <div class="fx-popup-meta">${p[3] === "v" ? "Video" : "Fotka"}${p[4] ? ` · ${escHtml(p[4])}` : ""}${p[6] ? ` · odhad ${fmtAccuracy(p[6])}` : ""} · <button type="button" class="btn-link" data-open="${p[0]}">Otevřít</button></div>`;
+    L.popup({ className: "fx-popup", closeButton: false, minWidth: 180 })
+      .setLatLng(latLng)
+      .setContent(html)
+      .openOn(mapUi.map);
+  }
+
+  function handleClusterClick(cell) {
+    const spanLat = cell.maxLat - cell.minLat;
+    const spanLon = cell.maxLon - cell.minLon;
+    const maxZ = mapUi.map.getMaxZoom() || 18;
+    if ((spanLat > 0.00008 || spanLon > 0.00012) && mapUi.map.getZoom() < maxZ) {
+      mapUi.clusterPoints = null;
+      $("#map-cluster-clear")?.classList.add("hidden");
+      mapUi.map.fitBounds(
+        [[cell.minLat, cell.minLon], [cell.maxLat, cell.maxLon]],
+        { padding: [50, 50], maxZoom: maxZ }
       );
-      return m;
-    });
-    mapUi.cluster.addLayers(markers);
-    mapUi.heat = L.heatLayer(
-      mapUi.points.map((p) => [p[1], p[2], 1]),
-      {
+      return;
+    }
+    // Fotky na stejném místě (nebo maximální zoom) — okamžitě otevřít v pravém panelu bez zasekávání prohlížeče
+    const pts = cell.indices.map((idx) => mapUi.points[idx]);
+    showClusterInPanel(pts);
+    const first = pts[0];
+    if (first) {
+      const html = `${first[5] ? `<img src="${thumbUrl(first[5])}" alt="" data-open="${first[0]}" title="Otevřít první fotku" onerror="this.style.display='none'" />` : ""}
+        <div class="fx-popup-meta">${countFiles(pts.length)} na tomto místě · zobrazeno v panelu vpravo · <button type="button" class="btn-link" data-open="${first[0]}">Otevřít první</button></div>`;
+      L.popup({ className: "fx-popup", closeButton: true, minWidth: 200 })
+        .setLatLng([cell.sumLat / cell.count, cell.sumLon / cell.count])
+        .setContent(html)
+        .openOn(mapUi.map);
+    }
+  }
+
+  function renderMapViewport() {
+    if (!mapUi.map || !mapUi.markersLayer) return;
+    const pts = mapUi.points;
+    const n = pts.length;
+    const wantDots = mapUi.layer !== "heat";
+    const layer = mapUi.markersLayer;
+
+    if (!n) {
+      layer.clearLayers();
+      if (!mapUi.clusterPoints) updateMapPanelFromVisible([], 0);
+      return;
+    }
+
+    const b = mapUi.map.getBounds();
+    const padVis = b.pad(0.02);
+    const padDraw = b.pad(0.12);
+    const visS = padVis.getSouth(), visN = padVis.getNorth();
+    const visW = padVis.getWest(), visE = padVis.getEast();
+    const drwS = padDraw.getSouth(), drwN = padDraw.getNorth();
+    const drwW = padDraw.getWest(), drwE = padDraw.getEast();
+    const checkWrap = drwW < -180 || drwE > 180;
+
+    const zoom = mapUi.map.getZoom();
+    const invCell = (256 * Math.pow(2, zoom)) / MAP_CLUSTER_CELL_PX;
+    const lats = mapUi.lats;
+    const lons = mapUi.lons;
+    const normX = mapUi.normX;
+    const normY = mapUi.normY;
+    const approxFlag = mapUi.approxFlag;
+
+    const updatePanel = !mapUi.clusterPoints;
+    const visible = updatePanel ? [] : null;
+    let nApprox = 0;
+    const cells = wantDots ? new Map() : null;
+
+    for (let i = 0; i < n; i++) {
+      const lat = lats[i];
+      if (lat < drwS || lat > drwN) continue;
+      let lon = lons[i];
+      let wrapShift = 0;
+      if (lon < drwW || lon > drwE) {
+        if (!checkWrap) continue;
+        if (lon + 360 >= drwW && lon + 360 <= drwE) {
+          lon += 360;
+          wrapShift = 1;
+        } else if (lon - 360 >= drwW && lon - 360 <= drwE) {
+          lon -= 360;
+          wrapShift = -1;
+        } else {
+          continue;
+        }
+      }
+
+      if (updatePanel && lat >= visS && lat <= visN && lon >= visW && lon <= visE) {
+        visible.push(pts[i]);
+        if (approxFlag[i]) nApprox++;
+      }
+
+      if (cells) {
+        const gx = Math.floor((normX[i] + wrapShift) * invCell);
+        const gy = Math.floor(normY[i] * invCell);
+        const key = (gx + 8388608) * 16777216 + gy;
+        let cell = cells.get(key);
+        if (cell === undefined) {
+          cells.set(key, {
+            count: 1,
+            firstIdx: i,
+            indices: [i],
+            sumLat: lat,
+            sumLon: lon,
+            minLat: lat,
+            maxLat: lat,
+            minLon: lon,
+            maxLon: lon,
+          });
+        } else {
+          cell.count++;
+          cell.indices.push(i);
+          cell.sumLat += lat;
+          cell.sumLon += lon;
+          if (lat < cell.minLat) cell.minLat = lat;
+          if (lat > cell.maxLat) cell.maxLat = lat;
+          if (lon < cell.minLon) cell.minLon = lon;
+          if (lon > cell.maxLon) cell.maxLon = lon;
+        }
+      }
+    }
+
+    layer.clearLayers();
+    if (cells) {
+      for (const cell of cells.values()) {
+        if (cell.count === 1) {
+          const p = pts[cell.firstIdx];
+          const ll = [cell.sumLat, cell.sumLon];
+          const m = L.marker(ll, { icon: getPinIcon(p[3], p[6]), keyboard: false });
+          m.on("click", () => openPinPopup(p, ll));
+          layer.addLayer(m);
+        } else {
+          const ll = [cell.sumLat / cell.count, cell.sumLon / cell.count];
+          const m = L.marker(ll, { icon: makeClusterIcon(cell.count), keyboard: false });
+          m.on("click", () => handleClusterClick(cell));
+          layer.addLayer(m);
+        }
+      }
+    }
+
+    if (updatePanel) {
+      updateMapPanelFromVisible(visible, nApprox);
+    }
+  }
+
+  function buildHeatData() {
+    const n = mapUi.points.length;
+    const lats = mapUi.lats;
+    const lons = mapUi.lons;
+    if (n <= 3000) {
+      const out = new Array(n);
+      for (let i = 0; i < n; i++) out[i] = [lats[i], lons[i], 1];
+      return out;
+    }
+    // U 10k+ fotek sloučíme body do jemné ~50m mřížky s logaritmickou vahou — vzhled stejný, vykreslení 20× rychlejší
+    const bins = new Map();
+    for (let i = 0; i < n; i++) {
+      const lat = lats[i];
+      const lon = lons[i];
+      const bx = Math.round((lon + 180) * 2000);
+      const by = Math.round((lat + 90) * 2000);
+      const key = bx * 524288 + by;
+      const b = bins.get(key);
+      if (b === undefined) {
+        bins.set(key, [lat, lon, 1]);
+      } else {
+        b[2]++;
+      }
+    }
+    const out = [];
+    for (const b of bins.values()) {
+      const w = Math.min(1, 0.35 + Math.log1p(b[2]) * 0.22);
+      out.push([b[0], b[1], w]);
+    }
+    return out;
+  }
+
+  async function syncHeatLayer() {
+    if (!mapUi.map) return;
+    const wantHeat = mapUi.layer !== "dots";
+    if (!wantHeat) {
+      if (mapUi.heat && mapUi.map.hasLayer(mapUi.heat)) mapUi.map.removeLayer(mapUi.heat);
+      return;
+    }
+    const sz = mapUi.map.getSize();
+    if (!sz || sz.x <= 0 || sz.y <= 0 || !mapUi.points.length) {
+      if (mapUi.heat && mapUi.map.hasLayer(mapUi.heat)) mapUi.map.removeLayer(mapUi.heat);
+      return;
+    }
+    try {
+      await ensureLeafletHeat();
+    } catch (_) {
+      return;
+    }
+    if (mapUi.layer === "dots") return;
+    if (mapUi.heatDirty || !mapUi.heat) {
+      if (mapUi.heat && mapUi.map.hasLayer(mapUi.heat)) mapUi.map.removeLayer(mapUi.heat);
+      mapUi.heat = L.heatLayer(buildHeatData(), {
         radius: 22,
         blur: 18,
         maxZoom: 13,
         minOpacity: 0.35,
         gradient: { 0.2: "#3b2a6b", 0.45: "#b4361c", 0.7: "#f5a51c", 1: "#fff3c4" },
-      }
-    );
-    applyMapLayer();
+      });
+      mapUi.heatDirty = false;
+    }
+    if (!mapUi.map.hasLayer(mapUi.heat)) {
+      try { mapUi.heat.addTo(mapUi.map); } catch (_) {}
+    }
   }
 
   function applyMapLayer() {
-    if (!mapUi.map || !mapUi.cluster) return;
+    if (!mapUi.map) return;
     const wantDots = mapUi.layer !== "heat";
-    const wantHeat = mapUi.layer !== "dots";
     if (wantDots) {
-      if (!mapUi.map.hasLayer(mapUi.cluster)) mapUi.cluster.addTo(mapUi.map);
-    } else if (mapUi.map.hasLayer(mapUi.cluster)) {
-      mapUi.map.removeLayer(mapUi.cluster);
-    }
-    const sz = mapUi.map.getSize();
-    if (wantHeat && sz && sz.x > 0 && sz.y > 0) {
-      if (!mapUi.map.hasLayer(mapUi.heat)) {
-        try { mapUi.heat.addTo(mapUi.map); } catch (_) {}
-      }
-    } else if (mapUi.heat && mapUi.map.hasLayer(mapUi.heat)) {
-      mapUi.map.removeLayer(mapUi.heat);
+      if (mapUi.markersLayer && !mapUi.map.hasLayer(mapUi.markersLayer)) mapUi.markersLayer.addTo(mapUi.map);
+    } else if (mapUi.markersLayer && mapUi.map.hasLayer(mapUi.markersLayer)) {
+      mapUi.markersLayer.clearLayers();
+      mapUi.map.removeLayer(mapUi.markersLayer);
     }
     $$("#map-layer-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.layer === mapUi.layer));
+    renderMapViewport();
+    syncHeatLayer();
   }
 
   function fitMapToPoints() {
-    if (!mapUi.points.length) return;
-    const b = L.latLngBounds(mapUi.points.map((p) => [p[1], p[2]]));
-    mapUi.map.fitBounds(b, { padding: [50, 50], maxZoom: 13 });
+    const n = mapUi.points.length;
+    if (!n || !mapUi.lats) return;
+    let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+    const lats = mapUi.lats;
+    const lons = mapUi.lons;
+    for (let i = 0; i < n; i++) {
+      const la = lats[i], lo = lons[i];
+      if (la < minLat) minLat = la;
+      if (la > maxLat) maxLat = la;
+      if (lo < minLon) minLon = lo;
+      if (lo > maxLon) maxLon = lo;
+    }
+    mapUi.map.fitBounds([[minLat, minLon], [maxLat, maxLon]], { padding: [50, 50], maxZoom: 13 });
   }
 
   function hasGalleryFilters() {
@@ -4257,53 +4460,48 @@
     const params = filterParams();
     const key = params.toString();
     if (!force && key === mapUi.key) {
-      updateMapVisible();
+      applyMapLayer();
       return;
     }
+    const seq = ++mapUi.loadSeq;
     $("#map-count").textContent = "Načítám…";
     let data;
     try {
       data = await apiJson(`/api/map/points?${key}`);
     } catch (e) {
-      showToast(`Mapa: ${e.message}`, "err");
+      if (seq === mapUi.loadSeq) showToast(`Mapa: ${e.message}`, "err");
       return;
     }
+    if (seq !== mapUi.loadSeq) return;
     mapUi.key = key;
-    mapUi.points = data.points;
     mapUi.total = data.total;
     mapUi.withoutGps = data.without_gps;
     mapUi.approx = data.approx || 0;
+    mapUi.clusterPoints = null;
+    $("#map-cluster-clear")?.classList.add("hidden");
+    indexMapPoints(data.points || []);
     if (!hasGalleryFilters()) $("#nav-map-count").textContent = data.total;
-    buildMapLayers();
-    const empty = !data.points.length;
+    const empty = !mapUi.points.length;
     $("#map-empty").classList.toggle("hidden", !empty);
     $("#map-empty-text").textContent = hasGalleryFilters()
       ? "Žádná fotka odpovídající filtrům z galerie nemá uloženou polohu."
       : "Fotky z mobilu mají polohu v EXIF obvykle uloženou — po indexaci se tu objeví.";
     if (mapUi.pendingFocus) {
       focusOnMap(mapUi.pendingFocus);
-    } else {
+    } else if (!empty) {
       fitMapToPoints();
     }
-    updateMapVisible();
+    applyMapLayer();
   }
 
-  function updateMapVisible() {
-    if (!mapUi.map) return;
-    mapUi.clusterPoints = null;
-    $("#map-cluster-clear")?.classList.add("hidden");
-    const b = mapUi.map.getBounds();
-    const pad = b.pad(0.02);
-    // worldCopyJump může posunout délku o ±360°
-    const inView = (p) => pad.contains([p[1], p[2]]) || pad.contains([p[1], p[2] + 360]) || pad.contains([p[1], p[2] - 360]);
-    mapUi.visible = mapUi.points.filter(inView);
+  function updateMapPanelFromVisible(visible, nApprox) {
+    mapUi.visible = visible;
     mapUi.shown = 0;
     $("#map-grid").innerHTML = "";
-    const n = mapUi.visible.length;
+    const n = visible.length;
     $("#map-count").textContent = countFiles(n);
     const notes = [];
     if (hasGalleryFilters()) notes.push("Platí filtry z galerie.");
-    const nApprox = mapUi.visible.filter((p) => p[6]).length;
     if (nApprox) notes.push(`${countFiles(nApprox)} má polohu jen odhadnutou (duté tečky).`);
     if (mapUi.withoutGps) notes.push(`${countFiles(mapUi.withoutGps)} nemá polohu, na mapě nejsou.`);
     $("#map-filters-note").textContent = notes.join(" ");
@@ -4358,7 +4556,11 @@
     if (!mapUi.map) initMap();
     // Kontejner byl skrytý — Leaflet musí přepočítat velikost ještě před heatLayer / fitBounds
     mapUi.map.invalidateSize(false);
-    setTimeout(() => mapUi.map && mapUi.map.invalidateSize(false), 50);
+    setTimeout(() => {
+      if (!mapUi.map) return;
+      mapUi.map.invalidateSize(false);
+      if (mapUi.layer !== "dots") syncHeatLayer();
+    }, 50);
     await loadMapPoints();
     if (mapUi.pendingFocus) focusOnMap(mapUi.pendingFocus);
   }

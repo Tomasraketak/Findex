@@ -531,17 +531,78 @@ class SearchEngine:
             if _person_name_matches(strip_diacritics(str(r["name"])).split(), q_words)
         ]
 
-    def map_points(self, sq: SearchQuery, max_points: int = 50000) -> Dict[str, Any]:
-        """Fotky a videa s GPS pro mapu — se stejnými filtry jako galerie (bez stránkování)."""
+    @staticmethod
+    def _is_unfiltered_map_query(sq: SearchQuery) -> bool:
+        return not (
+            (sq.q or "").strip()
+            or (sq.media_type and sq.media_type != "all")
+            or sq.date_from
+            or sq.date_to
+            or sq.time_from
+            or sq.time_to
+            or sq.location
+            or sq.camera
+            or sq.objects
+            or sq.person_ids
+            or sq.custom_object_ids
+            or sq.source_ids
+            or sq.folder
+            or sq.bbox
+            or sq.min_duration is not None
+            or sq.max_duration is not None
+            or sq.orientation
+            or sq.min_resolution is not None
+            or sq.min_fps is not None
+            or sq.usable_only
+            or (sq.sound or "").strip()
+            or sq.shot_type
+            or sq.event_id is not None
+            or sq.collection_id is not None
+        )
+
+    def map_points(self, sq: SearchQuery, max_points: int = 100000) -> Dict[str, Any]:
+        """Fotky a videa s GPS pro mapu — se stejnými filtry jako galerie (rychlá přímá cesta bez filtrů)."""
         conn = self.db._get_conn()
+        points: List[List[Any]] = []
+        total_gps = 0
+        approx = 0
+
+        if self._is_unfiltered_map_query(sq):
+            # Rychlá cesta: 1 indexovaný SQL dotaz místo načítání všech ID a 30+ dotazů IN (...)
+            total_all = int(conn.execute("SELECT COUNT(*) FROM media_files WHERE status = 'ok'").fetchone()[0])
+            cur = conn.execute(
+                """
+                SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path, gps_source, gps_accuracy_m
+                FROM media_files
+                WHERE status = 'ok' AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL
+                  AND NOT (gps_lat = 0 AND gps_lon = 0)
+                ORDER BY taken_at DESC
+                """
+            )
+            for r in cur:
+                total_gps += 1
+                est = r["gps_source"] in ("nearby", "area", "track")
+                if est:
+                    approx += 1
+                if len(points) < max_points:
+                    points.append(
+                        [int(r["id"]), round(float(r["gps_lat"]), 6), round(float(r["gps_lon"]), 6),
+                         "v" if r["media_type"] == "video" else "p", (r["taken_at"] or "")[:10], r["thumb_rel_path"],
+                         int(r["gps_accuracy_m"] or 1) if est else 0]
+                    )
+            return {
+                "points": points,
+                "total": total_gps,
+                "without_gps": max(0, total_all - total_gps),
+                "approx": approx,
+                "fields": ["id", "lat", "lon", "type", "date", "thumb", "approx_m"],
+            }
+
         if (sq.q or "").strip():
             big = SearchQuery(**{**sq.__dict__, "limit": 5000, "offset": 0, "sort": "relevance"})
             ids = [int(it["id"]) for it in self.search(big)["items"]]
         else:
             ids, _ = self._filter_candidate_media_ids(sq)
-        points: List[List[Any]] = []
-        total_gps = 0
-        approx = 0
         for i in range(0, len(ids), 900):
             chunk = ids[i : i + 900]
             ph = ",".join("?" for _ in chunk)

@@ -91,6 +91,7 @@ CREATE INDEX IF NOT EXISTS idx_media_embedding ON media_files(embedding_idx);
 CREATE INDEX IF NOT EXISTS idx_media_dup_key ON media_files(media_type, file_size, width, height);
 CREATE INDEX IF NOT EXISTS idx_media_hash ON media_files(content_hash);
 CREATE INDEX IF NOT EXISTS idx_media_status ON media_files(status);
+CREATE INDEX IF NOT EXISTS idx_media_gps ON media_files(status, taken_at DESC) WHERE gps_lat IS NOT NULL AND gps_lon IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS video_frames (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -642,6 +643,10 @@ class FindexDB:
         if "source_id" not in self._columns(conn, "media_files"):
             self._rebuild_media_files_with_source(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_media_source ON media_files(source_id, folder)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_media_gps ON media_files(status, taken_at DESC) "
+            "WHERE gps_lat IS NOT NULL AND gps_lon IS NOT NULL"
+        )
         added = {
             "custom_object_examples": [("vec_dim", "INTEGER")],
             "media_files": [("gps_source", "TEXT"), ("gps_accuracy_m", "REAL"), ("gps_note", "TEXT"),
