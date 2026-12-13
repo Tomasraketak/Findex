@@ -333,6 +333,7 @@ class IndexJobManager:
             logger.exception("Indexace z webového UI selhala")
             self._update(stage="error", stage_label=STAGE_LABELS["error"], error=str(exc), current="")
         finally:
+            self.db.close()
             with self._lock:
                 self._indexer = None
                 self._state["running"] = False
@@ -344,7 +345,6 @@ class IndexJobManager:
                     self.on_finished()
                 except Exception:
                     logger.debug("on_finished selhal", exc_info=True)
-            self.db.close()
 
 
 # ==============================================================================

@@ -4955,3 +4955,196 @@ kbd {
 .missing-reasons b { color: var(--color-text, inherit); }
 .missing-folders code { font-size: 11px; word-break: break-all; }
 .missing-actions { margin-top: 8px; }
+
+/* --- Hromadné označení: osoba na fotce není --- */
+#btn-bulk-remove-person.active {
+  border-color: rgba(242, 119, 122, 0.7);
+  background: rgba(242, 119, 122, 0.14);
+  color: #fda4af;
+}
+#btn-bulk-remove-person .icon { width: 14px; height: 14px; }
+.bulk-person-bar {
+  position: sticky;
+  top: calc(var(--topbar-h) + 8px);
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid rgba(242, 119, 122, 0.45);
+  background: rgba(34, 24, 34, 0.94);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow);
+}
+.bulk-person-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 220px;
+}
+.bulk-person-info strong { font-size: 13.5px; color: #fecdd3; }
+.bulk-person-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.btn-danger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(242, 119, 122, 0.75);
+  background: rgba(225, 29, 72, 0.85);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-danger:hover:not(:disabled) { background: rgba(225, 29, 72, 1); }
+.btn-danger:disabled { opacity: 0.45; cursor: not-allowed; }
+.media-grid.bulk-select-mode .media-card { cursor: pointer; }
+.media-grid.bulk-select-mode .media-card .card-add { display: none; }
+.media-card .card-peek {
+  display: none;
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 4;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid var(--color-line-strong);
+  background: rgba(18, 20, 32, 0.86);
+  color: var(--color-text);
+  cursor: pointer;
+}
+.media-grid.bulk-select-mode .media-card .card-peek { display: inline-flex; }
+.media-card .card-peek:hover { border-color: var(--color-accent); color: var(--color-accent-soft); }
+.media-card .card-peek .icon { width: 14px; height: 14px; }
+.media-card .card-bulk-badge {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  align-items: center;
+  justify-content: center;
+  background: rgba(159, 18, 57, 0.42);
+  pointer-events: none;
+}
+.media-card .card-bulk-badge span {
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  background: rgba(190, 18, 60, 0.94);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+}
+.media-card.bulk-selected {
+  outline: 2.5px solid #fb7185;
+  outline-offset: -2px;
+  box-shadow: 0 0 0 3px rgba(251, 113, 133, 0.28);
+}
+.media-card.bulk-selected .card-bulk-badge { display: flex; }
+
+/* --- Lightbox: přiblížení a zvýraznění osoby při kliknutí na tag --- */
+.lb-stage { overflow: hidden; }
+.lb-viewport {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  transform-origin: 0 0;
+  transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+.lb-viewport.zoomed { cursor: zoom-out; }
+.lb-zoom-reset {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(245, 165, 28, 0.65);
+  background: rgba(20, 22, 34, 0.9);
+  color: var(--color-accent-soft);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+.lb-zoom-reset:hover { border-color: var(--color-accent); background: rgba(32, 35, 52, 0.96); }
+.ann-box.face.focused {
+  border: 2.5px solid #f5a51c;
+  background: rgba(245, 165, 28, 0.14);
+  box-shadow: 0 0 0 2px rgba(245, 165, 28, 0.5), 0 0 0 9999px rgba(10, 12, 20, 0.48);
+  z-index: 7;
+}
+.ann-box.face.focused .ann-label {
+  background: rgba(217, 119, 6, 0.96);
+  color: #fffbeb;
+}
+.lb-person-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(245, 165, 28, 0.45);
+  background: transparent;
+  overflow: hidden;
+  transition: border-color 0.15s, background 0.15s;
+}
+.lb-person-chip:hover { border-color: var(--color-accent); }
+.lb-person-chip.active {
+  border-color: var(--color-accent);
+  background: rgba(245, 165, 28, 0.18);
+  box-shadow: 0 0 0 2px rgba(245, 165, 28, 0.22);
+}
+.lb-person-chip .lb-person-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 8px 0 3px;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-accent-soft);
+  cursor: pointer;
+}
+.lb-person-chip .lb-person-main img {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  object-fit: cover;
+}
+.lb-person-chip .lb-person-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 30px;
+  border: 0;
+  border-left: 1px solid rgba(245, 165, 28, 0.22);
+  background: transparent;
+  color: var(--color-muted);
+  cursor: pointer;
+  font-size: 13px;
+}
+.lb-person-chip .lb-person-act:hover { background: rgba(245, 165, 28, 0.14); color: var(--color-text); }
+.lb-person-chip .lb-person-act.remove:hover { background: rgba(242, 119, 122, 0.22); color: #fda4af; }
+.lb-person-chip .lb-person-act .icon { width: 13px; height: 13px; }

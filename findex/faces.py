@@ -488,6 +488,14 @@ def cluster_faces(
         remaining_rows: List[Any] = []
         remaining_vecs_list: List[np.ndarray] = []
 
+        # Načíst ruční zamítnutí (uživatel označil, že na daném obličeji daná osoba NENÍ)
+        rejected_by_face: Dict[int, set[int]] = {}
+        try:
+            for r_fid, r_pid in conn.execute("SELECT face_id, person_id FROM face_rejections").fetchall():
+                rejected_by_face.setdefault(int(r_fid), set()).add(int(r_pid))
+        except Exception:
+            pass
+
         # Fáze A: Přiřazení k již existujícím osobám (po blocích 4096 řádků kvůli nízké RAM)
         if centroid_vecs and unassigned_vecs.shape[0] > 0:
             centroid_mat = np.vstack(centroid_vecs).astype(np.float32)  # (P, D)
@@ -501,9 +509,26 @@ def cluster_faces(
                 best_sims = sims[np.arange(sims.shape[0]), best_p_idx]
                 for off, (p_idx, sim_val) in enumerate(zip(best_p_idx, best_sims)):
                     row = unassigned_rows[start + off]
+                    fid = int(row["id"])
+                    rej = rejected_by_face.get(fid)
+                    chosen_pid: Optional[int] = None
                     if float(sim_val) >= assign_thresh:
-                        pid = centroid_ids[int(p_idx)]
-                        updates.append((pid, int(row["id"])))
+                        cand_pid = centroid_ids[int(p_idx)]
+                        if not rej or cand_pid not in rej:
+                            chosen_pid = cand_pid
+                        else:
+                            # Zkusit další nejlepší nezamítnutou osobu nad prahem
+                            row_sims = sims[off]
+                            order = np.argsort(-row_sims)
+                            for alt_idx in order:
+                                if float(row_sims[alt_idx]) < assign_thresh:
+                                    break
+                                alt_pid = centroid_ids[int(alt_idx)]
+                                if alt_pid not in rej:
+                                    chosen_pid = alt_pid
+                                    break
+                    if chosen_pid is not None:
+                        updates.append((chosen_pid, fid))
                         affected_media_ids.add(int(row["media_id"]))
                         assigned_to_existing += 1
                     else:

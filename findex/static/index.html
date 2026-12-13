@@ -338,6 +338,9 @@
               <button type="button" class="btn-ghost btn-xs" id="btn-save-search" title="Uložit aktuální dotaz a filtry"><svg class="icon"><use href="#i-star"/></svg>Uložit</button>
             </div>
             <div class="export-wrap">
+              <button type="button" class="btn-ghost btn-xs hidden" id="btn-bulk-remove-person" title="Hromadně označit fotky a videa, kde vybraná osoba ve skutečnosti není">
+                <svg class="icon"><use href="#i-user"/></svg><span>Osoba tu není…</span>
+              </button>
               <select id="export-results-select" class="select-xs" title="Hromadně vyexportovat všechny vyfiltrované fotky a videa (názvy, umístění na disku, čas, místo, osoby, AI popis, hodnocení…)" aria-label="Exportovat vyfiltrované výsledky">
                 <option value="">Exportovat vše…</option>
                 <option value="csv">CSV tabulka (Excel)</option>
@@ -354,6 +357,20 @@
                 <option value="largest">Největší soubor</option>
               </select>
             </div>
+          </div>
+        </div>
+
+        <div class="bulk-person-bar hidden" id="bulk-person-bar" role="region" aria-label="Hromadné odebrání osoby z fotek">
+          <div class="bulk-person-info">
+            <strong id="bulk-person-title">Označte fotky, kde osoba není</strong>
+            <span class="muted-xs" id="bulk-person-hint">Kliknutím vyberte chybné fotky (Shift+klik vybere rozsah · ikona lupy otevře náhled).</span>
+          </div>
+          <div class="bulk-person-actions">
+            <select id="bulk-person-target" class="select-xs hidden" aria-label="Vyberte osobu k odebrání"></select>
+            <button type="button" class="btn-ghost btn-xs" id="bulk-person-select-all">Vybrat zobrazené</button>
+            <button type="button" class="btn-ghost btn-xs" id="bulk-person-clear">Zrušit výběr</button>
+            <button type="button" class="btn-danger btn-xs" id="bulk-person-apply" disabled>Odebrat z vybraných (0)</button>
+            <button type="button" class="btn-secondary btn-xs" id="bulk-person-cancel">Hotovo</button>
           </div>
         </div>
 
@@ -902,7 +919,10 @@
           </section>
 
           <section class="lb-section hidden" id="lb-persons-section">
-            <h4>Rozpoznané osoby</h4>
+            <div class="section-head-row">
+              <h4>Rozpoznané osoby</h4>
+              <span class="muted-xs">klik = přiblížit</span>
+            </div>
             <div class="lb-person-list" id="lb-persons"></div>
           </section>
 

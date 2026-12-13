@@ -157,6 +157,16 @@ CREATE INDEX IF NOT EXISTS idx_faces_person_media ON faces(person_id, media_id);
 CREATE INDEX IF NOT EXISTS idx_faces_media_person ON faces(media_id, person_id);
 CREATE INDEX IF NOT EXISTS idx_faces_embedding ON faces(embedding_idx);
 
+-- Ruční opravy: uživatel označil, že na daném obličeji konkrétní osoba NENÍ (příští shlukování ji tam nevrátí)
+CREATE TABLE IF NOT EXISTS face_rejections (
+    face_id INTEGER NOT NULL REFERENCES faces(id) ON DELETE CASCADE,
+    person_id INTEGER NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (face_id, person_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_face_rej_person ON face_rejections(person_id);
+
 CREATE TABLE IF NOT EXISTS duplicate_groups (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     group_key TEXT NOT NULL,
@@ -1408,6 +1418,13 @@ class FindexDB:
             ]
 
             conn.execute(
+                f"""
+                INSERT OR IGNORE INTO face_rejections(face_id, person_id, created_at)
+                SELECT face_id, ?, created_at FROM face_rejections WHERE person_id IN ({placeholders})
+                """,
+                (target_person_id,) + tuple(sources),
+            )
+            conn.execute(
                 f"UPDATE faces SET person_id = ? WHERE person_id IN ({placeholders})",
                 (target_person_id,) + tuple(sources),
             )
@@ -1441,6 +1458,90 @@ class FindexDB:
                 "target_name": final_name,
                 "affected_media": len(affected),
             }
+
+    def remove_person_from_media(
+        self,
+        person_id: int,
+        media_ids: Sequence[int],
+    ) -> Dict[str, Any]:
+        """
+        Hromadně odebere chybně přiřazenou osobu ``person_id`` ze zadaných ``media_ids``
+        a uloží zamítnutí do ``face_rejections``, aby ji příští shlukování znovu nepřiřadilo.
+        """
+        pid = int(person_id)
+        clean_mids = sorted({int(m) for m in media_ids if int(m) > 0})
+        if not clean_mids:
+            return {"person_id": pid, "removed_faces": 0, "affected_media": 0}
+
+        now = utc_now_iso()
+        affected_mids: List[int] = []
+        removed_face_ids: List[int] = []
+
+        with self.transaction() as conn:
+            person = conn.execute(
+                "SELECT id, name, cover_face_id FROM persons WHERE id = ?",
+                (pid,),
+            ).fetchone()
+            if not person:
+                raise KeyError(f"Osoba #{pid} neexistuje.")
+
+            face_rows: List[Tuple[int, int]] = []
+            for start in range(0, len(clean_mids), 500):
+                chunk = clean_mids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT id, media_id FROM faces WHERE person_id = ? AND media_id IN ({ph})",
+                    (pid,) + tuple(chunk),
+                ).fetchall():
+                    face_rows.append((int(r["id"]), int(r["media_id"])))
+
+            if not face_rows:
+                return {
+                    "person_id": pid,
+                    "person_name": str(person["name"]),
+                    "removed_faces": 0,
+                    "affected_media": 0,
+                }
+
+            removed_face_ids = [fid for fid, _ in face_rows]
+            affected_mids = sorted({mid for _, mid in face_rows})
+
+            conn.executemany(
+                "INSERT OR IGNORE INTO face_rejections(face_id, person_id, created_at) VALUES (?, ?, ?)",
+                [(fid, pid, now) for fid in removed_face_ids],
+            )
+            for start in range(0, len(removed_face_ids), 500):
+                f_chunk = removed_face_ids[start : start + 500]
+                f_ph = ",".join("?" for _ in f_chunk)
+                conn.execute(
+                    f"UPDATE faces SET person_id = NULL WHERE id IN ({f_ph})",
+                    tuple(f_chunk),
+                )
+
+            # Pokud byl odebraný obličej úvodní fotkou osoby, vybrat jiný nejlepší
+            old_cover = person["cover_face_id"]
+            if old_cover is not None and int(old_cover) in set(removed_face_ids):
+                best = conn.execute(
+                    "SELECT id FROM faces WHERE person_id = ? ORDER BY det_score DESC LIMIT 1",
+                    (pid,),
+                ).fetchone()
+                new_cover = int(best["id"]) if best else None
+                conn.execute(
+                    "UPDATE persons SET cover_face_id = ?, updated_at = ? WHERE id = ?",
+                    (new_cover, now, pid),
+                )
+            else:
+                conn.execute("UPDATE persons SET updated_at = ? WHERE id = ?", (now, pid))
+
+        for start in range(0, len(affected_mids), 500):
+            self.sync_fts_for_media_ids(affected_mids[start : start + 500])
+
+        return {
+            "person_id": pid,
+            "person_name": str(person["name"]),
+            "removed_faces": len(removed_face_ids),
+            "affected_media": len(affected_mids),
+        }
 
     # --- Statistiky a fasety pro UI ---
 

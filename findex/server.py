@@ -334,6 +334,10 @@ class PersonMergeRequest(BaseModel):
     new_name: Optional[str] = None
 
 
+class PersonRemoveMediaRequest(BaseModel):
+    media_ids: List[int] = Field(..., min_length=1)
+
+
 class ClusterFacesRequest(BaseModel):
     eps: Optional[float] = None
     min_samples: Optional[int] = None
@@ -2419,6 +2423,15 @@ def create_app(
             res = db.merge_persons(payload.target_id, payload.source_ids, new_name=payload.new_name)
             return {"ok": True, **res}
         except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/persons/{person_id}/remove-media")
+    def api_remove_person_from_media(person_id: int, payload: PersonRemoveMediaRequest) -> Dict[str, Any]:
+        """Hromadně označí, že daná osoba na vybraných fotkách/videích není (a zapamatuje si to pro shlukování)."""
+        try:
+            res = db.remove_person_from_media(person_id, payload.media_ids)
+            return {"ok": True, **res}
+        except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/persons/cluster")
