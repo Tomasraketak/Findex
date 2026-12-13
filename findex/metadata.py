@@ -801,6 +801,8 @@ def save_webp_thumbnail(
     sub = digest[:2]
     rel = f"{sub}/{digest}.webp"
     dest = thumbs_dir / sub / f"{digest}.webp"
+    if dest.is_file() and dest.stat().st_size > 0:
+        return rel
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     thumb = _to_rgb(img).copy()

@@ -942,6 +942,8 @@ class ArchiveIndexer:
                         int(x) for x in self.visual_store.append(vecs, model_name=self.vision.embedding_model_name)
                     ]
 
+                chunk_face_vecs: List[np.ndarray] = []
+                chunk_face_refs: List[Dict[str, Any]] = []
                 for i, (ts, im) in enumerate(zip(buf_ts, buf_imgs)):
                     cur_vec = vecs[i] if (vecs is not None and i < vecs.shape[0]) else None
                     # Zjistit, zda jde o vizuálně téměř totožnou scénu jako předchozí reprezentant
@@ -987,7 +989,7 @@ class ArchiveIndexer:
                             frame_ocr = self._cpu_submit(self.ocr.extract_text, im)
                             video_ocr_lines.append(frame_ocr)
 
-                    # Detekce obličejů na každém 1FPS snímku
+                    # Detekce obličejů na každém 1FPS snímku — zápis embeddingů proběhne hromadně za celý chunk (šetří SSD fsync)
                     frame_faces: List[Dict[str, Any]] = []
                     if self.config.enable_faces:
                         try:
@@ -997,13 +999,9 @@ class ArchiveIndexer:
                                 save_crops=True,
                             )
                             if detected_f:
-                                f_vecs = np.vstack([f["embedding"] for f in detected_f])
-                                f_idxs = self.face_store.append(
-                                    f_vecs,
-                                    model_name="mock-face-512d" if self.mock_ai else self.config.face_model,
-                                )
-                                for f_obj, fi in zip(detected_f, f_idxs):
-                                    f_obj["embedding_idx"] = int(fi)
+                                for f_obj in detected_f:
+                                    chunk_face_vecs.append(f_obj["embedding"])
+                                    chunk_face_refs.append(f_obj)
                                 frame_faces = detected_f
                         except Exception as exc:
                             logger.warning("InsightFace selhal na videu %s @ %.1fs: %s", cand.rel_path, ts, exc)
@@ -1020,6 +1018,16 @@ class ArchiveIndexer:
                             "faces": frame_faces,
                         }
                     )
+
+                if chunk_face_vecs:
+                    f_idxs = self.face_store.append(
+                        np.vstack(chunk_face_vecs),
+                        model_name="mock-face-512d" if self.mock_ai else self.config.face_model,
+                    )
+                    for f_obj, fi in zip(chunk_face_refs, f_idxs):
+                        f_obj["embedding_idx"] = int(fi)
+                        # Uvolnit 512D float32 pole z frame_records ihned po uložení do VectorStore
+                        f_obj.pop("embedding", None)
 
                 if frame_pbar is not None:
                     frame_pbar.update(len(buf_imgs))

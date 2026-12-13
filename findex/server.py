@@ -415,6 +415,8 @@ def create_app(
 
     def _start_ai_text() -> None:
         try:
+            if not ai_jobs.paused_by_user and ai_engine.pending_count() > 0:
+                search_engine.release_vram()
             ai_jobs.start()
         except Exception:
             logger.debug("AI popisy nejde spustit", exc_info=True)
@@ -453,11 +455,12 @@ def create_app(
             pass
 
     def _gpu_for_index_or_objects(other_running: bool, msg: str) -> Optional[str]:
-        """Indexace a hledání předmětů se vylučují; AI popisy a analýza jim počítač uvolní."""
+        """Indexace a hledání předmětů se vylučují; AI popisy, analýza i vyhledávací SigLIP jim uvolní VRAM."""
         if other_running:
             return msg
         ai_jobs.yield_gpu()
         analysis_jobs.yield_gpu()
+        search_engine.release_vram()
         return None
 
     index_jobs = IndexJobManager(
@@ -575,14 +578,12 @@ def create_app(
             timer = threading.Timer(25.0, _start_analysis)
             timer.daemon = True
             timer.start()
-        # Vektory do RAM hned po startu, ať první hledání nečeká na disk
+        # Do RAM předehřejeme jen visual_store (nejčastěji hledané); face_store a audio_store zůstanou líné (šetří RAM)
         def _warm_vectors() -> None:
-            for store in (visual_store, face_store, getattr(analyzer, "audio_store", None)):
-                try:
-                    if store is not None:
-                        store.warm()
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("Předehřátí vektorů selhalo: %s", exc)
+            try:
+                visual_store.warm()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Předehřátí vektorů selhalo: %s", exc)
             if not mock_ai and visual_store.count > 0:
                 try:  # načíst textový enkodér, ať první dotaz nečeká na model
                     search_engine._encode_query_text("fotka")
@@ -602,6 +603,8 @@ def create_app(
                     db.set_meta("transcripts_cleaned", "1")
                 except Exception:
                     logger.debug("Pročištění přepisů selhalo", exc_info=True)
+                finally:
+                    db.close()
             threading.Thread(target=_clean_old_transcripts, name="findex-clean-transcripts", daemon=True).start()
         if not mock_ai:
             # Dohledat polohu u už zaindexovaného archivu (nové zdroje polohy, oprava času videí z telefonu)
@@ -618,6 +621,14 @@ def create_app(
         await run_in_threadpool(cut_job.shutdown)
         await run_in_threadpool(custom_jobs.shutdown)
         await run_in_threadpool(index_jobs.shutdown)
+        await run_in_threadpool(search_engine.release_vram)
+        for st in (visual_store, face_store, getattr(analyzer, "audio_store", None), getattr(custom_engine, "region_store", None)):
+            if st is not None:
+                try:
+                    st.close()
+                except Exception:
+                    pass
+        await run_in_threadpool(db.checkpoint_and_close)
 
     app = FastAPI(
         lifespan=lifespan,

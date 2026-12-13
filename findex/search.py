@@ -221,6 +221,17 @@ class SearchEngine:
                     self._vision = VisionPipeline(self.config, mock_ai=use_mock)
         return self._vision
 
+    def release_vram(self) -> None:
+        """Uvolní textový SigLIP 2 enkodér z VRAM (před indexací/AI popisy nebo při vypnutí serveru)."""
+        with self._vision_lock:
+            vis = self._vision
+            self._vision = None
+        if vis is not None:
+            try:
+                vis.release_vram()
+            except Exception:
+                pass
+
     def _encode_query_text(self, query: str) -> Optional[np.ndarray]:
         clean = (query or "").strip()
         if not clean or self.visual_store.count <= 0:

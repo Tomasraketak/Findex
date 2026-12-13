@@ -57,14 +57,14 @@ def total_ram_bytes() -> int:
 
 
 def vector_cache_budget_bytes() -> int:
-    """Kolik RAM smí jedno úložiště držet jako hotovou matici (FINDEX_VECTOR_RAM_MB, jinak 20 % RAM)."""
+    """Kolik RAM smí jedno úložiště držet jako hotovou matici (FINDEX_VECTOR_RAM_MB, jinak 10 % RAM, max 1 GB)."""
     env = os.environ.get("FINDEX_VECTOR_RAM_MB", "").strip()
     if env:
         try:
             return max(0, int(float(env) * (1 << 20)))
         except ValueError:
             pass
-    return int(total_ram_bytes() * 0.20)
+    return min(int(total_ram_bytes() * 0.10), 1024 << 20)
 
 
 def cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:

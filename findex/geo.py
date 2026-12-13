@@ -1464,3 +1464,4 @@ class GeoJobManager:
                     self.on_finished(result)
                 except Exception:
                     logger.debug("on_finished selhal", exc_info=True)
+            self.db.close()

@@ -583,8 +583,8 @@ class FindexDB:
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.execute("PRAGMA busy_timeout = 30000;")
-            # Rychlejší čtení při hledání: 64 MB stránek na spojení + memory-mapped soubor sdílený přes OS (výsledky stejné)
-            conn.execute("PRAGMA cache_size = -65536;")
+            # Rychlé čtení při nízké RAM: 16 MB na vlákno + 1 GB sdílený mmap přes OS page cache
+            conn.execute("PRAGMA cache_size = -16384;")
             conn.execute("PRAGMA mmap_size = 1073741824;")
             conn.execute("PRAGMA temp_store = MEMORY;")
             self._local.conn = conn
@@ -598,6 +598,16 @@ class FindexDB:
             except Exception:
                 pass
             self._local.conn = None
+
+    def checkpoint_and_close(self) -> None:
+        """Při čistém vypnutí serveru sloučí WAL žurnál do hlavní DB (zmenší -wal na SSD) a zavře spojení."""
+        try:
+            with self._write_lock:
+                conn = self._get_conn()
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except Exception:
+            pass
+        self.close()
 
     def _init_schema(self) -> None:
         with self._write_lock:

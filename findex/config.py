@@ -517,7 +517,7 @@ def _resolve_root_uncached(configured_root: str, target_label: str, marker_file:
     )
 
 _RESOLVE_CACHE: Dict[Tuple[str, str, str, str], Tuple[float, ArchiveStatus]] = {}
-_RESOLVE_TTL_SEC = 1.5
+_RESOLVE_TTL_SEC = 10.0
 
 
 def _normalize_source(raw: Dict[str, Any]) -> Dict[str, Any]:

@@ -344,6 +344,7 @@ class IndexJobManager:
                     self.on_finished()
                 except Exception:
                     logger.debug("on_finished selhal", exc_info=True)
+            self.db.close()
 
 
 # ==============================================================================
@@ -530,6 +531,9 @@ class CustomObjectJobManager:
                     self.on_finished()
                 except Exception:
                     logger.debug("on_finished selhalo", exc_info=True)
+            eng_db = getattr(self.engine, "db", None)
+            if eng_db is not None:
+                eng_db.close()
 
 
 AI_STAGE_LABELS = {
@@ -744,6 +748,9 @@ class AiTextJobManager:
                     self.on_finished()
                 except Exception:
                     logger.debug("on_finished selhal", exc_info=True)
+            eng_db = getattr(self.engine, "db", None)
+            if eng_db is not None:
+                eng_db.close()
 
 
 ANALYSIS_STAGE_LABELS = {

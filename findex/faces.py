@@ -50,6 +50,13 @@ def save_face_crop_webp(
     right = int(min(w, round(cx + side / 2.0)))
     bottom = int(min(h, round(cy + side / 2.0)))
 
+    digest = hashlib.blake2b(key_seed.encode("utf-8"), digest_size=12).hexdigest()
+    sub = digest[:2]
+    rel = f"{sub}/{digest}.webp"
+    dest = faces_dir / sub / f"{digest}.webp"
+    if dest.is_file() and dest.stat().st_size > 0:
+        return rel
+
     if right <= left or bottom <= top:
         crop = img if img.mode == "RGB" else img.convert("RGB")
     else:
@@ -58,10 +65,6 @@ def save_face_crop_webp(
             crop = crop.convert("RGB")
 
     crop = crop.resize((crop_size, crop_size), Image.Resampling.LANCZOS)
-    digest = hashlib.blake2b(key_seed.encode("utf-8"), digest_size=12).hexdigest()
-    sub = digest[:2]
-    rel = f"{sub}/{digest}.webp"
-    dest = faces_dir / sub / f"{digest}.webp"
     dest.parent.mkdir(parents=True, exist_ok=True)
     crop.save(dest, format="WEBP", quality=quality, method=2)
     return rel
