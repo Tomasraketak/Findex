@@ -43,15 +43,8 @@ BG_CREATION_FLAGS = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
 
 
 def _bg_popen_kwargs() -> Dict[str, Any]:
-    kw: Dict[str, Any] = {"creationflags": BG_CREATION_FLAGS}
-    if os.name != "nt":
-        def _nice() -> None:
-            try:
-                os.nice(10)
-            except OSError:
-                pass
-        kw["preexec_fn"] = _nice
-    return kw
+    # Na Windows sníží prioritu FFmpegu; na POSIX nepoužíváme preexec_fn (fork v vícevláknovém procesu může deadlockovat)
+    return {"creationflags": BG_CREATION_FLAGS} if os.name == "nt" else {}
 
 
 def recommended_analysis_workers(config: FindexConfig) -> int:

@@ -685,7 +685,9 @@ class FindexDB:
                             ("tz_offset_min", "INTEGER")],
             "custom_objects": [("learn_json", "TEXT")],
             "clip_projects": [("music_path", "TEXT"), ("music_offset", "REAL"), ("music_volume", "REAL"),
-                              ("audio_mode", "TEXT"), ("music_beats_json", "TEXT")],
+                              ("audio_mode", "TEXT"), ("music_beats_json", "TEXT"),
+                              ("settings_json", "TEXT"), ("overlays_json", "TEXT"), ("voiceovers_json", "TEXT")],
+            "clip_items": [("effects_json", "TEXT")],
             "events": [("manual_merged", "INTEGER NOT NULL DEFAULT 0")],
         }
         for table, cols in added.items():
@@ -2117,15 +2119,86 @@ class FindexDB:
     def _touch_project(self, conn: sqlite3.Connection, project_id: int) -> None:
         conn.execute("UPDATE clip_projects SET updated_at = ? WHERE id = ?", (utc_now_iso(), int(project_id)))
 
+    def _enrich_panels(self, conn: sqlite3.Connection, panels: List[Dict[str, Any]], slot_len: float) -> List[Dict[str, Any]]:
+        enriched: List[Dict[str, Any]] = []
+        for p in panels[:2]:
+            mid = int(p["media_id"])
+            m = conn.execute(
+                "SELECT id, source_id, rel_path, folder, filename, media_type, duration_sec, fps, width, height, thumb_rel_path "
+                "FROM media_files WHERE id = ?",
+                (mid,),
+            ).fetchone()
+            if not m:
+                continue
+            dur = float(m["duration_sec"]) if m["duration_sec"] is not None else None
+            p_in = float(p.get("in_sec") or 0.0)
+            p_out = p.get("out_sec")
+            if m["media_type"] == "photo":
+                p_in = 0.0
+                p_out = float(p_out) if p_out is not None else slot_len
+            else:
+                if p_out is None:
+                    p_out = min(dur, p_in + slot_len) if dur else (p_in + slot_len)
+                elif dur:
+                    p_in = min(p_in, max(0.0, dur - 0.1))
+                    p_out = min(float(p_out), dur)
+            frame_thumb = None
+            if m["media_type"] == "video":
+                fr = conn.execute(
+                    "SELECT thumb_rel_path FROM video_frames WHERE media_id = ? AND thumb_rel_path IS NOT NULL "
+                    "ORDER BY ABS(timestamp_sec - ?) ASC LIMIT 1",
+                    (mid, p_in + max(0.0, (float(p_out) - p_in) / 3.0)),
+                ).fetchone()
+                frame_thumb = fr["thumb_rel_path"] if fr else None
+            enriched.append({
+                **p,
+                "in_sec": round(p_in, 3),
+                "out_sec": round(float(p_out), 3),
+                "source_id": int(m["source_id"] or 1),
+                "source_alias": self.source_aliases.get(int(m["source_id"] or 1), ""),
+                "rel_path": str(m["rel_path"]),
+                "folder": str(m["folder"] or ""),
+                "filename": str(m["filename"]),
+                "media_type": str(m["media_type"]),
+                "duration_sec": dur,
+                "fps": float(m["fps"]) if m["fps"] else None,
+                "width": m["width"],
+                "height": m["height"],
+                "thumb_rel_path": frame_thumb or m["thumb_rel_path"],
+            })
+        return enriched
+
     def get_clip_project(self, project_id: int) -> Optional[Dict[str, Any]]:
+        from findex.video_render import (
+            clip_timeline_positions,
+            effective_clip_length,
+            normalize_clip_effects,
+            normalize_overlay,
+            normalize_project_settings,
+            normalize_voiceover,
+        )
+
         conn = self._get_conn()
         p = conn.execute("SELECT * FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
         if not p:
             return None
+        pkeys = p.keys()
+        settings = normalize_project_settings(p["settings_json"] if "settings_json" in pkeys else None)
+        try:
+            raw_ov = json.loads((p["overlays_json"] if "overlays_json" in pkeys else None) or "[]")
+            overlays = [normalize_overlay(o) for o in raw_ov if isinstance(o, dict) and str(o.get("text") or "").strip()]
+        except Exception:
+            overlays = []
+        try:
+            raw_vo = json.loads((p["voiceovers_json"] if "voiceovers_json" in pkeys else None) or "[]")
+            voiceovers = [normalize_voiceover(v) for v in raw_vo if isinstance(v, dict) and str(v.get("path") or "").strip()]
+        except Exception:
+            voiceovers = []
+
         items: List[Dict[str, Any]] = []
         for r in conn.execute(
             """
-            SELECT ci.id, ci.media_id, ci.in_sec, ci.out_sec, ci.position, ci.note,
+            SELECT ci.id, ci.media_id, ci.in_sec, ci.out_sec, ci.position, ci.note, ci.effects_json,
                    m.source_id, m.rel_path, m.folder, m.filename, m.media_type, m.duration_sec, m.fps,
                    m.width, m.height, m.taken_at, m.thumb_rel_path
             FROM clip_items ci
@@ -2138,6 +2211,10 @@ class FindexDB:
             dur = float(r["duration_sec"]) if r["duration_sec"] is not None else None
             t_in = float(r["in_sec"] or 0.0)
             t_out = float(r["out_sec"]) if r["out_sec"] is not None else (dur if dur is not None else t_in)
+            effects = normalize_clip_effects(r["effects_json"])
+            length_sec = effective_clip_length(t_in, t_out, effects)
+            if effects.get("panels"):
+                effects["panels"] = self._enrich_panels(conn, effects["panels"], length_sec)
             frame_thumb = None
             if r["media_type"] == "video":
                 fr = conn.execute(
@@ -2155,9 +2232,10 @@ class FindexDB:
                     "media_id": int(r["media_id"]),
                     "in_sec": round(t_in, 3),
                     "out_sec": round(t_out, 3),
-                    "length_sec": round(max(0.0, t_out - t_in), 3),
+                    "length_sec": length_sec,
                     "position": int(r["position"]),
                     "note": str(r["note"] or ""),
+                    "effects": effects,
                     "source_id": int(r["source_id"] or 1),
                     "source_alias": self.source_aliases.get(int(r["source_id"] or 1), ""),
                     "rel_path": str(r["rel_path"]),
@@ -2172,19 +2250,29 @@ class FindexDB:
                     "thumb_rel_path": frame_thumb or r["thumb_rel_path"],
                 }
             )
+        tl_pos, total_sec = clip_timeline_positions(items)
+        for it, pos_info in zip(items, tl_pos):
+            it["start_sec"] = pos_info["start_sec"]
+            it["end_sec"] = pos_info["end_sec"]
+            it["overlap_sec"] = pos_info["overlap_sec"]
         return {
             "id": int(p["id"]),
             "name": str(p["name"]),
             "created_at": p["created_at"],
             "updated_at": p["updated_at"],
             "items": items,
-            "total_sec": round(sum(i["length_sec"] for i in items), 3),
+            "total_sec": total_sec,
+            "settings": settings,
+            "overlays": overlays,
+            "voiceovers": voiceovers,
             "music": self._project_music(p),
             "history": self.clip_history_state(int(project_id)),
         }
 
     def add_clip_items(self, project_id: int, items: Sequence[Dict[str, Any]]) -> List[int]:
         """Přidá záběry na konec projektu. Fotka = statický záběr (out_sec = in_sec + 3 s, když chybí)."""
+        from findex.video_render import normalize_clip_effects
+
         ids: List[int] = []
         now = utc_now_iso()
         with self.transaction() as conn:
@@ -2212,24 +2300,36 @@ class FindexDB:
                         t_out = min(t_out, dur)
                 if t_out <= t_in:
                     t_out = t_in + (min(2.0, dur - t_in) if dur and dur - t_in > 0.1 else 2.0)
+                raw_eff = dict(it.get("effects") or {}) if isinstance(it.get("effects"), dict) else {}
+                if it.get("panels") and not raw_eff.get("panels"):
+                    raw_eff["panels"] = it["panels"]
+                eff_json = json.dumps(normalize_clip_effects(raw_eff), ensure_ascii=False) if raw_eff else None
                 cur = conn.execute(
                     """
-                    INSERT INTO clip_items (project_id, media_id, in_sec, out_sec, position, note, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO clip_items (project_id, media_id, in_sec, out_sec, position, note, effects_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (int(project_id), mid, round(t_in, 3), round(t_out, 3), pos, str(it.get("note") or ""), now),
+                    (int(project_id), mid, round(t_in, 3), round(t_out, 3), pos, str(it.get("note") or ""), eff_json, now),
                 )
                 ids.append(int(cur.lastrowid))
                 pos += 1
             self._touch_project(conn, project_id)
         return ids
 
-    def update_clip_item(self, item_id: int, in_sec: Optional[float] = None, out_sec: Optional[float] = None,
-                         note: Optional[str] = None) -> bool:
+    def update_clip_item(
+        self,
+        item_id: int,
+        in_sec: Optional[float] = None,
+        out_sec: Optional[float] = None,
+        note: Optional[str] = None,
+        effects: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        from findex.video_render import normalize_clip_effects
+
         with self.transaction() as conn:
             r = conn.execute(
                 """
-                SELECT ci.project_id, ci.in_sec, ci.out_sec, m.duration_sec, m.media_type
+                SELECT ci.project_id, ci.in_sec, ci.out_sec, ci.effects_json, m.duration_sec, m.media_type
                 FROM clip_items ci JOIN media_files m ON m.id = ci.media_id WHERE ci.id = ?
                 """,
                 (int(item_id),),
@@ -2244,12 +2344,264 @@ class FindexDB:
                 t_out = min(t_out, dur)
             if t_out <= t_in:
                 raise ValueError("Konec záběru musí být až za začátkem.")
+            eff_json = r["effects_json"]
+            if effects is not None:
+                merged = normalize_clip_effects(r["effects_json"])
+                for k, v in effects.items():
+                    if k in merged:
+                        merged[k] = v
+                eff_json = json.dumps(normalize_clip_effects(merged), ensure_ascii=False)
             self._push_history(conn, int(r["project_id"]), "Úprava záběru")
             conn.execute(
-                "UPDATE clip_items SET in_sec = ?, out_sec = ?, note = COALESCE(?, note) WHERE id = ?",
-                (round(t_in, 3), round(t_out, 3), note, int(item_id)),
+                "UPDATE clip_items SET in_sec = ?, out_sec = ?, note = COALESCE(?, note), effects_json = ? WHERE id = ?",
+                (round(t_in, 3), round(t_out, 3), note, eff_json, int(item_id)),
             )
             self._touch_project(conn, int(r["project_id"]))
+            return True
+
+    def combine_clip_items_split(self, project_id: int, item_ids: Sequence[int]) -> Optional[int]:
+        """Spojí 2 nebo 3 existující záběry projektu do jednoho split-screen slotu (vedle sebe)."""
+        from findex.video_render import normalize_clip_effects
+
+        uniq = list(dict.fromkeys(int(i) for i in item_ids))
+        if len(uniq) < 2 or len(uniq) > 3:
+            raise ValueError("Pro zobrazení vedle sebe vyberte 2 nebo 3 záběry.")
+        with self.transaction() as conn:
+            rows = conn.execute(
+                f"SELECT id, media_id, in_sec, out_sec, note, effects_json, position FROM clip_items "
+                f"WHERE project_id = ? AND id IN ({','.join('?' for _ in uniq)})",
+                [int(project_id), *uniq],
+            ).fetchall()
+            by_id = {int(r["id"]): r for r in rows}
+            ordered = [by_id[i] for i in uniq if i in by_id]
+            if len(ordered) < 2:
+                raise ValueError("Vybrané záběry nebyly v projektu nalezeny.")
+            primary = ordered[0]
+            eff = normalize_clip_effects(primary["effects_json"])
+            panels = list(eff.get("panels") or [])
+            for other in ordered[1:]:
+                if len(panels) >= 2:
+                    break
+                o_eff = normalize_clip_effects(other["effects_json"])
+                panels.append({
+                    "media_id": int(other["media_id"]),
+                    "in_sec": float(other["in_sec"] or 0.0),
+                    "out_sec": float(other["out_sec"]) if other["out_sec"] is not None else None,
+                    "speed": o_eff["speed"],
+                    "crop_x": o_eff["crop_x"],
+                    "crop_y": o_eff["crop_y"],
+                    "zoom": o_eff["zoom"],
+                    "ken_burns": o_eff["ken_burns"],
+                    "color_preset": o_eff["color_preset"],
+                    "volume": 0.0,
+                    "muted": True,
+                })
+            eff["panels"] = panels[:2]
+            self._push_history(conn, int(project_id), f"Vedle sebe ({len(eff['panels']) + 1}×)")
+            conn.execute(
+                "UPDATE clip_items SET effects_json = ? WHERE id = ?",
+                (json.dumps(normalize_clip_effects(eff), ensure_ascii=False), int(primary["id"])),
+            )
+            for other in ordered[1:]:
+                conn.execute("DELETE FROM clip_items WHERE id = ?", (int(other["id"]),))
+            self._touch_project(conn, int(project_id))
+            return int(primary["id"])
+
+    def unsplit_clip_item(self, item_id: int) -> List[int]:
+        """Rozdělí split-screen záběr zpět na samostatné záběry za sebou."""
+        from findex.video_render import normalize_clip_effects
+
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            r = conn.execute(
+                "SELECT id, project_id, in_sec, out_sec, position, effects_json FROM clip_items WHERE id = ?",
+                (int(item_id),),
+            ).fetchone()
+            if not r:
+                return []
+            pid = int(r["project_id"])
+            eff = normalize_clip_effects(r["effects_json"])
+            panels = list(eff.get("panels") or [])
+            if not panels:
+                return [int(r["id"])]
+            self._push_history(conn, pid, "Rozdělení záběrů vedle sebe")
+            eff["panels"] = []
+            conn.execute(
+                "UPDATE clip_items SET effects_json = ? WHERE id = ?",
+                (json.dumps(eff, ensure_ascii=False), int(r["id"])),
+            )
+            slot_len = max(0.5, float(r["out_sec"] or 3.0) - float(r["in_sec"] or 0.0))
+            all_ids = [int(x["id"]) for x in conn.execute(
+                "SELECT id FROM clip_items WHERE project_id = ? ORDER BY position, id", (pid,)
+            ).fetchall()]
+            idx_after = all_ids.index(int(r["id"])) + 1
+            created: List[int] = [int(r["id"])]
+            for p in panels:
+                p_in = float(p.get("in_sec") or 0.0)
+                p_out = float(p["out_sec"]) if p.get("out_sec") is not None else (p_in + slot_len)
+                if p_out <= p_in:
+                    p_out = p_in + slot_len
+                p_eff = normalize_clip_effects({
+                    "speed": p.get("speed", 1.0),
+                    "crop_x": p.get("crop_x"),
+                    "crop_y": p.get("crop_y", 0.5),
+                    "zoom": p.get("zoom", 1.0),
+                    "ken_burns": p.get("ken_burns", "none"),
+                    "color_preset": p.get("color_preset", "none"),
+                })
+                cur = conn.execute(
+                    "INSERT INTO clip_items (project_id, media_id, in_sec, out_sec, position, note, effects_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (pid, int(p["media_id"]), round(p_in, 3), round(p_out, 3), 9999, "", json.dumps(p_eff, ensure_ascii=False), now),
+                )
+                created.append(int(cur.lastrowid))
+            new_order = all_ids[:idx_after] + created[1:] + all_ids[idx_after:]
+            for pos, iid in enumerate(new_order):
+                conn.execute("UPDATE clip_items SET position = ? WHERE id = ?", (pos, iid))
+            self._touch_project(conn, pid)
+            return created
+
+    def update_project_settings(self, project_id: int, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        from findex.video_render import normalize_project_settings
+
+        with self.transaction() as conn:
+            p = conn.execute("SELECT settings_json FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
+            if not p:
+                return None
+            cur = normalize_project_settings(p["settings_json"])
+            for k, v in patch.items():
+                if v is not None and k in cur:
+                    cur[k] = v
+            norm = normalize_project_settings(cur)
+            self._push_history(conn, int(project_id), "Nastavení formátu a renderu")
+            conn.execute(
+                "UPDATE clip_projects SET settings_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(norm, ensure_ascii=False), utc_now_iso(), int(project_id)),
+            )
+            return norm
+
+    def add_project_overlay(self, project_id: int, overlay: Dict[str, Any]) -> Dict[str, Any]:
+        from findex.video_render import normalize_overlay
+
+        ov = normalize_overlay(overlay)
+        if not ov["text"]:
+            raise ValueError("Text nesmí být prázdný.")
+        with self.transaction() as conn:
+            p = conn.execute("SELECT overlays_json FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
+            if not p:
+                raise KeyError(project_id)
+            cur = json.loads(p["overlays_json"] or "[]") if p["overlays_json"] else []
+            self._push_history(conn, int(project_id), "Přidání textu")
+            cur.append(ov)
+            cur.sort(key=lambda x: float(x.get("start_sec") or 0.0))
+            conn.execute(
+                "UPDATE clip_projects SET overlays_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cur, ensure_ascii=False), utc_now_iso(), int(project_id)),
+            )
+            return ov
+
+    def update_project_overlay(self, project_id: int, overlay_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        from findex.video_render import normalize_overlay
+
+        with self.transaction() as conn:
+            p = conn.execute("SELECT overlays_json FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
+            if not p:
+                return None
+            cur = json.loads(p["overlays_json"] or "[]") if p["overlays_json"] else []
+            updated = None
+            for i, ov in enumerate(cur):
+                if str(ov.get("id")) == str(overlay_id):
+                    merged = {**ov, **{k: v for k, v in patch.items() if v is not None}, "id": ov["id"]}
+                    updated = normalize_overlay(merged)
+                    if not updated["text"]:
+                        raise ValueError("Text nesmí být prázdný.")
+                    self._push_history(conn, int(project_id), "Úprava textu")
+                    cur[i] = updated
+                    break
+            if updated is None:
+                return None
+            cur.sort(key=lambda x: float(x.get("start_sec") or 0.0))
+            conn.execute(
+                "UPDATE clip_projects SET overlays_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cur, ensure_ascii=False), utc_now_iso(), int(project_id)),
+            )
+            return updated
+
+    def delete_project_overlay(self, project_id: int, overlay_id: str) -> bool:
+        with self.transaction() as conn:
+            p = conn.execute("SELECT overlays_json FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
+            if not p:
+                return False
+            cur = json.loads(p["overlays_json"] or "[]") if p["overlays_json"] else []
+            nxt = [ov for ov in cur if str(ov.get("id")) != str(overlay_id)]
+            if len(nxt) == len(cur):
+                return False
+            self._push_history(conn, int(project_id), "Odebrání textu")
+            conn.execute(
+                "UPDATE clip_projects SET overlays_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(nxt, ensure_ascii=False), utc_now_iso(), int(project_id)),
+            )
+            return True
+
+    def add_project_voiceover(self, project_id: int, voiceover: Dict[str, Any]) -> Dict[str, Any]:
+        from findex.video_render import normalize_voiceover
+
+        vo = normalize_voiceover(voiceover)
+        if not vo["path"]:
+            raise ValueError("Chybí cesta k souboru s dabingem.")
+        with self.transaction() as conn:
+            p = conn.execute("SELECT voiceovers_json FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
+            if not p:
+                raise KeyError(project_id)
+            cur = json.loads(p["voiceovers_json"] or "[]") if p["voiceovers_json"] else []
+            self._push_history(conn, int(project_id), "Přidání dabingu")
+            cur.append(vo)
+            cur.sort(key=lambda x: float(x.get("start_sec") or 0.0))
+            conn.execute(
+                "UPDATE clip_projects SET voiceovers_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cur, ensure_ascii=False), utc_now_iso(), int(project_id)),
+            )
+            return vo
+
+    def update_project_voiceover(self, project_id: int, vo_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        from findex.video_render import normalize_voiceover
+
+        with self.transaction() as conn:
+            p = conn.execute("SELECT voiceovers_json FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
+            if not p:
+                return None
+            cur = json.loads(p["voiceovers_json"] or "[]") if p["voiceovers_json"] else []
+            updated = None
+            for i, vo in enumerate(cur):
+                if str(vo.get("id")) == str(vo_id):
+                    merged = {**vo, **{k: v for k, v in patch.items() if v is not None}, "id": vo["id"]}
+                    updated = normalize_voiceover(merged)
+                    self._push_history(conn, int(project_id), "Úprava dabingu")
+                    cur[i] = updated
+                    break
+            if updated is None:
+                return None
+            cur.sort(key=lambda x: float(x.get("start_sec") or 0.0))
+            conn.execute(
+                "UPDATE clip_projects SET voiceovers_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cur, ensure_ascii=False), utc_now_iso(), int(project_id)),
+            )
+            return updated
+
+    def delete_project_voiceover(self, project_id: int, vo_id: str) -> bool:
+        with self.transaction() as conn:
+            p = conn.execute("SELECT voiceovers_json FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
+            if not p:
+                return False
+            cur = json.loads(p["voiceovers_json"] or "[]") if p["voiceovers_json"] else []
+            nxt = [vo for vo in cur if str(vo.get("id")) != str(vo_id)]
+            if len(nxt) == len(cur):
+                return False
+            self._push_history(conn, int(project_id), "Odebrání dabingu")
+            conn.execute(
+                "UPDATE clip_projects SET voiceovers_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(nxt, ensure_ascii=False), utc_now_iso(), int(project_id)),
+            )
             return True
 
     def delete_clip_item(self, item_id: int) -> bool:
@@ -2336,17 +2688,25 @@ class FindexDB:
     def _project_snapshot(self, conn: sqlite3.Connection, project_id: int) -> Dict[str, Any]:
         p = conn.execute("SELECT * FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
         items = [
-            {"id": int(r["id"]), "media_id": int(r["media_id"]), "in_sec": r["in_sec"], "out_sec": r["out_sec"], "note": r["note"]}
+            {
+                "id": int(r["id"]),
+                "media_id": int(r["media_id"]),
+                "in_sec": r["in_sec"],
+                "out_sec": r["out_sec"],
+                "note": r["note"],
+                "effects_json": r["effects_json"],
+            }
             for r in conn.execute(
-                "SELECT id, media_id, in_sec, out_sec, note FROM clip_items WHERE project_id = ? ORDER BY position, id",
+                "SELECT id, media_id, in_sec, out_sec, note, effects_json FROM clip_items WHERE project_id = ? ORDER BY position, id",
                 (int(project_id),),
             ).fetchall()
         ]
         keys = p.keys() if p else []
+        extra_cols = ("music_path", "music_offset", "music_volume", "audio_mode", "music_beats_json",
+                      "settings_json", "overlays_json", "voiceovers_json")
         return {
             "name": p["name"] if p else "",
-            "music": {k: p[k] for k in ("music_path", "music_offset", "music_volume", "audio_mode", "music_beats_json")
-                      if k in keys} if p else {},
+            "music": {k: p[k] for k in extra_cols if k in keys} if p else {},
             "items": items,
         }
 
@@ -2378,9 +2738,10 @@ class FindexDB:
             if iid is not None and conn.execute("SELECT 1 FROM clip_items WHERE id = ?", (int(iid),)).fetchone():
                 iid = None
             conn.execute(
-                "INSERT INTO clip_items(id, project_id, media_id, in_sec, out_sec, position, note, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (iid, int(project_id), int(it["media_id"]), it["in_sec"], it["out_sec"], pos, it.get("note") or "", now),
+                "INSERT INTO clip_items(id, project_id, media_id, in_sec, out_sec, position, note, effects_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (iid, int(project_id), int(it["media_id"]), it["in_sec"], it["out_sec"], pos,
+                 it.get("note") or "", it.get("effects_json"), now),
             )
         music = snap.get("music") or {}
         sets = ["name = ?"] + [f"{k} = ?" for k in music]

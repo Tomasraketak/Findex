@@ -36,6 +36,92 @@ def antigravity_config_path() -> Path:
     return Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
 
 
+def claude_desktop_config_path() -> Path:
+    import os
+
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+        return base / "Claude" / "claude_desktop_config.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    return Path.home() / ".config" / "Claude" / "claude_desktop_config.json"
+
+
+def inspect_json_config(path: Path, python: Optional[str] = None) -> Dict[str, Any]:
+    """Zjistí stav registrace Findexu v JSON configu bez jeho úpravy."""
+    expected = server_entry(python)
+    info: Dict[str, Any] = {
+        "config_path": str(path),
+        "dir_exists": path.parent.is_dir(),
+        "file_exists": path.is_file(),
+        "configured": False,
+        "matches_current": False,
+        "detail": "",
+    }
+    if not path.is_file():
+        info["detail"] = "Složka existuje, soubor se vytvoří při připojení." if info["dir_exists"] else "Aplikace nebyla na tomto počítači nalezena."
+        return info
+    try:
+        raw = path.read_text(encoding="utf-8-sig").strip()
+        data = json.loads(raw) if raw else {}
+    except Exception as exc:  # noqa: BLE001
+        info["detail"] = f"Neplatný JSON: {exc}"
+        return info
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    entry = servers.get(SERVER_NAME) if isinstance(servers, dict) else None
+    if isinstance(entry, dict):
+        info["configured"] = True
+        info["matches_current"] = (
+            entry.get("command") == expected["command"] and list(entry.get("args") or []) == expected["args"]
+        )
+        info["detail"] = "Připojeno k aktuálnímu Findexu." if info["matches_current"] else "Připojeno (jiná cesta k Pythonu — doporučujeme aktualizovat)."
+    else:
+        info["detail"] = "Zatím nepřipojeno."
+    return info
+
+
+def inspect_claude_code(python: Optional[str] = None) -> Dict[str, Any]:
+    """Zjistí, jestli je nainstalovaný Claude Code a zda má zaregistrovaný server findex."""
+    claude = shutil.which("claude")
+    if not claude:
+        return {
+            "available": False,
+            "configured": False,
+            "detail": "Příkaz 'claude' není v PATH.",
+        }
+    configured = False
+    claude_json = Path.home() / ".claude.json"
+    if claude_json.is_file():
+        try:
+            data = json.loads(claude_json.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and isinstance(data.get("mcpServers"), dict) and SERVER_NAME in data["mcpServers"]:
+                configured = True
+        except Exception:  # noqa: BLE001
+            pass
+    return {
+        "available": True,
+        "configured": configured,
+        "detail": "Zaregistrováno v Claude Code." if configured else "Claude Code je dostupný, Findex zatím nepřipojen.",
+    }
+
+
+def mcp_status(python: Optional[str] = None) -> Dict[str, Any]:
+    """Vrátí přehled stavu MCP připojení pro GUI i CLI."""
+    cmd, cargs = server_command(python)
+    return {
+        "server_name": SERVER_NAME,
+        "command": cmd,
+        "args": cargs,
+        "command_line": f'"{cmd}" {" ".join(cargs)}',
+        "claude_manual_cmd": f'claude mcp add --scope user {SERVER_NAME} -- "{cmd}" {" ".join(cargs)}',
+        "config_snippet": config_snippet(python),
+        "claude_code": inspect_claude_code(python),
+        "antigravity": inspect_json_config(antigravity_config_path(), python),
+        "claude_desktop": inspect_json_config(claude_desktop_config_path(), python),
+    }
+
+
 def install_json_config(path: Path, python: Optional[str] = None) -> str:
     """Doplní/aktualizuje ``mcpServers.findex`` v JSON configu; ostatní servery nechá být. Vrací popis akce."""
     data: Dict[str, Any] = {}
@@ -74,6 +160,75 @@ def install_claude_code(python: Optional[str] = None) -> str:
     return "zaregistrováno pro všechny projekty (claude mcp list ukáže 'findex')"
 
 
+def run_setup(
+    targets: Optional[List[str]] = None,
+    python: Optional[str] = None,
+    force_create: bool = False,
+) -> Dict[str, Any]:
+    """
+    Spustí připojení MCP serveru pro vybrané AI agenty (stejné jako ``mcp_pripojit.bat``).
+    Vrací strukturovaný výsledek pro webové GUI i CLI.
+    """
+    wanted = set(targets or ["claude_code", "antigravity", "claude_desktop"])
+    results: List[Dict[str, str]] = []
+
+    if "claude_code" in wanted:
+        try:
+            msg = install_claude_code(python)
+            results.append({"target": "claude_code", "label": "Claude Code", "status": "ok", "message": msg})
+        except RuntimeError as exc:
+            results.append({"target": "claude_code", "label": "Claude Code", "status": "skipped", "message": str(exc)})
+
+    if "antigravity" in wanted:
+        ag = antigravity_config_path()
+        if ag.parent.is_dir() or force_create:
+            try:
+                msg = install_json_config(ag, python)
+                results.append({
+                    "target": "antigravity",
+                    "label": "Antigravity",
+                    "status": "ok",
+                    "message": msg + " — v Antigravity klikněte v MCP Servers na Refresh.",
+                })
+            except RuntimeError as exc:
+                results.append({"target": "antigravity", "label": "Antigravity", "status": "error", "message": str(exc)})
+        else:
+            results.append({
+                "target": "antigravity",
+                "label": "Antigravity",
+                "status": "skipped",
+                "message": "Složka s nastavením nenalezena — vložte JSON ručně v Manage MCP Servers → View raw config.",
+            })
+
+    if "claude_desktop" in wanted:
+        cd = claude_desktop_config_path()
+        if cd.parent.is_dir() or force_create:
+            try:
+                msg = install_json_config(cd, python)
+                results.append({
+                    "target": "claude_desktop",
+                    "label": "Claude Desktop",
+                    "status": "ok",
+                    "message": msg + " — po uložení restartujte Claude Desktop.",
+                })
+            except RuntimeError as exc:
+                results.append({"target": "claude_desktop", "label": "Claude Desktop", "status": "error", "message": str(exc)})
+        else:
+            results.append({
+                "target": "claude_desktop",
+                "label": "Claude Desktop",
+                "status": "skipped",
+                "message": "Složka Claude Desktop nenalezena.",
+            })
+
+    any_ok = any(r["status"] == "ok" for r in results)
+    return {
+        "ok": any_ok,
+        "results": results,
+        "status": mcp_status(python),
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     import argparse
 
@@ -86,21 +241,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("Server se spouští příkazem:")
     print(f'  "{cmd}" {" ".join(cargs)}\n')
     if not args.print_only:
-        try:
-            print("Claude Code: " + install_claude_code())
-        except RuntimeError as exc:
-            print(f"Claude Code: přeskočeno — {exc}")
-            print(f'  Ručně: claude mcp add --scope user findex -- "{cmd}" {" ".join(cargs)}')
-        ag = antigravity_config_path()
-        if ag.parent.is_dir():
-            try:
-                print("Antigravity: " + install_json_config(ag))
-                print("  V Antigravity otevřete Agent → … → MCP Servers → Manage MCP Servers a dejte Refresh.")
-            except RuntimeError as exc:
-                print(f"Antigravity: {exc}")
-        else:
-            print("Antigravity: složka s nastavením nenalezena — v Antigravity otevřete Agent → … → MCP Servers →")
-            print("  Manage MCP Servers → View raw config a vložte JSON níže.")
+        res = run_setup(["claude_code", "antigravity", "claude_desktop"])
+        for item in res["results"]:
+            prefix = "" if item["status"] == "ok" else "přeskočeno — " if item["status"] == "skipped" else "chyba — "
+            print(f"{item['label']}: {prefix}{item['message']}")
+            if item["target"] == "claude_code" and item["status"] != "ok":
+                print(f'  Ručně: claude mcp add --scope user findex -- "{cmd}" {" ".join(cargs)}')
     print("\nJSON pro ruční vložení (Antigravity, Claude Desktop, Cursor…):\n")
     print(config_snippet())
     print("\nFindex má běžet (ikona na ploše); když neběží, MCP server ho sám spustí na pozadí.")

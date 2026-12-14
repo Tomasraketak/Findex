@@ -49,6 +49,11 @@
     <symbol id="i-pin" viewBox="0 0 20 20"><path d="M10 17.5s-5.5-4.9-5.5-9a5.5 5.5 0 0 1 11 0c0 4.1-5.5 9-5.5 9z"/><circle cx="10" cy="8.5" r="2"/></symbol>
     <symbol id="i-phone" viewBox="0 0 20 20"><rect x="5.5" y="2" width="9" height="16" rx="2"/><path d="M8.5 15h3"/></symbol>
     <symbol id="i-hdd" viewBox="0 0 20 20"><rect x="2.5" y="5" width="15" height="10" rx="2"/><path d="M5.5 12h5"/><circle cx="14" cy="12" r=".6"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 20 20"><rect x="7" y="2.5" width="6" height="9" rx="3"/><path d="M4.5 9.5a5.5 5.5 0 0011 0M10 15v2.5M7 17.5h6"/></symbol>
+    <symbol id="i-text" viewBox="0 0 20 20"><path d="M4 5h12M10 5v11M7 16h6"/></symbol>
+    <symbol id="i-split" viewBox="0 0 20 20"><rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="M7.5 4v12M12.5 4v12"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 20 20"><path d="M3 6h14M3 10h14M3 14h14"/><circle cx="7" cy="6" r="1.8"/><circle cx="13" cy="10" r="1.8"/><circle cx="8" cy="14" r="1.8"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 20 20"><path d="M10 2.5l1.8 4.7 4.7 1.8-4.7 1.8L10 15.5l-1.8-4.7L3.5 9l4.7-1.8z"/></symbol>
   </svg>
   <!-- Horní lišta -->
   <header class="topbar">
@@ -109,6 +114,10 @@
       <button type="button" class="btn-secondary index-btn" id="btn-open-phone" title="Zkopírovat fotky a videa z telefonu připojeného kabelem">
         <svg class="icon"><use href="#i-phone"/></svg>
         <span>Z telefonu</span>
+      </button>
+      <button type="button" class="btn-secondary index-btn" id="btn-open-mcp" title="Připojit Findex k AI agentům (Claude Code, Antigravity, Claude Desktop) jedním klikem">
+        <svg class="icon"><use href="#i-spark"/></svg>
+        <span>AI / MCP</span>
       </button>
       <button class="hdd-pill disconnected" id="hdd-status-btn" title="Klikněte pro nastavení cesty k externímu disku">
         <span class="hdd-dot" aria-hidden="true"></span>
@@ -584,7 +593,7 @@
     </div>
   </main>
 
-  <!-- ZÁLOŽKA: STŘIH — vybrané záběry pro střihový program -->
+  <!-- ZÁLOŽKA: STŘIH — AI + lidský editor, časová osa, split-screen, efekty a finální render -->
   <main class="view" id="view-edit">
     <div class="edit-layout">
       <section class="edit-main">
@@ -602,9 +611,53 @@
           <div class="edit-summary" id="edit-summary">–</div>
         </div>
 
+        <!-- Formát plátna a renderu projektu -->
+        <div class="edit-format-bar hidden" id="edit-format-bar">
+          <label class="ef-field"><span>Formát</span>
+            <select id="edit-set-aspect" class="select-xs">
+              <option value="auto">Auto (podle videí)</option>
+              <option value="9:16">9:16 Reels / Shorts (1080×1920)</option>
+              <option value="16:9">16:9 Landscape (1920×1080)</option>
+              <option value="1:1">1:1 Čtverec (1080×1080)</option>
+              <option value="4:5">4:5 Instagram (1080×1350)</option>
+            </select>
+          </label>
+          <label class="ef-field"><span>FPS</span>
+            <select id="edit-set-fps" class="select-xs">
+              <option value="25">25 fps</option>
+              <option value="30">30 fps</option>
+              <option value="60">60 fps</option>
+            </select>
+          </label>
+          <label class="ef-field"><span>Přizpůsobení</span>
+            <select id="edit-set-fit" class="select-xs">
+              <option value="cover">Vyplnit (chytrý ořez)</option>
+              <option value="blur_bg">Rozmazané pozadí</option>
+              <option value="contain">Černé pruhy</option>
+            </select>
+          </label>
+          <label class="ef-field"><span>Reels titulky</span>
+            <select id="edit-set-sub-style" class="select-xs">
+              <option value="reels_bold">Reels tučné</option>
+              <option value="karaoke">Karaoke (po slovech)</option>
+              <option value="classic">Klasické</option>
+              <option value="minimal">Minimální (box)</option>
+            </select>
+          </label>
+          <label class="ef-field"><span>Zdroj titulků</span>
+            <select id="edit-set-sub-src" class="select-xs">
+              <option value="auto">Auto (dabing → řeč)</option>
+              <option value="voiceover">Jen dabing</option>
+              <option value="clips">Jen řeč z videí</option>
+              <option value="both">Dabing + videa</option>
+              <option value="none">Bez titulků</option>
+            </select>
+          </label>
+        </div>
+
         <div class="edit-preview hidden" id="edit-preview">
           <div class="edit-preview-head">
-            <strong>Náhled MP4</strong>
+            <strong id="edit-preview-title">Náhled MP4</strong>
             <span class="muted-xs" id="edit-preview-info"></span>
             <a class="btn-link" id="edit-preview-download" href="#" download>Stáhnout</a>
             <button type="button" class="btn-link" id="edit-preview-close">Zavřít</button>
@@ -613,12 +666,136 @@
         </div>
 
         <div class="edit-player-wrap">
-          <video id="edit-player" controls preload="metadata" playsinline></video>
-          <img id="edit-player-still" class="hidden" alt="" />
+          <div class="edit-stage" id="edit-stage">
+            <video id="edit-player" controls preload="metadata" playsinline></video>
+            <img id="edit-player-still" class="hidden" alt="" />
+            <div class="edit-split-stage hidden" id="edit-split-stage"></div>
+            <div class="edit-live-overlay hidden" id="edit-live-overlay"></div>
+          </div>
           <div class="edit-player-bar">
             <button type="button" class="btn-primary" id="edit-play-all"><svg class="icon"><use href="#i-play"/></svg>Přehrát celý sestřih</button>
             <span class="muted-xs" id="edit-now-playing">Vyberte záběr, nebo přehrajte celý sestřih za sebou.</span>
           </div>
+        </div>
+
+        <!-- Vizuální vícevrstvá časová osa (Video / Texty / Dabing / Hudba) -->
+        <div class="edit-timeline hidden" id="edit-timeline">
+          <div class="tl-head">
+            <strong>Časová osa</strong>
+            <span class="muted-xs" id="tl-total-label"></span>
+            <span class="muted-xs">Kliknutím na blok upravíte efekty, přechod nebo text</span>
+          </div>
+          <div class="tl-tracks" id="tl-tracks"></div>
+        </div>
+
+        <!-- Panel vlastností vybraného záběru (efekty, přechody, ořez, split-screen) -->
+        <div class="edit-inspector hidden" id="edit-inspector">
+          <div class="insp-head">
+            <div>
+              <strong id="insp-title">Úprava záběru</strong>
+              <span class="muted-xs" id="insp-sub"></span>
+            </div>
+            <button type="button" class="icon-btn btn-xs" id="insp-close" title="Zavřít inspektor"><svg class="icon"><use href="#i-x"/></svg></button>
+          </div>
+          <div class="insp-grid">
+            <label class="ef-field"><span>Přechod na vstupu</span>
+              <select id="insp-transition" class="select-xs">
+                <option value="none">Tvrdý střih (bez přechodu)</option>
+                <option value="fade">Prolnutí (fade)</option>
+                <option value="dissolve">Rozplynutí (dissolve)</option>
+                <option value="fadeblack">Přes černou (fadeblack)</option>
+                <option value="fadewhite">Přes bílou (fadewhite)</option>
+                <option value="slideleft">Posun vlevo (slideleft)</option>
+                <option value="slideright">Posun vpravo (slideright)</option>
+                <option value="smoothleft">Hladký posun vlevo</option>
+                <option value="smoothright">Hladký posun vpravo</option>
+                <option value="wipeleft">Stírání vlevo (wipeleft)</option>
+                <option value="wiperight">Stírání vpravo (wiperight)</option>
+                <option value="zoomin">Přiblížení (zoomin)</option>
+                <option value="circleopen">Kruh (circleopen)</option>
+              </select>
+            </label>
+            <label class="ef-field"><span>Délka přechodu (s)</span>
+              <input type="number" id="insp-transition-sec" class="input-xs" min="0.1" max="2" step="0.05" value="0.45" />
+            </label>
+            <label class="ef-field"><span>Rychlost (0.25–4×)</span>
+              <select id="insp-speed" class="select-xs">
+                <option value="0.25">0.25× (extrémní slow-mo)</option>
+                <option value="0.5">0.5× (zpomalené)</option>
+                <option value="0.75">0.75×</option>
+                <option value="1">1× (normální)</option>
+                <option value="1.25">1.25×</option>
+                <option value="1.5">1.5× (rychlejší)</option>
+                <option value="2">2× (zrychlené)</option>
+                <option value="3">3× (timelapse)</option>
+                <option value="4">4× (timelapse)</option>
+              </select>
+            </label>
+            <label class="ef-field"><span>Přizpůsobení</span>
+              <select id="insp-fit" class="select-xs">
+                <option value="auto">Podle projektu</option>
+                <option value="cover">Vyplnit / Oříznout</option>
+                <option value="blur_bg">Rozmazané pozadí</option>
+                <option value="contain">Černé pruhy</option>
+              </select>
+            </label>
+            <label class="ef-field"><span>Zoom (<span id="insp-zoom-val">1.0</span>×)</span>
+              <input type="range" id="insp-zoom" min="1" max="2.5" step="0.05" value="1" />
+            </label>
+            <label class="ef-field"><span>Výřez X (<span id="insp-cropx-val">auto</span>)</span>
+              <input type="range" id="insp-cropx" min="0" max="1" step="0.02" value="0.5" />
+            </label>
+            <label class="ef-field"><span>Ken Burns (fotky)</span>
+              <select id="insp-kb" class="select-xs">
+                <option value="none">Statická fotka</option>
+                <option value="zoom_in">Pomalé přiblížení</option>
+                <option value="zoom_out">Pomalé oddálení</option>
+                <option value="pan_left">Posun doleva</option>
+                <option value="pan_right">Posun doprava</option>
+              </select>
+            </label>
+            <label class="ef-field"><span>Barevný styl</span>
+              <select id="insp-color" class="select-xs">
+                <option value="none">Originál</option>
+                <option value="vivid">Živé barvy (Reels)</option>
+                <option value="cinematic">Filmový</option>
+                <option value="warm">Teplý (západ slunce)</option>
+                <option value="cool">Studený</option>
+                <option value="bw">Černobílý</option>
+              </select>
+            </label>
+            <label class="ef-field"><span>Jas (<span id="insp-br-val">0</span>)</span>
+              <input type="range" id="insp-brightness" min="-0.4" max="0.4" step="0.02" value="0" />
+            </label>
+            <label class="ef-field"><span>Kontrast (<span id="insp-ct-val">1.0</span>)</span>
+              <input type="range" id="insp-contrast" min="0.6" max="1.8" step="0.04" value="1" />
+            </label>
+            <label class="ef-field"><span>Saturace (<span id="insp-sat-val">1.0</span>)</span>
+              <input type="range" id="insp-saturation" min="0" max="2.2" step="0.05" value="1" />
+            </label>
+            <label class="ef-field"><span>Hlasitost klipu (<span id="insp-vol-val">100</span> %)</span>
+              <input type="range" id="insp-volume" min="0" max="2" step="0.05" value="1" />
+            </label>
+          </div>
+          <div class="insp-row">
+            <label class="checkbox-label"><input type="checkbox" id="insp-autoface" checked /><span>Automaticky centrovat ořez na obličej</span></label>
+            <label class="checkbox-label"><input type="checkbox" id="insp-muted" /><span>Ztlumit zvuk tohoto klipu</span></label>
+          </div>
+          <div class="insp-split" id="insp-split-box">
+            <div class="insp-split-head">
+              <strong><svg class="icon"><use href="#i-split"/></svg> Vedle sebe (2–3 vertikální záběry v 16:9)</strong>
+              <button type="button" class="btn-ghost btn-xs hidden" id="insp-unsplit">Rozdělit zpět na samostatné záběry</button>
+            </div>
+            <div class="insp-panels" id="insp-panels"></div>
+          </div>
+        </div>
+
+        <!-- Akční lišta pro sloučení 2-3 záběrů do split-screenu -->
+        <div class="edit-split-bar hidden" id="edit-split-bar">
+          <button type="button" class="btn-secondary btn-xs" id="edit-combine-split" disabled>
+            <svg class="icon"><use href="#i-split"/></svg><span id="edit-combine-label">Spojit 2–3 vybrané vedle sebe</span>
+          </button>
+          <span class="muted-xs">Zaškrtněte 2 nebo 3 (ideálně vertikální) záběry pro zobrazení vedle sebe v landscape videu.</span>
         </div>
 
         <ol class="edit-list" id="edit-list"></ol>
@@ -626,14 +803,32 @@
           <div class="empty-icon"><svg class="icon"><use href="#i-scissors"/></svg></div>
           <h3>Zatím tu nejsou žádné záběry</h3>
           <p>V Galerii přepněte na <strong>Záběry z videí</strong>, najděte, co potřebujete, a klikněte na <strong>+</strong>.
-            Ve videu můžete taky nastavit přesný začátek a konec (klávesy <kbd>I</kbd> a <kbd>O</kbd>) a přidat ho klávesou <kbd>P</kbd>.</p>
+            Ve videu můžete taky nastavit přesný začátek a konec (klávesy <kbd>I</kbd> a <kbd>O</kbd>) a přidat ho klávesou <kbd>P</kbd>.
+            Nebo to celé nechte na AI přes tlačítko <strong>AI / MCP</strong> nahoře.</p>
         </div>
       </section>
 
       <aside class="edit-side">
+        <!-- FINÁLNÍ RENDER MP4 (GPU NVENC / CPU) -->
+        <div class="edit-box edit-render-box">
+          <h4><svg class="icon"><use href="#i-spark"/></svg>Finální render MP4 (GPU / CPU)</h4>
+          <p class="muted-xs">Plná kvalita (1080×1920 Reels / 1920×1080 landscape) se všemi přechody, efekty, 2–3× split-screenem, texty, dabingem a hudbou.</p>
+          <div class="edit-inline">
+            <label class="checkbox-label"><input type="checkbox" id="edit-render-subs" checked /><span>Vypálit Reels titulky</span></label>
+            <label class="checkbox-label"><input type="checkbox" id="edit-render-overlays" checked /><span>Texty</span></label>
+          </div>
+          <button type="button" class="btn-primary" id="edit-render-start"><svg class="icon"><use href="#i-film"/></svg>Vyrenderovat finální MP4</button>
+          <div class="edit-cut-status hidden" id="edit-render-status">
+            <div class="edit-progress"><span id="edit-render-fill"></span></div>
+            <div class="muted-xs" id="edit-render-text"></div>
+            <div class="edit-cut-actions"><button type="button" class="btn-link" id="edit-render-stop">Zastavit</button></div>
+          </div>
+        </div>
+
+        <!-- RYCHLÝ NÁHLED MP4 -->
         <div class="edit-box edit-preview-box">
-          <h4>Náhled MP4</h4>
-          <p class="muted-xs">Celý střih jako jedno video v nízkém rozlišení — i s hudbou a titulky.</p>
+          <h4>Rychlý náhled MP4</h4>
+          <p class="muted-xs">Rychlejší render v nižším rozlišení pro kontrolu rytmu a přechodů.</p>
           <div class="edit-inline">
             <select id="edit-preview-height" class="select-xs" aria-label="Rozlišení náhledu">
               <option value="360">360p (rychlé)</option>
@@ -642,12 +837,61 @@
             </select>
             <label class="checkbox-label"><input type="checkbox" id="edit-preview-subs" /><span>Titulky z řeči</span></label>
           </div>
-          <button type="button" class="btn-primary" id="edit-preview-start"><svg class="icon"><use href="#i-film"/></svg>Vytvořit náhled MP4</button>
+          <button type="button" class="btn-secondary" id="edit-preview-start"><svg class="icon"><use href="#i-film"/></svg>Vytvořit náhled MP4</button>
           <div class="edit-cut-status hidden" id="edit-preview-status">
             <div class="edit-progress"><span id="edit-preview-fill"></span></div>
             <div class="muted-xs" id="edit-preview-text"></div>
             <div class="edit-cut-actions"><button type="button" class="btn-link" id="edit-preview-stop">Zastavit</button></div>
           </div>
+        </div>
+
+        <!-- DABING / VOICEOVER -->
+        <div class="edit-box edit-voiceover" id="edit-voiceover">
+          <h4><svg class="icon"><use href="#i-mic"/></svg>Dabing (Voiceover)</h4>
+          <p class="muted-xs">Přidejte vlastní namluvenou stopu — Findex ji přepíše Whisperem (pro titulky a časování AI) a automaticky pod ní ztiší hudbu.</p>
+          <div class="edit-inline">
+            <label class="btn-secondary btn-xs edit-music-upload"><svg class="icon"><use href="#i-mic"/></svg>Nahrát dabing…
+              <input type="file" id="edit-vo-file" accept="audio/*,.wav,.mp3,.m4a,.aac,.flac,.ogg" hidden /></label>
+            <button type="button" class="btn-link" id="edit-vo-path">zadat cestu</button>
+          </div>
+          <label class="vf-field" style="margin-top:8px"><span class="muted-xs">Ztišení hudby pod hlasem (<span id="edit-duck-val">-12</span> dB)</span>
+            <input type="range" id="edit-duck-db" min="-24" max="0" step="1" value="-12" />
+          </label>
+          <div class="edit-vo-list" id="edit-vo-list"></div>
+        </div>
+
+        <!-- TEXTY A NADPISY -->
+        <div class="edit-box edit-overlays" id="edit-overlays">
+          <h4><svg class="icon"><use href="#i-text"/></svg>Texty a nadpisy</h4>
+          <form id="edit-overlay-form" class="ov-form">
+            <input type="text" id="ov-text" class="input-xs" placeholder="Text nadpisu nebo popisku…" maxlength="200" />
+            <div class="vf-grid">
+              <label class="vf-field"><span class="muted-xs">Od (s)</span><input type="number" id="ov-start" class="input-xs" min="0" step="0.1" value="0" /></label>
+              <label class="vf-field"><span class="muted-xs">Do (s)</span><input type="number" id="ov-end" class="input-xs" min="0.2" step="0.1" value="3" /></label>
+              <label class="vf-field"><span class="muted-xs">Pozice</span>
+                <select id="ov-pos" class="select-xs">
+                  <option value="center">Střed</option>
+                  <option value="top">Nahoře</option>
+                  <option value="bottom">Dole</option>
+                  <option value="lower_third">Vlevo dole</option>
+                </select>
+              </label>
+              <label class="vf-field"><span class="muted-xs">Styl</span>
+                <select id="ov-style" class="select-xs">
+                  <option value="title">Nadpis</option>
+                  <option value="pill">Štítek (pozadí)</option>
+                  <option value="lower_third">Lower-third</option>
+                  <option value="caption">Popisek</option>
+                  <option value="minimal">Čistý</option>
+                </select>
+              </label>
+            </div>
+            <div class="edit-inline">
+              <label class="muted-xs">Barva <input type="color" id="ov-color" value="#ffffff" /></label>
+              <button type="submit" class="btn-secondary btn-xs" id="ov-add-btn">+ Přidat text</button>
+            </div>
+          </form>
+          <div class="edit-ov-list" id="edit-ov-list"></div>
         </div>
 
         <div class="edit-box edit-music" id="edit-music">
@@ -703,9 +947,9 @@
           <svg class="icon"><use href="#i-download"/></svg>Seznam záběrů (CSV / Excel)
         </a>
         <a class="btn-secondary edit-export-btn" id="edit-export-srt" href="#">
-          <svg class="icon"><use href="#i-download"/></svg>Titulky z řeči (SRT)
+          <svg class="icon"><use href="#i-download"/></svg>Titulky z řeči / dabingu (SRT)
         </a>
-        <p class="muted-xs" id="edit-subs-info">Titulky se skládají z přepisu řeči v záběrech; v Premiere / DaVinci je importujte na stopu titulků.</p>
+        <p class="muted-xs" id="edit-subs-info">Titulky se skládají z dabingu nebo přepisu řeči v záběrech; v Premiere / DaVinci je importujte na stopu titulků.</p>
 
         <div class="edit-cut">
           <h4>Vyřezat záběry do složky</h4>
@@ -1451,6 +1695,46 @@
             <button type="button" class="btn-primary" id="person-zoom-gallery">Zobrazit všechny fotky</button>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: PŘIPOJENÍ K AI AGENTŮM (MCP SERVER) -->
+  <div class="modal-backdrop hidden" id="mcp-modal" role="dialog" aria-modal="true" aria-labelledby="mcp-modal-title">
+    <div class="dialog-card mcp-dialog">
+      <div class="dialog-header">
+        <div>
+          <span class="kicker">Propojení s AI (Claude Code, Antigravity, Claude Desktop)</span>
+          <h3 id="mcp-modal-title">AI / MCP server</h3>
+        </div>
+        <button type="button" class="icon-btn" id="mcp-modal-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="dialog-body mcp-body">
+        <p class="muted-sm">Připojí Findex k vašim AI agentům stejným způsobem jako <code>mcp_pripojit.bat</code> — AI pak může hledat záběry, prohlížet snímky, skládat Reels/landscape (včetně 2–3× vedle sebe), přidávat texty, dabing a vyrenderovat finální MP4.</p>
+        <div class="mcp-status-grid" id="mcp-status-grid">
+          <div class="mcp-card" id="mcp-card-claude"><strong>Claude Code</strong><span class="mcp-badge" id="mcp-st-claude">Kontroluji…</span><div class="muted-xs" id="mcp-dt-claude"></div></div>
+          <div class="mcp-card" id="mcp-card-ag"><strong>Antigravity</strong><span class="mcp-badge" id="mcp-st-ag">Kontroluji…</span><div class="muted-xs" id="mcp-dt-ag"></div></div>
+          <div class="mcp-card" id="mcp-card-desktop"><strong>Claude Desktop</strong><span class="mcp-badge" id="mcp-st-desktop">Kontroluji…</span><div class="muted-xs" id="mcp-dt-desktop"></div></div>
+        </div>
+        <div class="mcp-actions-row">
+          <button type="button" class="btn-primary" id="mcp-run-setup">
+            <svg class="icon"><use href="#i-spark"/></svg>Připojit jedním klikem
+          </button>
+          <button type="button" class="btn-ghost btn-xs" id="mcp-refresh-status">Znovu zkontrolovat</button>
+          <label class="checkbox-label"><input type="checkbox" id="mcp-force-create" /><span>Vytvořit config i když složka neexistuje</span></label>
+        </div>
+        <div class="mcp-results hidden" id="mcp-results"></div>
+        <details class="mcp-manual">
+          <summary>Ruční nastavení (JSON pro Antigravity / Claude Desktop / Cursor a příkaz pro Claude Code)</summary>
+          <div class="mcp-code-block">
+            <div class="mcp-code-head"><span class="muted-xs">JSON konfigurace</span><button type="button" class="btn-link" id="mcp-copy-json">Kopírovat JSON</button></div>
+            <pre id="mcp-snippet"></pre>
+          </div>
+          <div class="mcp-code-block">
+            <div class="mcp-code-head"><span class="muted-xs">Příkaz pro Claude Code</span><button type="button" class="btn-link" id="mcp-copy-cmd">Kopírovat příkaz</button></div>
+            <pre id="mcp-claude-cmd"></pre>
+          </div>
+        </details>
       </div>
     </div>
   </div>

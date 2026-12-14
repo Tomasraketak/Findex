@@ -64,6 +64,8 @@ from findex.analysis import SHOT_TYPES, SOUND_LABELS, ShotAnalyzer, flag_counts
 from findex.shot_info import describe_shot
 from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
 from findex import phone_import as phone_mod
+from findex import mcp_setup as mcp_setup_mod
+from findex import video_render
 from findex.search import SearchEngine, SearchQuery
 from findex.vectors import VectorStore
 
@@ -224,6 +226,8 @@ class ClipItemIn(BaseModel):
     in_sec: Optional[float] = None
     out_sec: Optional[float] = None
     note: str = ""
+    effects: Optional[Dict[str, Any]] = None
+    panels: Optional[List[Dict[str, Any]]] = None
 
 
 class ClipItemsAdd(BaseModel):
@@ -234,6 +238,77 @@ class ClipItemUpdate(BaseModel):
     in_sec: Optional[float] = None
     out_sec: Optional[float] = None
     note: Optional[str] = None
+    effects: Optional[Dict[str, Any]] = None
+
+
+class ProjectSettingsUpdate(BaseModel):
+    aspect_ratio: Optional[str] = None
+    fps: Optional[int] = None
+    fit_mode: Optional[str] = None
+    split_gap: Optional[int] = None
+    split_bg: Optional[str] = None
+    music_ducking_db: Optional[float] = None
+    subtitle_style: Optional[str] = None
+    subtitle_source: Optional[str] = None
+    subtitle_position: Optional[str] = None
+    subtitle_color: Optional[str] = None
+    subtitle_highlight: Optional[str] = None
+    subtitle_size: Optional[int] = None
+
+
+class SplitCombineRequest(BaseModel):
+    item_ids: List[int] = Field(min_length=2, max_length=3)
+
+
+class OverlayIn(BaseModel):
+    text: str = Field(min_length=1, max_length=300)
+    start_sec: float = Field(default=0.0, ge=0)
+    end_sec: float = Field(default=3.0, gt=0)
+    position: str = "center"
+    style: str = "title"
+    font_size: int = 64
+    color: str = "#FFFFFF"
+    bg_color: str = "#000000"
+    bg_opacity: float = 0.55
+    outline: int = 3
+
+
+class OverlayUpdate(BaseModel):
+    text: Optional[str] = Field(default=None, max_length=300)
+    start_sec: Optional[float] = Field(default=None, ge=0)
+    end_sec: Optional[float] = Field(default=None, gt=0)
+    position: Optional[str] = None
+    style: Optional[str] = None
+    font_size: Optional[int] = None
+    color: Optional[str] = None
+    bg_color: Optional[str] = None
+    bg_opacity: Optional[float] = None
+    outline: Optional[int] = None
+
+
+class VoiceoverIn(BaseModel):
+    path: str
+    name: Optional[str] = None
+    start_sec: float = Field(default=0.0, ge=0)
+    in_sec: float = Field(default=0.0, ge=0)
+    out_sec: Optional[float] = None
+    volume: float = Field(default=1.15, ge=0, le=2.5)
+    transcribe: bool = True
+    transcript: Optional[List[Dict[str, Any]]] = None
+
+
+class VoiceoverUpdate(BaseModel):
+    name: Optional[str] = None
+    start_sec: Optional[float] = Field(default=None, ge=0)
+    in_sec: Optional[float] = Field(default=None, ge=0)
+    out_sec: Optional[float] = None
+    volume: Optional[float] = Field(default=None, ge=0, le=2.5)
+    transcript: Optional[List[Dict[str, Any]]] = None
+
+
+class McpSetupRequest(BaseModel):
+    targets: Optional[List[str]] = None
+    force_create: bool = False
 
 
 class ReorderRequest(BaseModel):
@@ -491,7 +566,8 @@ def create_app(
     geo_jobs = geo_mod.GeoJobManager(cfg, db, get_vectors=visual_store.get_vectors,
                                      on_finished=lambda _res: _rebuild_events())
     cut_job = ClipExportJob(cfg)
-    preview_job = storyboard.PreviewJob(cfg)
+    preview_job = video_render.RenderJob(cfg, db, default_quality="preview")
+    render_job = video_render.RenderJob(cfg, db, default_quality="final")
 
     # --- Import z telefonu ---
     def _source_for_path(path: Path) -> Optional[tuple]:
@@ -619,6 +695,7 @@ def create_app(
         await run_in_threadpool(geo_jobs.shutdown)
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
         await run_in_threadpool(phone_job.shutdown)
+        await run_in_threadpool(render_job.shutdown)
         await run_in_threadpool(preview_job.shutdown)
         await run_in_threadpool(analysis_jobs.shutdown)
         await run_in_threadpool(ai_jobs.shutdown)
@@ -654,6 +731,7 @@ def create_app(
     app.state.analysis_jobs = analysis_jobs
     app.state.geo_jobs = geo_jobs
     app.state.preview_job = preview_job
+    app.state.render_job = render_job
     app.state.phone_job = phone_job
 
     def _ensure_no_job() -> None:
@@ -1238,7 +1316,7 @@ def create_app(
     @app.patch("/api/clip-items/{item_id}")
     def api_clip_item_update(item_id: int, payload: ClipItemUpdate) -> Dict[str, Any]:
         try:
-            ok = db.update_clip_item(item_id, payload.in_sec, payload.out_sec, payload.note)
+            ok = db.update_clip_item(item_id, payload.in_sec, payload.out_sec, payload.note, effects=payload.effects)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         if not ok:
@@ -1256,6 +1334,175 @@ def create_app(
         _project_or_404(project_id)
         db.reorder_clip_items(project_id, payload.item_ids)
         return {"project": _project_or_404(project_id)}
+
+    @app.patch("/api/projects/{project_id}/settings")
+    def api_project_settings(project_id: int, payload: ProjectSettingsUpdate) -> Dict[str, Any]:
+        res = db.update_project_settings(project_id, payload.model_dump(exclude_none=True))
+        if res is None:
+            raise HTTPException(status_code=404, detail="Projekt nebyl nalezen.")
+        return {"settings": res, "project": _project_or_404(project_id)}
+
+    @app.post("/api/projects/{project_id}/split-combine")
+    def api_project_split_combine(project_id: int, payload: SplitCombineRequest) -> Dict[str, Any]:
+        """Spojí 2 nebo 3 záběry do jednoho slotu vedle sebe (např. 2–3 vertikální videa v landscape videu)."""
+        _project_or_404(project_id)
+        try:
+            primary_id = db.combine_clip_items_split(project_id, payload.item_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"item_id": primary_id, "project": _project_or_404(project_id)}
+
+    @app.post("/api/clip-items/{item_id}/unsplit")
+    def api_clip_item_unsplit(item_id: int) -> Dict[str, Any]:
+        row = db._get_conn().execute("SELECT project_id FROM clip_items WHERE id = ?", (int(item_id),)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Záběr nebyl nalezen.")
+        pid = int(row["project_id"])
+        ids = db.unsplit_clip_item(item_id)
+        return {"item_ids": ids, "project": _project_or_404(pid)}
+
+    # --- Textové vrstvy (nadpisy, popisky) ---
+
+    @app.post("/api/projects/{project_id}/overlays")
+    def api_project_overlay_add(project_id: int, payload: OverlayIn) -> Dict[str, Any]:
+        try:
+            ov = db.add_project_overlay(project_id, payload.model_dump())
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Projekt nebyl nalezen.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"overlay": ov, "project": _project_or_404(project_id)}
+
+    @app.patch("/api/projects/{project_id}/overlays/{overlay_id}")
+    def api_project_overlay_update(project_id: int, overlay_id: str, payload: OverlayUpdate) -> Dict[str, Any]:
+        try:
+            ov = db.update_project_overlay(project_id, overlay_id, payload.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if ov is None:
+            raise HTTPException(status_code=404, detail="Textová vrstva nebyla nalezena.")
+        return {"overlay": ov, "project": _project_or_404(project_id)}
+
+    @app.delete("/api/projects/{project_id}/overlays/{overlay_id}")
+    def api_project_overlay_delete(project_id: int, overlay_id: str) -> Dict[str, Any]:
+        if not db.delete_project_overlay(project_id, overlay_id):
+            raise HTTPException(status_code=404, detail="Textová vrstva nebyla nalezena.")
+        return {"project": _project_or_404(project_id)}
+
+    # --- Dabing / Voiceover (samostatná stopa + Whisper přepis + auto-ducking) ---
+
+    def _voiceover_dir() -> Path:
+        d = cfg.data_path / "voiceovers"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _transcribe_audio_file(path: Path) -> List[Dict[str, Any]]:
+        try:
+            res = ai_engine.transcriber.transcribe(str(path))
+            segs = res.get("segments") or []
+            out = []
+            for s in segs:
+                txt = str(s.get("text") or "").strip()
+                if txt:
+                    out.append({"start": round(float(s.get("start") or 0.0), 3),
+                                "end": round(float(s.get("end") or 0.0), 3), "text": txt})
+            return out
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Přepis dabingu selhal (%s): %s", path.name, exc)
+            return []
+
+    def _attach_voiceover(
+        project_id: int,
+        path: Path,
+        name: Optional[str] = None,
+        start_sec: float = 0.0,
+        in_sec: float = 0.0,
+        out_sec: Optional[float] = None,
+        volume: float = 1.15,
+        transcribe: bool = True,
+        transcript: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        dur = video_render.probe_audio_duration(str(path))
+        tr = list(transcript) if transcript is not None else (_transcribe_audio_file(path) if transcribe else [])
+        vo = db.add_project_voiceover(project_id, {
+            "path": str(path),
+            "name": name or re.sub(r"^\d{3}_vo_", "", path.name),
+            "start_sec": start_sec,
+            "in_sec": in_sec,
+            "out_sec": out_sec if out_sec is not None else dur,
+            "duration_sec": dur,
+            "volume": volume,
+            "transcript": tr,
+        })
+        return {"voiceover": vo, "project": _project_or_404(project_id)}
+
+    @app.post("/api/projects/{project_id}/voiceovers")
+    def api_project_voiceover_add(project_id: int, payload: VoiceoverIn) -> Dict[str, Any]:
+        _project_or_404(project_id)
+        path = Path(payload.path.strip().strip('"'))
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Soubor s dabingem nebyl nalezen.")
+        return _attach_voiceover(
+            project_id, path, name=payload.name, start_sec=payload.start_sec, in_sec=payload.in_sec,
+            out_sec=payload.out_sec, volume=payload.volume, transcribe=payload.transcribe, transcript=payload.transcript,
+        )
+
+    @app.post("/api/projects/{project_id}/voiceovers/upload")
+    async def api_project_voiceover_upload(
+        project_id: int,
+        file: UploadFile = File(...),
+        start_sec: float = Query(default=0.0, ge=0),
+        transcribe: bool = Query(default=True),
+    ) -> Dict[str, Any]:
+        _project_or_404(project_id)
+        orig_name = file.filename or "dabing.wav"
+        stem = safe_filename(Path(orig_name).stem, 60)
+        ext = Path(orig_name).suffix.lower() or ".wav"
+        dest = _voiceover_dir() / f"{project_id:03d}_vo_{int(time.time())}_{stem}{ext}"
+        with dest.open("wb") as fh:
+            while True:
+                chunk = await file.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        return await run_in_threadpool(
+            _attach_voiceover, project_id, dest, orig_name, start_sec, 0.0, None, 1.15, transcribe, None
+        )
+
+    @app.patch("/api/projects/{project_id}/voiceovers/{vo_id}")
+    def api_project_voiceover_update(project_id: int, vo_id: str, payload: VoiceoverUpdate) -> Dict[str, Any]:
+        vo = db.update_project_voiceover(project_id, vo_id, payload.model_dump(exclude_none=True))
+        if vo is None:
+            raise HTTPException(status_code=404, detail="Dabing nebyl nalezen.")
+        return {"voiceover": vo, "project": _project_or_404(project_id)}
+
+    @app.post("/api/projects/{project_id}/voiceovers/{vo_id}/transcribe")
+    def api_project_voiceover_transcribe(project_id: int, vo_id: str) -> Dict[str, Any]:
+        proj = _project_or_404(project_id)
+        hit = next((v for v in (proj.get("voiceovers") or []) if str(v.get("id")) == str(vo_id)), None)
+        if not hit:
+            raise HTTPException(status_code=404, detail="Dabing nebyl nalezen.")
+        p = Path(str(hit.get("path") or ""))
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="Soubor s dabingem nebyl nalezen.")
+        tr = _transcribe_audio_file(p)
+        vo = db.update_project_voiceover(project_id, vo_id, {"transcript": tr})
+        return {"voiceover": vo, "segments": len(tr), "project": _project_or_404(project_id)}
+
+    @app.delete("/api/projects/{project_id}/voiceovers/{vo_id}")
+    def api_project_voiceover_delete(project_id: int, vo_id: str) -> Dict[str, Any]:
+        if not db.delete_project_voiceover(project_id, vo_id):
+            raise HTTPException(status_code=404, detail="Dabing nebyl nalezen.")
+        return {"project": _project_or_404(project_id)}
+
+    @app.get("/api/projects/{project_id}/voiceovers/{vo_id}/file")
+    def api_project_voiceover_file(project_id: int, vo_id: str) -> FileResponse:
+        proj = _project_or_404(project_id)
+        hit = next((v for v in (proj.get("voiceovers") or []) if str(v.get("id")) == str(vo_id)), None)
+        if not hit or not Path(str(hit.get("path") or "")).is_file():
+            raise HTTPException(status_code=404, detail="Soubor s dabingem nebyl nalezen.")
+        mime, _ = mimetypes.guess_type(hit["path"])
+        return FileResponse(hit["path"], media_type=mime or "audio/wav")
 
     @app.get("/api/projects/{project_id}/export.xml")
     def api_project_xml(project_id: int) -> Response:
@@ -1392,24 +1639,25 @@ def create_app(
             raise HTTPException(status_code=400, detail="Projekt je prázdný.")
         return _jpeg(storyboard.project_storyboard(cfg, db, proj, per_clip=per_clip, tile_w=w, precise=precise))
 
-    def _project_srt(proj: Dict[str, Any]) -> str:
-        return subs_mod.to_srt(subs_mod.project_cues(db, proj))
-
     @app.post("/api/projects/{project_id}/preview")
     def api_project_preview(
         project_id: int,
         height: int = Query(default=360, ge=144, le=1080),
-        subtitles: bool = Query(default=False, description="Titulky z přepisu řeči"),
+        subtitles: bool = Query(default=False, description="Titulky z přepisu řeči / dabingu"),
         music: bool = Query(default=True, description="Přimíchat hudbu projektu"),
+        voiceover: bool = Query(default=True, description="Přimíchat dabing projektu"),
+        overlays: bool = Query(default=True, description="Vykreslit textové vrstvy"),
         wait: bool = Query(default=True, description="Počkat na dokončení (jinak běží na pozadí)"),
     ) -> Dict[str, Any]:
         """Vyrenderuje náhledové MP4 celého střihu (nízké rozlišení) do data/exports/previews."""
         proj = _project_or_404(project_id)
         if not proj["items"]:
             raise HTTPException(status_code=400, detail="Projekt je prázdný.")
-        srt = _project_srt(proj) if subtitles else None
         try:
-            preview_job.start(proj, height=height, subtitles=srt or None, music=music)
+            preview_job.start(
+                proj, quality="preview", height=height, subtitles=subtitles,
+                music=music, voiceover=voiceover, overlays=overlays,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         if not wait:
@@ -1432,10 +1680,70 @@ def create_app(
     @app.get("/api/projects/{project_id}/preview.mp4")
     def api_project_preview_file(project_id: int) -> FileResponse:
         proj = _project_or_404(project_id)
-        path = storyboard.preview_path(cfg, proj)
+        path = video_render.render_path(cfg, proj, quality="preview")
+        if not path.is_file():
+            path = storyboard.preview_path(cfg, proj)
         if not path.is_file():
             raise HTTPException(status_code=404, detail="Náhled ještě nebyl vyrenderován.")
         return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+    # --- Finální render v plné kvalitě (CPU + GPU NVENC) ---
+
+    @app.post("/api/projects/{project_id}/render")
+    def api_project_render(
+        project_id: int,
+        height: Optional[int] = Query(default=None, ge=144, le=2160),
+        subtitles: bool = Query(default=True, description="Vypálit titulky z dabingu / řeči"),
+        music: bool = Query(default=True, description="Přimíchat hudbu projektu"),
+        voiceover: bool = Query(default=True, description="Přimíchat dabing projektu"),
+        overlays: bool = Query(default=True, description="Vykreslit textové vrstvy"),
+        wait: bool = Query(default=False, description="Počkat na dokončení (jinak běží na pozadí)"),
+    ) -> Dict[str, Any]:
+        """Vyrenderuje finální MP4 celého projektu v plné kvalitě (1080p, NVENC GPU / multi-core CPU)."""
+        proj = _project_or_404(project_id)
+        if not proj["items"]:
+            raise HTTPException(status_code=400, detail="Projekt je prázdný.")
+        try:
+            render_job.start(
+                proj, quality="final", height=height, subtitles=subtitles,
+                music=music, voiceover=voiceover, overlays=overlays,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        if not wait:
+            return render_job.status()
+        st = render_job.wait()
+        if st.get("stage") == "error":
+            raise HTTPException(status_code=409, detail=st.get("error") or "Finální render selhal.")
+        if st.get("stage") == "stopped":
+            raise HTTPException(status_code=409, detail="Render byl zastaven.")
+        return st.get("result") or {}
+
+    @app.get("/api/render/status")
+    def api_render_status() -> Dict[str, Any]:
+        return render_job.status()
+
+    @app.post("/api/render/stop")
+    def api_render_stop() -> Dict[str, Any]:
+        return render_job.stop()
+
+    @app.get("/api/projects/{project_id}/render.mp4")
+    def api_project_render_file(project_id: int) -> FileResponse:
+        proj = _project_or_404(project_id)
+        path = video_render.render_path(cfg, proj, quality="final")
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Finální video ještě nebylo vyrenderováno.")
+        return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+    # --- MCP server — připojení k AI agentům přímo z GUI ---
+
+    @app.get("/api/mcp/status")
+    def api_mcp_status() -> Dict[str, Any]:
+        return mcp_setup_mod.mcp_status()
+
+    @app.post("/api/mcp/setup")
+    async def api_mcp_setup(payload: McpSetupRequest = McpSetupRequest()) -> Dict[str, Any]:
+        return await run_in_threadpool(mcp_setup_mod.run_setup, payload.targets, None, payload.force_create)
 
     @app.post("/api/projects/{project_id}/export")
     def api_project_export_file(project_id: int, fmt: str = Query(default="xml")) -> Dict[str, Any]:

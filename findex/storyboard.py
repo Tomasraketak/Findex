@@ -205,28 +205,57 @@ def sample_times(start: float, end: float, count: int) -> List[float]:
     return [round(start + step * (i + 0.5), 3) for i in range(count)]
 
 
+def _compose_split_tile(images: Sequence[Optional[Image.Image]], tile_w: int, tile_h: int) -> Image.Image:
+    """Složí 2 nebo 3 snímky vedle sebe do jednoho náhledového políčka (pro storyboard split-screenu)."""
+    k = max(1, len(images))
+    gap = 4
+    cell_w = max(16, (tile_w - gap * (k - 1)) // k)
+    canvas = Image.new("RGB", (tile_w, tile_h), (16, 18, 26))
+    x0 = max(0, (tile_w - (cell_w * k + gap * (k - 1))) // 2)
+    for idx, im in enumerate(images):
+        if im is not None:
+            fitted = ImageOps.fit(im, (cell_w, tile_h), centering=(0.5, 0.5))
+            canvas.paste(fitted, (x0 + idx * (cell_w + gap), 0))
+    return canvas
+
+
 def project_storyboard(config: FindexConfig, db: Any, project: Dict[str, Any], per_clip: int = 3,
                        tile_w: int = 240, precise: bool = True) -> Image.Image:
-    """Každý záběr = jeden řádek: snímky ze začátku, středu a konce (podle in/out)."""
+    """Každý záběr = jeden řádek: snímky ze začátku, středu a konce (podle in/out, včetně 2–3× split-screenu)."""
     per_clip = max(1, min(int(per_clip or 3), 6))
     items = project.get("items") or []
     max_items = max(1, MAX_SHEET_TILES // per_clip)
+    tile_h = int(tile_w * 9 / 16)
     tiles: List[Tuple[Optional[Image.Image], str]] = []
     for n, it in enumerate(items[:max_items], start=1):
         t_in, t_out = float(it["in_sec"]), float(it["out_sec"])
+        eff = it.get("effects") or {}
+        panels = list(eff.get("panels") or [])
+        is_split = len(panels) > 0
         if it.get("media_type") == "video" and per_clip > 1:
             edge = min(0.15, (t_out - t_in) / 4)
             times = [t_in + edge + (t_out - t_in - 2 * edge) * k / (per_clip - 1) for k in range(per_clip)]
         else:
-            times = [t_in + (t_out - t_in) / 2] * (1 if it.get("media_type") != "video" else per_clip)
+            times = [t_in + (t_out - t_in) / 2] * (1 if (it.get("media_type") != "video" and not is_split) else per_clip)
         for k, t in enumerate(times):
             img, _src = frame_image(config, db, it, t, tile_w, precise=precise)
-            if it.get("media_type") != "video":
+            if is_split:
+                rel_offset = max(0.0, t - t_in)
+                panel_imgs: List[Optional[Image.Image]] = [img]
+                for p in panels[:2]:
+                    pt = float(p.get("in_sec") or 0.0) + rel_offset
+                    p_img, _ = frame_image(config, db, p, pt, max(96, tile_w // 2), precise=precise) if p.get("rel_path") else (None, "")
+                    panel_imgs.append(p_img)
+                img = _compose_split_tile(panel_imgs, tile_w, tile_h)
+            if is_split:
+                tag = f"[{len(panels) + 1}× vedle sebe]"
+                label = f"#{n} {tag} {it['filename']}" if k == 0 else fmt_tc(t)
+            elif it.get("media_type") != "video":
                 label = f"#{n} {it['filename']} (fotka {float(it['length_sec']):.1f} s)"
             else:
                 label = f"#{n} {fmt_tc(t)} {it['filename']}" if k == 0 else fmt_tc(t)
             tiles.append((img, label))
-        while it.get("media_type") != "video" and len(tiles) % per_clip:
+        while it.get("media_type") != "video" and not is_split and len(tiles) % per_clip:
             tiles.append((None, ""))
     title = f"{project.get('name', '')} — {plural(len(items), 'záběr', 'záběry', 'záběrů')}, {fmt_tc(project.get('total_sec') or 0)}"
     if len(items) > max_items:

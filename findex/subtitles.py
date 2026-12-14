@@ -27,26 +27,59 @@ def _segments(db: Any, media_id: int, cache: Dict[int, List[Dict[str, Any]]]) ->
     return cache[media_id]
 
 
-def project_cues(db: Any, project: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """[{start, end, text, item}] — časy na ose projektu (s), seřazené, bez překryvů."""
-    cache: Dict[int, List[Dict[str, Any]]] = {}
+def _voiceover_cues(project: Dict[str, Any]) -> List[Dict[str, Any]]:
     cues: List[Dict[str, Any]] = []
-    pos = 0.0
-    for n, it in enumerate(project.get("items") or [], start=1):
-        length = float(it.get("length_sec") or 0.0)
-        if it.get("media_type") == "video" and length > 0:
-            t_in, t_out = float(it["in_sec"]), float(it["out_sec"])
-            for seg in _segments(db, int(it["media_id"]), cache):
-                s, e = float(seg.get("start") or 0.0), float(seg.get("end") or 0.0)
-                text = str(seg.get("text") or "").strip()
-                if not text or e <= t_in or s >= t_out:
-                    continue
-                a = pos + max(s, t_in) - t_in
-                b = pos + min(e, t_out) - t_in
-                if b - a < MIN_CUE_SEC:
-                    continue
-                cues.append({"start": round(a, 3), "end": round(b, 3), "text": text, "item": n})
-        pos += length
+    for vo in project.get("voiceovers") or []:
+        start_on_tl = float(vo.get("start_sec") or 0.0)
+        vo_in = float(vo.get("in_sec") or 0.0)
+        vo_out = vo.get("out_sec")
+        for seg in vo.get("transcript") or []:
+            s = float(seg.get("start") or 0.0)
+            e = float(seg.get("end") or 0.0)
+            text = str(seg.get("text") or "").strip()
+            if not text or e <= vo_in:
+                continue
+            if vo_out is not None and s >= float(vo_out):
+                continue
+            a = start_on_tl + max(s, vo_in) - vo_in
+            end_cap = min(e, float(vo_out)) if vo_out is not None else e
+            b = start_on_tl + end_cap - vo_in
+            if b - a < MIN_CUE_SEC:
+                continue
+            cues.append({"start": round(a, 3), "end": round(b, 3), "text": text, "item": 0, "source": "voiceover"})
+    return cues
+
+
+def project_cues(db: Any, project: Dict[str, Any], source: str = "auto") -> List[Dict[str, Any]]:
+    """[{start, end, text, item}] — časy na ose projektu (s), seřazené, bez překryvů."""
+    from findex.video_render import clip_timeline_positions
+
+    if source == "none":
+        return []
+    vo_cues = _voiceover_cues(project) if source in ("auto", "voiceover", "both") else []
+    if source == "voiceover" or (source == "auto" and vo_cues):
+        cues = vo_cues
+    else:
+        cache: Dict[int, List[Dict[str, Any]]] = {}
+        cues = list(vo_cues) if source == "both" else []
+        items = project.get("items") or []
+        positions, _total = clip_timeline_positions(items)
+        for n, (it, pos_info) in enumerate(zip(items, positions), start=1):
+            length = float(it.get("length_sec") or 0.0)
+            speed = float((it.get("effects") or {}).get("speed") or 1.0)
+            if it.get("media_type") == "video" and length > 0:
+                t_in, t_out = float(it["in_sec"]), float(it["out_sec"])
+                pos = float(pos_info["start_sec"])
+                for seg in _segments(db, int(it["media_id"]), cache):
+                    s, e = float(seg.get("start") or 0.0), float(seg.get("end") or 0.0)
+                    text = str(seg.get("text") or "").strip()
+                    if not text or e <= t_in or s >= t_out:
+                        continue
+                    a = pos + (max(s, t_in) - t_in) / max(0.25, speed)
+                    b = pos + (min(e, t_out) - t_in) / max(0.25, speed)
+                    if b - a < MIN_CUE_SEC:
+                        continue
+                    cues.append({"start": round(a, 3), "end": round(b, 3), "text": text, "item": n, "source": "clip"})
     cues.sort(key=lambda c: c["start"])
     for i in range(len(cues) - 1):
         if cues[i]["end"] > cues[i + 1]["start"]:

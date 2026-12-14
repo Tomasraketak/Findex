@@ -173,35 +173,35 @@ analýza konkrétního videa spustit hned tlačítkem **Analyzovat**.
   *jen hudba*, *jen originál*.
 - **Titulky:** z přepisu řeči se poskládají titulky přesně na časovou osu střihu. Export **SRT** / **VTT**;
   k exportu XML se titulky (`.srt`) uloží vedle — v Premiere/DaVinci je stačí přetáhnout na osu.
-- **Náhled MP4 přímo v aplikaci:** v záložce Střih tlačítko **Náhled MP4** — výška (360p–720p), hudba
-  a titulky z řeči vypálené do obrazu (agent umí i titulkovou stopu). Na RTX kartě kóduje NVENC, jinak více jader CPU najednou.
-  Přehraje se rovnou v okně a jde stáhnout.
-- **Historie změn:** každá úprava projektu (i od agenta) jde vrátit — `Ctrl+Z` / `Ctrl+Y`
+- **Formát plátna, efekty a přechody (záložka Střih):** přepínač plátna (**9:16 Reels 1080×1920**, **16:9 Landscape 1920×1080**, 1:1, 4:5), FPS (25/30/60), chytrý ořez na obličeje / rozmazané pozadí, přechody (`xfade`: prolnutí, přes černou, posun, zoom…), rychlost (`0.25×`–`4×`), Ken Burns na fotkách a barevné styly.
+- **2 nebo 3 vertikální videa vedle sebe (split-screen):** pokud děláte landscape (16:9) video a máte jen dobré vertikální záběry, můžete 2–3 záběry jedním klikem (nebo přes AI) sloučit vedle sebe do jednoho slotu a kdykoli zase rozdělit.
+- **Dabing (voiceover) + auto-ducking:** nahrajte vlastní namluvenou stopu; Findex ji přepíše Whisperem (pro titulky i časování pro AI) a při renderu pod ní automaticky ztiší hudbu.
+- **Texty a dynamické Reels titulky:** vlastní nadpisy/popisky/lower-thirds na časové ose + automatické Reels titulky (tučné, karaoke po slovech, klasické, minimální) z dabingu nebo řeči v záběrech.
+- **Vizuální časová osa a inspektor:** vícevrstvá časová osa (Video / Texty / Dabing / Hudba s beaty) s přímou lidskou editací efektů a živým náhledem v prohlížeči.
+- **Finální render MP4 (GPU NVENC / CPU) i rychlý náhled:** v záložce Střih tlačítko **Vyrenderovat finální MP4** (plné 1080p, NVENC CQ 18 na RTX kartě nebo více jader CPU) i rychlý **Náhled MP4** (360p–720p).
+- **Historie změn:** každá úprava projektu (i od agenta — efekty, split-screen, texty, dabing) jde vrátit — `Ctrl+Z` / `Ctrl+Y`
   (nebo tlačítka ↶ ↷ v záložce Střih).
 
 ## 🤖 AI agenti (Claude Code, Antigravity) — MCP server
 
 Findex umí pustit AI agenta přímo do archivu: agent si sám hledá záběry, **prohlíží si snímky** (vidí je
-jako obrázky), skládá je do projektu střihu, kouká na **storyboard** celého střihu, dolaďuje in/out
-a nechá vyrenderovat **náhledové MP4**. Projekty jsou tytéž jako v záložce **Střih** — ta se při změnách
-od agenta sama obnovuje, takže můžete sledovat, jak AI skládá. Originály se jen čtou.
+jako obrázky), skládá je do projektu střihu (včetně 2–3× split-screenu, přechodů, efektů, textů a dabingu),
+kouká na **storyboard** celého střihu a nechá vyrenderovat **finální MP4** (GPU NVENC / CPU) nebo náhled.
+Projekty jsou tytéž jako v záložce **Střih** — ta se při změnách od agenta sama obnovuje a cokoli můžete
+kdykoli doladit ručně. Originály se jen čtou.
 
 ### Návod: jak propojit Findex s AI (krok za krokem)
 
 **0. Předpoklady**
 - Findex je nainstalovaný (`setup.bat` proběhl) a aspoň jednou zaindexovaný.
-- Máte nainstalovaný [Claude Code](https://claude.com/claude-code) a/nebo Google Antigravity.
+- Máte nainstalovaný [Claude Code](https://claude.com/claude-code) a/nebo Google Antigravity (případně Claude Desktop).
 - Findex je aktuální — stačí ho jednou spustit ikonou na ploše (auto-update stáhne novou verzi).
 
-**1. Automatické připojení (doporučeno)**
-1. Zavřete Claude Code / Antigravity, pokud běží.
-2. Ve složce Findexu dvojklikněte na **`mcp_pripojit.bat`**.
-3. Skript vypíše, co udělal:
-   - `Claude Code: zaregistrováno pro všechny projekty` — Findex je dostupný v každé složce, kde Claude Code spustíte.
-   - `Antigravity: přidáno: C:\Users\<vy>\.gemini\antigravity\mcp_config.json` — původní soubor se uloží
-     jako `mcp_config.json.<datum>.bak`, ostatní MCP servery zůstanou.
-4. Spusťte Findex (ikona na ploše). Není to nutné — když neběží, MCP server ho sám spustí na pozadí —,
-   ale první hledání pak trvá déle, než se načtou AI modely.
+**1. Připojení jedním klikem přímo z GUI (doporučeno)**
+1. Otevřete Findex v prohlížeči a v horní liště klikněte na tlačítko **AI / MCP**.
+2. Uvidíte aktuální stav připojení pro **Claude Code**, **Antigravity** i **Claude Desktop** a klikněte na **Připojit jedním klikem** (dělá totéž co `mcp_pripojit.bat`, včetně automatické zálohy JSON configů).
+3. Případně můžete i mimo prohlížeč dvojkliknout na **`mcp_pripojit.bat`** ve složce Findexu.
+4. V Antigravity dejte v *MCP Servers* **Refresh**; v Claude Desktopu aplikaci restartujte.
 
 **2. Ověření v Claude Code**
 1. Otevřete terminál ve složce s vaším video projektem a spusťte `claude`.
@@ -210,12 +210,12 @@ od agenta sama obnovuje, takže můžete sledovat, jak AI skládá. Originály s
 
 **3. Ověření v Antigravity**
 1. Otevřete Antigravity, v panelu agenta klikněte na **…** → **MCP Servers** → **Manage MCP Servers**.
-2. Dejte **Refresh** — u serveru **findex** se objeví seznam nástrojů (`search_media`, `view_project`…).
+2. Dejte **Refresh** — u serveru **findex** se objeví seznam nástrojů (`search_media`, `view_project`, `render_video`…).
 3. Zkuste: *„Najdi ve Findexu záběry západu slunce a ukaž mi je.“*
 
-**4. Ruční nastavení** (když skript nenašel Claude Code / Antigravity, nebo pro Claude Desktop, Cursor, VS Code)
+**4. Ruční nastavení** (když skript nenašel Claude Code / Antigravity, nebo pro Cursor / VS Code)
 
-Přesné cesty pro váš počítač vypíše `mcp_pripojit.bat` (nebo `.venv\Scripts\python.exe app.py mcp-setup --print-only`).
+Přesný JSON i příkaz si zkopírujete jedním klikem přímo v okně **AI / MCP** ve Findexu (nebo přes `mcp_pripojit.bat`).
 
 - **Claude Code** (v terminálu):
   ```bat
@@ -243,12 +243,13 @@ Přesné cesty pro váš počítač vypíše `mcp_pripojit.bat` (nebo `.venv\Scr
 | Server findex je *failed* / *disconnected* | Zkontrolujte cestu k `python.exe` (musí to být `.venv` Findexu). Test: `.venv\Scripts\python.exe -m findex.mcp_server --help`. |
 | Agent hlásí „Findex neběží“ | Spusťte Findex ikonou; při automatickém spuštění se podívejte do `data\mcp_findex_server.log`. |
 | Agent hlásí chybu 404 u snímků/storyboardu | Běží starší verze Findexu — zavřete jeho okno a spusťte ho znovu ikonou (aktualizuje se). |
-| Snímky jsou rozmazané / „z náhledu“ | Disk s archivem není připojený — agent vidí jen uložené náhledy (1 snímek/s); náhledové MP4 tyto záběry vynechá. |
+| Snímky jsou rozmazané / „z náhledu“ | Disk s archivem není připojený — agent vidí jen uložené náhledy (1 snímek/s); render tyto záběry vynechá. |
 | Findex běží na jiném portu nebo počítači | Do konfigurace serveru přidejte `"env": {"FINDEX_URL": "http://127.0.0.1:8765"}`. Automatické spouštění vypne `"FINDEX_MCP_AUTOSTART": "0"`. |
 
-**6. Jak s tím pracovat** — agentovi stačí říct, co chcete; postup (hledání → prohlédnutí snímků →
-složení → storyboard → náhled) zná sám. Během práce mějte otevřenou záložku **Střih** — změny tam
-uvidíte živě a cokoli můžete hned ručně opravit. Hotový střih exportujte do Premiere / DaVinci (XML).
+**6. Jak s tím pracovat** — agentovi stačí říct, co chcete (např. dát mu článek, hudbu a dabing); celý postup
+zná sám. Během práce mějte otevřenou záložku **Střih** — změny tam uvidíte živě na časové ose a cokoli
+můžete hned ručně opravit. Hotové video vyrenderujte přímo ve Findexu (**Finální render MP4** / `render_video`)
+nebo exportujte do Premiere / DaVinci (XML).
 
 Nástroje, které agent dostane:
 
@@ -258,9 +259,13 @@ Nástroje, které agent dostane:
 | `similar_shots` | Vizuálně podobné záběry k místu ve videu |
 | `get_media` | Popis, přepis řeči s časy, scény, osoby a objekty ve videu |
 | `view_media` | Přesné snímky z originálu — jeden snímek nebo průběh záběru |
-| `create_project`, `add_clips`, `update_clip`, `remove_clip`, `reorder_clips`, `rename_project` | Skládání střihu |
-| `list_projects`, `get_project`, `view_project` | Časová osa a storyboard (snímky ze začátku/středu/konce každého záběru) |
-| `render_preview` | Náhledové MP4 celého střihu (`data/exports/previews`, přehraje se i v prohlížeči) |
+| `configure_project` | Plátno (`9:16` Reels, `16:9` landscape, `1:1`, `4:5`), FPS (25/30/60), ořez/blur_bg, ducking hudby a styl Reels titulků |
+| `create_project`, `add_clips`, `update_clip`, `remove_clip`, `reorder_clips`, `rename_project` | Skládání střihu včetně efektů (přechod, rychlost, Ken Burns, barvy, ořez, split-screen `panels`) |
+| `combine_split_clips`, `unsplit_clip` | Spojení 2–3 (vertikálních) záběrů vedle sebe v landscape videu a rozdělení zpět |
+| `add_text`, `update_text`, `remove_text` | Textové vrstvy (nadpisy, štítky, lower-thirds) na časové ose |
+| `add_voiceover`, `update_voiceover`, `remove_voiceover` | Dabing na časové ose s automatickým přepisem Whisperem a auto-duckingem hudby |
+| `list_projects`, `get_project`, `view_project` | Časová osa a storyboard (včetně náhledu 2–3× split-screenu vedle sebe) |
+| `render_video`, `render_preview` | Finální MP4 v plné kvalitě (GPU NVENC / CPU, `data/exports/renders`) i rychlý náhled (`data/exports/previews`) |
 | `export_project` | XML pro Premiere Pro / DaVinci Resolve, CSV nebo titulky SRT/VTT (`data/exports`) |
 | `describe_shots` | Popis záběrů jedním voláním: typ záběru, kvalita, nejlepší moment, osoby, objekty, scéna, řeč, zvuky, hlasitost |
 | `highlights` | Nejlepší momenty videa (nebo celého výběru) s důvodem |
@@ -269,8 +274,9 @@ Nástroje, které agent dostane:
 | `list_events`, `list_collections`, `get_collection`, `add_to_collection` | Akce podle data a místa, kolekce a uložená hledání |
 | `findex_status` | Disky, počty, projekty, pojmenované osoby |
 
-Příklad zadání pro agenta: *„Najdi ve Findexu záběry ze startů raket z léta 2024, vyber 8 nejlepších
-na šířku, slož z nich 40s sestřih se stupňující se akcí, ukaž mi storyboard a vyrenderuj náhled.“*
+Příklad zadání pro agenta: *„Chci 45s Reelsko 9:16 ze startu rakety — tady máš můj článek a hudbu C:\hudba.mp3.
+Vyber jen ostré záběry, přidej nadpisy, zarovnej střihy na beaty, napiš mi časovaný scénář na dabing a po dodání
+dabingu vyrenderuj finální MP4 s Reels titulky.“*
 
 ## 🎮 Indexace běží jen na procesoru? (GPU akcelerace)
 

@@ -37,25 +37,27 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 INSTRUCTIONS = """\
-Findex je lokální AI katalog fotek a videí uživatele (často obrovský externí disk). Uživatel mluví česky.
-Typický postup při střihu:
-1. search_media (view="shots") — najdi relevantní záběry; vrací media_id a navržené in/out v sekundách
-   a mřížku náhledů s čísly [n].
-2. view_media — prohlédni si průběh konkrétního záběru (přesné snímky z originálu), ověř, že sedí.
-   get_media — popis, přepis řeči, scény, osoby a objekty ve videu (pro výběr přesného místa).
-3. create_project / add_clips — slož záběry do projektu (stejné projekty vidí uživatel v záložce Střih).
-4. view_project — storyboard celého střihu (snímky ze začátku/středu/konce každého záběru); dolaď
-   update_clip / reorder_clips / remove_clip.
-5. render_preview — náhledové MP4 pro uživatele; export_project — XML pro Premiere Pro / DaVinci Resolve.
-Užitečné navíc:
-- describe_shots — v jednom volání popis mnoha záběrů (typ záběru detail/celek/dron, kvalita a vady,
-  míra děje, kdo a co je vidět, řeč, zvuky, nejlepší moment). Ideální na výběr mezi kandidáty.
-- highlights — nejlepší momenty videa; search_media s usable_only=true skryje rozmazané/roztřesené
-  záběry, sound="potlesk" najde místa podle zvuku, event_id / collection_id hledá v akci / kolekci.
-- set_music + fit_to_beats — hudba pod střih a střihy přesně na beaty; undo / redo vrací změny.
-- list_events, list_collections, get_collection — akce (výlety, oslavy) a uživatelovy kolekce
-  (oblíbené, B-roll); add_to_collection ukládá dobré záběry na později.
-Časy jsou vždy v sekundách od začátku souboru. Nic se nemaže ani nepřepisuje na disku s archivem.
+Findex je lokální AI katalog a střihový engine fotek a videí uživatele (často obrovský externí disk). Uživatel mluví česky.
+Typický postup při střihu (Reels 9:16 i landscape 16:9):
+1. search_media (view="shots") — najdi relevantní záběry; vrací media_id, navržené in/out v sekundách,
+   kvalitu, orientaci a mřížku náhledů s čísly [n]. Použij usable_only=true pro vyřazení rozmazaných/roztřesených.
+2. describe_shots / view_media / get_media — ověř kvalitu, děj, osoby, předměty, řeč a přesné snímky z originálu.
+3. create_project + configure_project — nastav formát plátna (9:16 pro Reels, 16:9 pro YouTube/landscape, 1:1, 4:5),
+   fps (30/60), způsob ořezu (cover/blur_bg/contain) a styl Reels titulků (reels_bold/karaoke/classic/minimal).
+4. add_clips / update_clip — slož záběry do projektu. Každý záběr může mít přechod (transition: fade/dissolve/slideleft/zoomin…),
+   rychlost (speed: 0.5 pro zpomalovačku, 1.5–2 pro zrychlení), Ken Burns u fotek (zoom_in/pan_left…), barvy (vivid/cinematic/bw/warm/cool)
+   a ořez (crop_x/zoom, jinak se automaticky centruje na obličeje).
+   DŮLEŽITÉ pro landscape (16:9) videa: když děláš video na šířku a k dispozici jsou jen dobré VERTIKÁLNÍ (na výšku)
+   záběry/fotky, můžeš dát 2 nebo 3 vertikální záběry VEDLE SEBE v jednom slotu (split-screen) — buď přes `panels` v add_clips/update_clip,
+   nebo přes `combine_split_clips`! V 16:9 vypadají 3 vertikální videa vedle sebe přirozeně bez ořezu.
+5. Dabing a hudba: set_music + fit_to_beats (střih přesně na beaty); add_voiceover připojí nadabovanou stopu,
+   automaticky ji přepíše Whisperem (vrátí časy vět, podle kterých můžeš srovnat záběry) a při renderu ztiší hudbu pod hlasem (auto-ducking).
+   Pokud uživatel dabing ještě nenahrál, napiš mu přesný časovaný scénář k nadabování.
+6. Texty a kontrola: add_text přidá nadpisy/popisky/lower-thirds; view_project ukáže storyboard (včetně 2–3× split-screenu).
+7. Render a export: render_preview (rychlý náhled MP4), render_video (FINÁLNÍ MP4 v plné kvalitě přes GPU NVENC / CPU),
+   export_project (XML pro Premiere Pro / DaVinci Resolve + SRT titulky).
+Uživatel vidí všechny změny živě v záložce Střih a může cokoliv ručně doladit; undo / redo vrací kroky.
+Časy jsou vždy v sekundách. Nic se nemaže ani nepřepisuje na disku s archivem.
 """
 
 
@@ -281,17 +283,52 @@ def format_search_item(n: int, it: Dict[str, Any]) -> str:
 
 
 def format_project(p: Dict[str, Any]) -> str:
-    lines = [f"Projekt id={p['id']} „{p['name']}“ — {clips_cz(len(p['items']))}, celkem {tc(p.get('total_sec') or 0)}"]
+    st = p.get("settings") or {}
+    ar = st.get("aspect_ratio") or "auto"
+    fps = st.get("fps") or 30
+    fit = st.get("fit_mode") or "cover"
+    lines = [
+        f"Projekt id={p['id']} „{p['name']}“ — {clips_cz(len(p['items']))}, celkem {tc(p.get('total_sec') or 0)} "
+        f"(formát {ar} · {fps} fps · {fit})"
+    ]
     pos = 0.0
     for n, it in enumerate(p["items"], start=1):
+        start_s = float(it["start_sec"]) if it.get("start_sec") is not None else pos
+        end_s = float(it["end_sec"]) if it.get("end_sec") is not None else (start_s + float(it["length_sec"]))
+        eff = it.get("effects") or {}
+        tags: List[str] = []
+        panels = eff.get("panels") or []
+        if panels:
+            names = [it["filename"]] + [str(x.get("filename") or f"id={x.get('media_id')}") for x in panels]
+            tags.append(f"VEDLE SEBE {len(names)}×: " + " | ".join(names))
+        if eff.get("transition") and eff["transition"] != "none":
+            tags.append(f"přechod {eff['transition']} {eff.get('transition_sec', 0.45):.2f}s")
+        if eff.get("speed") and abs(float(eff["speed"]) - 1.0) > 0.01:
+            tags.append(f"rychlost {float(eff['speed']):.2g}×")
+        if eff.get("ken_burns") and eff["ken_burns"] != "none":
+            tags.append(f"KenBurns:{eff['ken_burns']}")
+        if eff.get("color_preset") and eff["color_preset"] != "none":
+            tags.append(f"barvy:{eff['color_preset']}")
         note = f" · pozn.: {it['note']}" if it.get("note") else ""
+        tag_str = f" · [{'; '.join(tags)}]" if tags else ""
         lines.append(
-            f"{n:>2}. item_id={it['id']} · na ose {tc(pos)}–{tc(pos + it['length_sec'])} · media_id={it['media_id']}"
-            f" {it['filename']} · in {_secs(it['in_sec'])} → out {_secs(it['out_sec'])} ({it['length_sec']:.2f} s){note}"
+            f"{n:>2}. item_id={it['id']} · na ose {tc(start_s)}–{tc(end_s)} · media_id={it['media_id']}"
+            f" {it['filename']} · in {_secs(it['in_sec'])} → out {_secs(it['out_sec'])} ({it['length_sec']:.2f} s){tag_str}{note}"
         )
-        pos += float(it["length_sec"])
+        pos = end_s
     if not p["items"]:
         lines.append("(zatím prázdný — přidej záběry přes add_clips)")
+    ovs = p.get("overlays") or []
+    if ovs:
+        lines.append(f"Texty ({len(ovs)}):")
+        for ov in ovs[:20]:
+            lines.append(f"  text_id={ov['id']} · {tc(ov['start_sec'])}–{tc(ov['end_sec'])} · {ov.get('position')}/{ov.get('style')}: „{ov['text']}“")
+    vos = p.get("voiceovers") or []
+    if vos:
+        lines.append(f"Dabing ({len(vos)}):")
+        for vo in vos[:10]:
+            tr_n = len(vo.get("transcript") or [])
+            lines.append(f"  vo_id={vo['id']} · od {tc(vo.get('start_sec') or 0)} · {vo.get('name')} · délka {tc(vo.get('duration_sec') or 0)} · přepis: {tr_n} vět")
     mus = p.get("music")
     if mus:
         an = mus.get("analysis") or {}
@@ -574,10 +611,78 @@ class FindexMCP:
             p = c.json("PATCH", f"/api/projects/{int(a['project_id'])}", body={"name": str(a["name"])})["project"]
             return [_text(f"Projekt id={p['id']} se teď jmenuje „{p['name']}“.")]
 
+        EFFECTS_SCHEMA: Dict[str, Any] = {
+            "type": "object",
+            "description": "Efekty záběru: přechod, rychlost, ořez, Ken Burns, barvy, hlasitost a split-screen panely.",
+            "properties": {
+                "transition": {"type": "string", "enum": [
+                    "none", "fade", "fadeblack", "fadewhite", "dissolve", "wipeleft", "wiperight",
+                    "wipeup", "wipedown", "slideleft", "slideright", "smoothleft", "smoothright", "circleopen", "zoomin",
+                ], "description": "Přechod při vstupu do záběru (u 1. záběru rozsvícení z černé/bílé, u dalších xfade z předchozího)."},
+                "transition_sec": {"type": "number", "minimum": 0.1, "maximum": 2.0},
+                "speed": {"type": "number", "minimum": 0.25, "maximum": 4.0, "description": "Rychlost přehrávání (0.5 = slow-mo, 2.0 = 2× zrychlení)"},
+                "fit_mode": {"type": "string", "enum": ["auto", "cover", "blur_bg", "contain"]},
+                "crop_x": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Horizontální střed ořezu 0..1 (vynech = automaticky na obličej)"},
+                "crop_y": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "auto_face_crop": BOOL,
+                "zoom": {"type": "number", "minimum": 1.0, "maximum": 2.5},
+                "ken_burns": {"type": "string", "enum": ["none", "zoom_in", "zoom_out", "pan_left", "pan_right"]},
+                "color_preset": {"type": "string", "enum": ["none", "vivid", "cinematic", "bw", "warm", "cool"]},
+                "brightness": {"type": "number", "minimum": -0.5, "maximum": 0.5},
+                "contrast": {"type": "number", "minimum": 0.5, "maximum": 2.0},
+                "saturation": {"type": "number", "minimum": 0.0, "maximum": 2.5},
+                "volume": {"type": "number", "minimum": 0.0, "maximum": 2.0},
+                "muted": BOOL,
+                "panels": {
+                    "type": "array",
+                    "maxItems": 2,
+                    "description": "1 nebo 2 další záběry zobrazené VEDLE SEBE s hlavním (celkem 2× nebo 3× split-screen — ideální pro vertikální videa v landscape 16:9 videu!).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "media_id": INT, "in_sec": NUM, "out_sec": NUM, "speed": NUM,
+                            "crop_x": NUM, "crop_y": NUM, "zoom": NUM, "ken_burns": STR, "color_preset": STR,
+                            "volume": NUM, "muted": BOOL,
+                        },
+                        "required": ["media_id"],
+                    },
+                },
+            },
+        }
+
+        @self.tool(
+            "configure_project",
+            "Nastaví formát plátna a renderu projektu: aspect_ratio ('9:16' Reels 1080×1920, '16:9' landscape 1920×1080, "
+            "'1:1', '4:5', 'auto'), fps (25/30/60), fit_mode ('cover' ořez, 'blur_bg' rozmazané pozadí, 'contain'), "
+            "mezeru a pozadí split-screenu, sílu auto-duckingu hudby pod dabingem a styl/pozici Reels titulků.",
+            {
+                "project_id": INT,
+                "aspect_ratio": {"type": "string", "enum": ["auto", "9:16", "16:9", "1:1", "4:5"]},
+                "fps": {"type": "integer", "enum": [25, 30, 60]},
+                "fit_mode": {"type": "string", "enum": ["cover", "blur_bg", "contain"]},
+                "split_gap": {"type": "integer", "minimum": 0, "maximum": 64},
+                "split_bg": STR,
+                "music_ducking_db": {"type": "number", "minimum": -30, "maximum": 0, "description": "O kolik dB ztišit hudbu pod dabingem (výchozí -12)"},
+                "subtitle_style": {"type": "string", "enum": ["reels_bold", "karaoke", "classic", "minimal"]},
+                "subtitle_source": {"type": "string", "enum": ["auto", "voiceover", "clips", "both", "none"]},
+                "subtitle_position": {"type": "string", "enum": ["bottom", "center", "top"]},
+                "subtitle_color": STR,
+                "subtitle_highlight": STR,
+                "subtitle_size": {"type": "integer", "minimum": 24, "maximum": 120},
+            },
+            ["project_id"],
+        )
+        def configure_project(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            pid = int(a["project_id"])
+            body = {k: v for k, v in a.items() if k != "project_id"}
+            res = c.json("PATCH", f"/api/projects/{pid}/settings", body=body)
+            return [_text("Nastavení projektu upraveno.\n\n" + format_project(res["project"]))]
+
         @self.tool(
             "add_clips",
             "Přidá záběry do projektu (na konec, nebo na pozici insert_at). Každý záběr: media_id, in_sec, out_sec "
-            "(sekundy v souboru; vynech = celé video, fotka = 3 s), volitelně note. Vrací novou časovou osu.",
+            "(sekundy v souboru; vynech = celé video, fotka = 3 s), volitelně note, effects a panels "
+            "(1–2 další média vedle sebe pro 2×/3× split-screen — skvělé pro vertikální záběry v 16:9 videu). Vrací novou časovou osu.",
             {
                 "project_id": INT,
                 "clips": {
@@ -585,7 +690,14 @@ class FindexMCP:
                     "minItems": 1,
                     "items": {
                         "type": "object",
-                        "properties": {"media_id": INT, "in_sec": NUM, "out_sec": NUM, "note": STR},
+                        "properties": {
+                            "media_id": INT,
+                            "in_sec": NUM,
+                            "out_sec": NUM,
+                            "note": STR,
+                            "effects": EFFECTS_SCHEMA,
+                            "panels": EFFECTS_SCHEMA["properties"]["panels"],
+                        },
                         "required": ["media_id"],
                         "additionalProperties": False,
                     },
@@ -607,12 +719,129 @@ class FindexMCP:
             note = f"\n(Vynecháno: {clips_cz(skipped)} — neznámé media_id.)" if skipped else ""
             return [_text(f"Přidáno: {clips_cz(len(res.get('added') or []))}.{note}\n\n" + format_project(proj))]
 
-        @self.tool("update_clip", "Změní in/out (sekundy v souboru) nebo poznámku záběru v projektu.",
-                   {"item_id": INT, "in_sec": NUM, "out_sec": NUM, "note": STR}, ["item_id"])
+        @self.tool(
+            "update_clip",
+            "Změní in/out (sekundy v souboru), poznámku nebo efekty záběru (přechod, rychlost, ořez, Ken Burns, barvy, hlasitost, split-screen panels).",
+            {"item_id": INT, "in_sec": NUM, "out_sec": NUM, "note": STR, "effects": EFFECTS_SCHEMA},
+            ["item_id"],
+        )
         def update(a: Dict[str, Any]) -> List[Dict[str, Any]]:
-            body = {k: a[k] for k in ("in_sec", "out_sec", "note") if k in a}
+            body = {k: a[k] for k in ("in_sec", "out_sec", "note", "effects") if k in a}
             c.json("PATCH", f"/api/clip-items/{int(a['item_id'])}", body=body)
             return [_text(f"Záběr item_id={a['item_id']} upraven.")]
+
+        @self.tool(
+            "combine_split_clips",
+            "Spojí 2 nebo 3 existující záběry v projektu do JEDNOHO slotu vedle sebe (split-screen 2× nebo 3×). "
+            "Ideální, když děláš landscape (16:9) video a máš k dispozici dobré vertikální (na výšku) záběry.",
+            {"project_id": INT, "item_ids": {"type": "array", "items": INT, "minItems": 2, "maxItems": 3}},
+            ["project_id", "item_ids"],
+        )
+        def combine_split(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            res = c.json("POST", f"/api/projects/{int(a['project_id'])}/split-combine", body={"item_ids": a["item_ids"]})
+            return [_text(f"Spojeno do split-screenu item_id={res['item_id']}.\n\n" + format_project(res["project"]))]
+
+        @self.tool(
+            "unsplit_clip",
+            "Rozdělí split-screen záběr (2–3 vedle sebe) zpět na samostatné záběry za sebou.",
+            {"item_id": INT},
+            ["item_id"],
+        )
+        def unsplit(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            res = c.json("POST", f"/api/clip-items/{int(a['item_id'])}/unsplit")
+            return [_text("Split-screen rozdělen na samostatné záběry.\n\n" + format_project(res["project"]))]
+
+        @self.tool(
+            "add_text",
+            "Přidá textovou vrstvu / nadpis / popisek do videa na časové ose projektu.",
+            {
+                "project_id": INT,
+                "text": STR,
+                "start_sec": NUM,
+                "end_sec": NUM,
+                "position": {"type": "string", "enum": ["top", "center", "bottom", "lower_third"]},
+                "style": {"type": "string", "enum": ["title", "lower_third", "caption", "pill", "minimal"]},
+                "font_size": {"type": "integer", "minimum": 20, "maximum": 160},
+                "color": STR,
+                "bg_color": STR,
+                "bg_opacity": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            },
+            ["project_id", "text", "start_sec", "end_sec"],
+        )
+        def add_text(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            pid = int(a["project_id"])
+            body = {k: v for k, v in a.items() if k != "project_id"}
+            res = c.json("POST", f"/api/projects/{pid}/overlays", body=body)
+            return [_text(f"Text přidán (text_id={res['overlay']['id']}).\n\n" + format_project(res["project"]))]
+
+        @self.tool(
+            "update_text",
+            "Upraví existující textovou vrstvu (text, časy, pozici, styl, barvy).",
+            {
+                "project_id": INT, "text_id": STR, "text": STR, "start_sec": NUM, "end_sec": NUM,
+                "position": {"type": "string", "enum": ["top", "center", "bottom", "lower_third"]},
+                "style": {"type": "string", "enum": ["title", "lower_third", "caption", "pill", "minimal"]},
+                "font_size": INT, "color": STR, "bg_color": STR, "bg_opacity": NUM,
+            },
+            ["project_id", "text_id"],
+        )
+        def update_text(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            pid = int(a["project_id"])
+            tid = str(a["text_id"])
+            body = {k: v for k, v in a.items() if k not in ("project_id", "text_id")}
+            res = c.json("PATCH", f"/api/projects/{pid}/overlays/{tid}", body=body)
+            return [_text(f"Text {tid} upraven.\n\n" + format_project(res["project"]))]
+
+        @self.tool("remove_text", "Odebere textovou vrstvu z projektu.", {"project_id": INT, "text_id": STR}, ["project_id", "text_id"])
+        def remove_text(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            res = c.json("DELETE", f"/api/projects/{int(a['project_id'])}/overlays/{a['text_id']}")
+            return [_text(f"Text {a['text_id']} odebrán.\n\n" + format_project(res["project"]))]
+
+        @self.tool(
+            "add_voiceover",
+            "Připojí nadabovanou zvukovou stopu (voiceover) na časovou osu projektu. Automaticky zjistí délku, "
+            "přepíše řeč Whisperem (vrátí přesné časy vět pro sladění záběrů a titulky) a při renderu ztiší hudbu pod hlasem (auto-ducking).",
+            {
+                "project_id": INT,
+                "path": {"type": "string", "description": "Cesta k audio souboru dabingu (wav, mp3, m4a…) na počítači"},
+                "start_sec": {"type": "number", "description": "Od které sekundy časové osy dabing začíná (výchozí 0)"},
+                "in_sec": NUM,
+                "out_sec": NUM,
+                "volume": {"type": "number", "minimum": 0.0, "maximum": 2.5},
+                "transcribe": {"type": "boolean", "description": "Automaticky přepsat dabing Whisperem (výchozí true)"},
+            },
+            ["project_id", "path"],
+        )
+        def add_voiceover(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            pid = int(a["project_id"])
+            body = {k: v for k, v in a.items() if k != "project_id"}
+            res = c.json("POST", f"/api/projects/{pid}/voiceovers", body=body, timeout=600)
+            vo = res["voiceover"]
+            lines = [f"Dabing připojen: vo_id={vo['id']} · {vo['name']} · délka {tc(vo.get('duration_sec') or 0)} · od {tc(vo.get('start_sec') or 0)}"]
+            if vo.get("transcript"):
+                lines.append("Přepis dabingu (časy v souboru):")
+                for seg in vo["transcript"][:40]:
+                    lines.append(f"  {tc(seg['start'])}–{tc(seg['end'])}: {seg['text']}")
+            lines.append("\n" + format_project(res["project"]))
+            return [_text("\n".join(lines))]
+
+        @self.tool(
+            "update_voiceover",
+            "Upraví časování (start_sec, in_sec, out_sec) nebo hlasitost dabingu.",
+            {"project_id": INT, "vo_id": STR, "start_sec": NUM, "in_sec": NUM, "out_sec": NUM, "volume": NUM},
+            ["project_id", "vo_id"],
+        )
+        def update_voiceover(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            pid = int(a["project_id"])
+            vid = str(a["vo_id"])
+            body = {k: v for k, v in a.items() if k not in ("project_id", "vo_id")}
+            res = c.json("PATCH", f"/api/projects/{pid}/voiceovers/{vid}", body=body)
+            return [_text(f"Dabing {vid} upraven.\n\n" + format_project(res["project"]))]
+
+        @self.tool("remove_voiceover", "Odebere dabing z projektu.", {"project_id": INT, "vo_id": STR}, ["project_id", "vo_id"])
+        def remove_voiceover(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            res = c.json("DELETE", f"/api/projects/{int(a['project_id'])}/voiceovers/{a['vo_id']}")
+            return [_text(f"Dabing {a['vo_id']} odebrán.\n\n" + format_project(res["project"]))]
 
         @self.tool("remove_clip", "Odebere záběr z projektu (originál na disku zůstává).", {"item_id": INT}, ["item_id"])
         def remove(a: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -627,7 +856,7 @@ class FindexMCP:
 
         @self.tool(
             "view_project",
-            "Storyboard celého střihu: každý řádek = jeden záběr, snímky ze začátku/středu/konce (přesně podle in/out) "
+            "Storyboard celého střihu: každý řádek = jeden záběr, snímky ze začátku/středu/konce (včetně 2–3× split-screenu vedle sebe) "
             "+ časová osa. Použij po každé větší úpravě, ať vidíš, jak střih vypadá a jestli na sebe záběry navazují.",
             {
                 "project_id": INT,
@@ -647,23 +876,71 @@ class FindexMCP:
 
         @self.tool(
             "render_preview",
-            "Vyrenderuje náhledové MP4 celého střihu v nízkém rozlišení (záběry za sebou se zvukem) pro uživatele. "
-            "Vrátí cestu k souboru a odkaz do prohlížeče. Může trvat desítky sekund.",
+            "Vyrenderuje rychlé náhledové MP4 celého střihu v nízkém rozlišení (včetně přechodů, split-screenu, textů, hudby a dabingu). "
+            "Vrátí cestu k souboru a odkaz do prohlížeče.",
             {"project_id": INT, "height": {"type": "integer", "minimum": 144, "maximum": 1080, "description": "Výška v px (výchozí 360)"},
-             "subtitles": {"type": "boolean", "description": "Titulky z přepisu řeči (výchozí false)"},
-             "music": {"type": "boolean", "description": "Přimíchat hudbu projektu (výchozí true)"}},
+             "subtitles": {"type": "boolean", "description": "Titulky z dabingu / přepisu řeči (výchozí false)"},
+             "music": {"type": "boolean", "description": "Přimíchat hudbu projektu (výchozí true)"},
+             "voiceover": {"type": "boolean", "description": "Přimíchat dabing (výchozí true)"},
+             "overlays": {"type": "boolean", "description": "Vykreslit textové vrstvy (výchozí true)"}},
             ["project_id"],
         )
         def preview(a: Dict[str, Any]) -> List[Dict[str, Any]]:
             pid = int(a["project_id"])
             res = c.json("POST", f"/api/projects/{pid}/preview", {
-                "height": int(a.get("height") or 360), "subtitles": bool(a.get("subtitles", False)),
-                "music": bool(a.get("music", True)), "wait": True}, timeout=3600)
+                "height": int(a.get("height") or 360),
+                "subtitles": bool(a.get("subtitles", False)),
+                "music": bool(a.get("music", True)),
+                "voiceover": bool(a.get("voiceover", True)),
+                "overlays": bool(a.get("overlays", True)),
+                "wait": True,
+            }, timeout=3600)
             lines = [f"Náhled hotový: {res['path']}",
                      f"Přehrát v prohlížeči: {c.base_url}{res['url']}",
-                     f"{clips_cz(res['clips'])} · {tc(res['duration_sec'])} · {res['width']}×{res['height']}"
+                     f"{clips_cz(res['clips'])} · {tc(res['duration_sec'])} · {res['width']}×{res['height']} · {res.get('encoder', '')}"
                      + (f" · hudba {res['music']}" if res.get("music") else "")
+                     + (f" · dabing ({res['voiceovers']})" if res.get("voiceovers") else "")
                      + (f" · titulky ({res['subtitles']})" if res.get("subtitles") else "")]
+            if res.get("skipped"):
+                lines.append("Vynecháno: " + "; ".join(res["skipped"]))
+            return [_text("\n".join(lines))]
+
+        @self.tool(
+            "render_video",
+            "Vyrenderuje FINÁLNÍ video MP4 v plné kvalitě (1080×1920 Reels / 1920×1080 landscape, 30/60 fps, GPU NVENC / multi-core CPU) "
+            "včetně přechodů, efektů, 2–3× split-screenu, textových vrstev, dynamických Reels titulků a dabingu s auto-duckingem hudby.",
+            {
+                "project_id": INT,
+                "height": {"type": "integer", "minimum": 144, "maximum": 2160, "description": "Volitelná výška (vynech = plné 1080p podle formátu projektu)"},
+                "subtitles": {"type": "boolean", "description": "Vypálit Reels titulky z dabingu/řeči (výchozí true)"},
+                "music": {"type": "boolean", "description": "Přimíchat hudbu (výchozí true)"},
+                "voiceover": {"type": "boolean", "description": "Přimíchat dabing + auto-ducking (výchozí true)"},
+                "overlays": {"type": "boolean", "description": "Vykreslit textové vrstvy (výchozí true)"},
+            },
+            ["project_id"],
+        )
+        def render_final(a: Dict[str, Any]) -> List[Dict[str, Any]]:
+            pid = int(a["project_id"])
+            params: Dict[str, Any] = {
+                "subtitles": bool(a.get("subtitles", True)),
+                "music": bool(a.get("music", True)),
+                "voiceover": bool(a.get("voiceover", True)),
+                "overlays": bool(a.get("overlays", True)),
+                "wait": True,
+            }
+            if a.get("height") is not None:
+                params["height"] = int(a["height"])
+            res = c.json("POST", f"/api/projects/{pid}/render", params, timeout=3600)
+            lines = [
+                f"Finální video hotové: {res['path']}",
+                f"Přehrát / stáhnout v prohlížeči: {c.base_url}{res['url']}",
+                f"{clips_cz(res['clips'])} · {tc(res['duration_sec'])} · {res['width']}×{res['height']} @ {res.get('fps', 30)} fps · {res.get('encoder', '')}"
+                + (f" · split-screen: {res['split_clips']}" if res.get("split_clips") else "")
+                + (f" · hudba {res['music']}" if res.get("music") else "")
+                + (f" · dabing ({res['voiceovers']})" + (" + auto-ducking" if res.get("ducking") else "") if res.get("voiceovers") else "")
+                + (f" · texty: {res['overlays']}" if res.get("overlays") else "")
+                + (f" · titulky: {res['subtitles']}" if res.get("subtitles") else ""),
+            ]
             if res.get("skipped"):
                 lines.append("Vynecháno: " + "; ".join(res["skipped"]))
             return [_text("\n".join(lines))]

@@ -5540,14 +5540,32 @@
 
     const ul = $("#edit-list");
     ul.innerHTML = "";
+    if (!edit.selectedSplitIds) edit.selectedSplitIds = new Set();
+    const validIds = new Set(items.map((x) => x.id));
+    for (const sid of [...edit.selectedSplitIds]) if (!validIds.has(sid)) edit.selectedSplitIds.delete(sid);
+    if (edit.selectedItemId && !validIds.has(edit.selectedItemId)) edit.selectedItemId = null;
+
     items.forEach((it, idx) => {
       const li = document.createElement("li");
-      li.className = `edit-item${idx === edit.playIdx ? " playing" : ""}`;
+      const eff = it.effects || {};
+      const panels = eff.panels || [];
+      li.className = `edit-item${idx === edit.playIdx ? " playing" : ""}${it.id === edit.selectedItemId ? " selected" : ""}`;
       li.draggable = true;
       li.dataset.id = String(it.id);
       const isVideo = it.media_type === "video";
       const online = sourceConnected(it.source_id);
+      const chips = [];
+      if (panels.length) chips.push(`<span class="edit-chip split">${panels.length + 1}× vedle sebe</span>`);
+      if (eff.transition && eff.transition !== "none") chips.push(`<span class="edit-chip tr">↔ ${escHtml(eff.transition)} ${Number(eff.transition_sec || 0.45).toFixed(2)}s</span>`);
+      if (eff.speed && Math.abs(Number(eff.speed) - 1) > 0.01) chips.push(`<span class="edit-chip">${Number(eff.speed)}×</span>`);
+      if (eff.ken_burns && eff.ken_burns !== "none") chips.push(`<span class="edit-chip">Ken Burns</span>`);
+      if (eff.color_preset && eff.color_preset !== "none") chips.push(`<span class="edit-chip">${escHtml(eff.color_preset)}</span>`);
+      if (eff.muted) chips.push(`<span class="edit-chip">ztlumeno</span>`);
+      const splitSub = panels.length
+        ? `<div class="muted-xs">+ ${panels.map((x) => escHtml(x.filename || `#${x.media_id}`)).join(" + ")}</div>`
+        : "";
       li.innerHTML = `
+        <input type="checkbox" class="edit-check" title="Vybrat pro spojení 2–3 záběrů vedle sebe" ${edit.selectedSplitIds.has(it.id) ? "checked" : ""} />
         <span class="edit-num">${idx + 1}</span>
         <button type="button" class="edit-thumb" title="Přehrát tento záběr">
           ${it.thumb_rel_path ? `<img src="${thumbUrl(it.thumb_rel_path)}" alt="" loading="lazy" />` : icon(isVideo ? "film" : "gallery")}
@@ -5555,22 +5573,39 @@
         </button>
         <div class="edit-info">
           <div class="edit-name" title="${escHtml((it.source_alias ? it.source_alias + " / " : "") + it.rel_path)}">${escHtml(it.filename)}${online ? "" : ' <span class="edit-offline">disk odpojen</span>'}</div>
+          ${splitSub}
           <div class="edit-times">
             ${isVideo ? `<label>Od <input class="input-xs tc-in" value="${fmtTc(it.in_sec, true)}" aria-label="Začátek" /></label>
             <label>Do <input class="input-xs tc-out" value="${fmtTc(it.out_sec, true)}" aria-label="Konec" /></label>` :
-              `<label>Fotka na <input class="input-xs tc-out" value="${String(it.length_sec).replace(".", ",")}" aria-label="Délka fotky v sekundách" /> s</label>`}
+              `<label>Fotka na <input class="input-xs tc-out" value="${String(it.out_sec).replace(".", ",")}" aria-label="Délka fotky v sekundách" /> s</label>`}
             <span class="edit-len">${fmtLen(it.length_sec)}</span>
             ${editBeatMark(idx)}
           </div>
+          ${chips.length ? `<div class="edit-badges">${chips.join("")}</div>` : ""}
           <input class="input-xs edit-note" value="${escHtml(it.note || "")}" placeholder="Poznámka (např. úvod, detail motoru…)" maxlength="200" aria-label="Poznámka" />
         </div>
         <div class="edit-actions">
+          <button type="button" class="icon-btn btn-xs" data-act="fx" title="Efekty, přechod, rychlost a split-screen">${icon("sliders")}</button>
           <button type="button" class="icon-btn btn-xs" data-act="up" title="Posunout výš" ${idx === 0 ? "disabled" : ""}>${icon("up")}</button>
           <button type="button" class="icon-btn btn-xs" data-act="down" title="Posunout níž" ${idx === items.length - 1 ? "disabled" : ""}>${icon("down")}</button>
           <button type="button" class="icon-btn btn-xs" data-act="open" title="Otevřít v přehrávači a doladit začátek/konec">${icon("in")}</button>
           <button type="button" class="icon-btn btn-xs danger" data-act="remove" title="Odebrat ze střihu">${icon("x")}</button>
         </div>`;
-      li.querySelector(".edit-thumb").onclick = () => playEditItem(idx, false);
+      li.querySelector(".edit-check").addEventListener("change", (e) => {
+        if (e.target.checked) edit.selectedSplitIds.add(it.id);
+        else edit.selectedSplitIds.delete(it.id);
+        updateSplitCombineBtn();
+      });
+      li.querySelector(".edit-thumb").onclick = () => {
+        edit.selectedItemId = it.id;
+        playEditItem(idx, false);
+        renderPhase3Edit(edit.project);
+      };
+      li.querySelector('[data-act="fx"]').onclick = () => {
+        edit.selectedItemId = edit.selectedItemId === it.id ? null : it.id;
+        renderEdit();
+        if (edit.selectedItemId) $("#edit-inspector")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      };
       const save = async (changes) => {
         try {
           await apiJson(`/api/clip-items/${it.id}`, { method: "PATCH", body: JSON.stringify(changes) });
@@ -5630,6 +5665,7 @@
       });
       ul.appendChild(li);
     });
+    renderPhase3Edit(p);
     updateEditBadge();
   }
 
@@ -5658,13 +5694,51 @@
     reorderEdit(ids);
   }
 
-  // --- Přehrávač sestřihu (záběry za sebou jako hrubý střih) ---
+  // --- Přehrávač sestřihu (záběry za sebou jako hrubý střih, včetně 2–3× split-screenu a textů) ---
+
+  function cssFilterForEffects(eff) {
+    if (!eff) return "";
+    const parts = [];
+    const preset = eff.color_preset || "none";
+    let br = 1 + Number(eff.brightness || 0);
+    let ct = Number(eff.contrast != null ? eff.contrast : 1);
+    let sat = Number(eff.saturation != null ? eff.saturation : 1);
+    if (preset === "vivid") { ct *= 1.1; sat *= 1.25; br *= 1.03; }
+    else if (preset === "cinematic") { ct *= 1.14; sat *= 0.88; br *= 0.97; }
+    else if (preset === "bw") { sat = 0; ct *= 1.15; }
+    else if (preset === "warm") { parts.push("sepia(0.18)"); }
+    else if (preset === "cool") { parts.push("hue-rotate(12deg)"); }
+    if (Math.abs(br - 1) > 0.01) parts.push(`brightness(${br.toFixed(2)})`);
+    if (Math.abs(ct - 1) > 0.01) parts.push(`contrast(${ct.toFixed(2)})`);
+    if (Math.abs(sat - 1) > 0.01) parts.push(`saturate(${sat.toFixed(2)})`);
+    return parts.join(" ");
+  }
+
+  function updateLiveOverlayForTime(tlSec) {
+    const box = $("#edit-live-overlay");
+    if (!box) return;
+    const ovs = (edit.project && edit.project.overlays) || [];
+    const hit = ovs.find((o) => tlSec >= Number(o.start_sec) && tlSec <= Number(o.end_sec));
+    if (!hit) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.className = `edit-live-overlay pos-${hit.position || "center"}`;
+    box.textContent = hit.text;
+    box.style.color = hit.color || "#FFFFFF";
+    const bgOn = ["pill", "lower_third", "caption"].includes(hit.style || "title");
+    box.style.background = bgOn ? "rgba(0,0,0,0.58)" : "transparent";
+  }
 
   function stopEditPlayback() {
     edit.playAll = false;
     clearTimeout(edit.stillTimer);
     const v = $("#edit-player");
     if (v) v.pause();
+    const split = $("#edit-split-stage");
+    if (split) {
+      split.querySelectorAll("video").forEach((sv) => sv.pause());
+    }
     $("#edit-play-all").innerHTML = `${icon("play")}Přehrát celý sestřih`;
   }
 
@@ -5674,6 +5748,7 @@
       stopEditPlayback();
       edit.playIdx = -1;
       $("#edit-now-playing").textContent = "Konec sestřihu.";
+      updateLiveOverlayForTime(-1);
       renderEdit();
       return;
     }
@@ -5681,28 +5756,81 @@
     edit.playIdx = idx;
     clearTimeout(edit.stillTimer);
     const it = items[idx];
+    const eff = it.effects || {};
+    const panels = eff.panels || [];
     const v = $("#edit-player");
     const still = $("#edit-player-still");
+    const split = $("#edit-split-stage");
     $$("#edit-list .edit-item").forEach((el, i) => el.classList.toggle("playing", i === idx));
-    $("#edit-now-playing").textContent = `${idx + 1}/${items.length} · ${it.filename}${it.media_type === "video" ? ` · ${fmtTc(it.in_sec, true)} – ${fmtTc(it.out_sec, true)}` : ""}`;
+    $$(".tl-block.clip").forEach((el, i) => el.classList.toggle("playing", i === idx));
+    $("#edit-now-playing").textContent =
+      `${idx + 1}/${items.length} · ${panels.length ? `[${panels.length + 1}× vedle sebe] ` : ""}${it.filename}` +
+      `${it.media_type === "video" ? ` · ${fmtTc(it.in_sec, true)} – ${fmtTc(it.out_sec, true)}` : ""}`;
     if (all) $("#edit-play-all").innerHTML = `${icon("stop")}Zastavit`;
+
+    const tlStart = Number(it.start_sec || 0);
+    updateLiveOverlayForTime(tlStart + Math.min(0.2, it.length_sec / 2));
+
+    // Split-screen živý náhled (2 nebo 3 vedle sebe synchronně)
+    if (panels.length && split) {
+      v.pause();
+      v.classList.add("hidden");
+      still.classList.add("hidden");
+      split.classList.remove("hidden");
+      const allSpecs = [it, ...panels.slice(0, 2)];
+      split.innerHTML = allSpecs.map((sp, k) => {
+        const src = `/api/media/${sp.media_id}/original`;
+        const tag = `<span class="edit-split-tag">${k + 1}. ${escHtml(sp.filename || `#${sp.media_id}`)}</span>`;
+        if (sp.media_type !== "video") return `<div class="edit-split-cell"><img src="${src}" alt="" />${tag}</div>`;
+        return `<div class="edit-split-cell"><video src="${src}" ${k > 0 || eff.muted ? "muted" : ""} playsinline preload="metadata"></video>${tag}</div>`;
+      }).join("");
+      split.querySelectorAll("video").forEach((sv, k) => {
+        const sp = allSpecs[k];
+        sv.playbackRate = Number((k === 0 ? eff.speed : sp.speed) || 1);
+        sv.style.filter = cssFilterForEffects(k === 0 ? eff : sp);
+        sv.addEventListener("loadedmetadata", () => {
+          sv.currentTime = Number(sp.in_sec || 0);
+          sv.play().catch(() => {});
+        }, { once: true });
+      });
+      edit.current = it;
+      edit.stillTimer = setTimeout(() => {
+        split.querySelectorAll("video").forEach((sv) => sv.pause());
+        if (edit.playAll) playEditItem(idx + 1, true);
+      }, Math.max(250, it.length_sec * 1000));
+      return;
+    }
+
+    if (split) {
+      split.querySelectorAll("video").forEach((sv) => sv.pause());
+      split.classList.add("hidden");
+      split.innerHTML = "";
+    }
+
     if (!sourceConnected(it.source_id)) {
       showToast(`${it.filename}: disk je odpojený — přeskakuji`, "err");
       edit.stillTimer = setTimeout(() => (edit.playAll ? playEditItem(idx + 1, true) : null), 600);
       return;
     }
+    const flt = cssFilterForEffects(eff);
     if (it.media_type !== "video") {
       v.pause();
       v.classList.add("hidden");
       still.classList.remove("hidden");
+      still.style.filter = flt;
       still.src = `/api/media/${it.media_id}/original`;
       edit.stillTimer = setTimeout(() => (edit.playAll ? playEditItem(idx + 1, true) : null), it.length_sec * 1000);
       return;
     }
     still.classList.add("hidden");
     v.classList.remove("hidden");
+    v.style.filter = flt;
+    v.playbackRate = Number(eff.speed || 1);
+    v.muted = Boolean(eff.muted);
+    v.volume = Math.min(1, Math.max(0, Number(eff.volume != null ? eff.volume : 1)));
     const src = `/api/media/${it.media_id}/original`;
     const start = () => {
+      v.playbackRate = Number(eff.speed || 1);
       v.currentTime = it.in_sec;
       v.play().catch(() => {});
     };
@@ -5718,6 +5846,9 @@
     const v = $("#edit-player");
     const it = edit.current;
     if (!it || edit.playIdx < 0) return;
+    const speed = Number((it.effects && it.effects.speed) || 1);
+    const tlSec = Number(it.start_sec || 0) + Math.max(0, v.currentTime - it.in_sec) / Math.max(0.25, speed);
+    updateLiveOverlayForTime(tlSec);
     if (v.currentTime >= it.out_sec - 0.04) {
       if (edit.playAll) playEditItem(edit.playIdx + 1, true);
       else {
@@ -7550,10 +7681,597 @@
     apiJson("/api/import/status").then((st) => { if (st.running) { phoneUi.status = st; pollPhone(); } }).catch(() => {});
   }
 
+  // --- AI / MCP připojení přímo z GUI (ekvivalent mcp_pripojit.bat) ---
+
+  function renderMcpStatus(st) {
+    if (!st) return;
+    const setCard = (stId, dtId, ok, warn, label, detail) => {
+      const b = $(stId);
+      b.className = `mcp-badge ${ok ? "ok" : warn ? "warn" : ""}`;
+      b.textContent = label;
+      $(dtId).textContent = detail || "";
+    };
+    const cc = st.claude_code || {};
+    setCard("#mcp-st-claude", "#mcp-dt-claude", cc.configured, cc.available && !cc.configured,
+      cc.configured ? "Připojeno" : cc.available ? "Připraveno" : "Nenalezeno", cc.detail);
+    const ag = st.antigravity || {};
+    setCard("#mcp-st-ag", "#mcp-dt-ag", ag.configured && ag.matches_current, ag.configured || ag.dir_exists,
+      ag.configured ? (ag.matches_current ? "Připojeno" : "Jiná cesta") : ag.dir_exists ? "Nepřipojeno" : "Nenalezeno",
+      ag.detail + (ag.config_path ? ` (${ag.config_path})` : ""));
+    const cd = st.claude_desktop || {};
+    setCard("#mcp-st-desktop", "#mcp-dt-desktop", cd.configured && cd.matches_current, cd.configured || cd.dir_exists,
+      cd.configured ? (cd.matches_current ? "Připojeno" : "Jiná cesta") : cd.dir_exists ? "Nepřipojeno" : "Nenalezeno",
+      cd.detail);
+    $("#mcp-snippet").textContent = st.config_snippet || "";
+    $("#mcp-claude-cmd").textContent = st.claude_manual_cmd || "";
+  }
+
+  async function loadMcpStatus() {
+    try {
+      const st = await apiJson("/api/mcp/status");
+      renderMcpStatus(st);
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  function openMcpModal() {
+    $("#mcp-modal").classList.remove("hidden");
+    $("#mcp-results").classList.add("hidden");
+    loadMcpStatus();
+  }
+
+  function closeMcpModal() {
+    $("#mcp-modal").classList.add("hidden");
+  }
+
+  async function runMcpSetup(btn) {
+    await withBusy(btn, async () => {
+      try {
+        const force = $("#mcp-force-create").checked;
+        const res = await apiJson("/api/mcp/setup", {
+          method: "POST",
+          body: JSON.stringify({ force_create: force }),
+        });
+        renderMcpStatus(res.status);
+        const box = $("#mcp-results");
+        box.innerHTML = (res.results || []).map((r) =>
+          `<div class="mcp-res-row ${escHtml(r.status)}"><strong>${escHtml(r.label)}:</strong><span>${escHtml(r.message)}</span></div>`
+        ).join("");
+        box.classList.remove("hidden");
+        showToast(res.ok ? "MCP server připojen k nalezeným AI agentům." : "Žádná cílová složka nebyla nalezena — použijte ruční JSON níže.");
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+  }
+
+  function bindMcpEvents() {
+    $("#btn-open-mcp")?.addEventListener("click", openMcpModal);
+    $("#mcp-modal-close")?.addEventListener("click", closeMcpModal);
+    $("#mcp-modal")?.addEventListener("click", (e) => { if (e.target === $("#mcp-modal")) closeMcpModal(); });
+    $("#mcp-refresh-status")?.addEventListener("click", loadMcpStatus);
+    $("#mcp-run-setup")?.addEventListener("click", (e) => runMcpSetup(e.currentTarget));
+    $("#mcp-copy-json")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText($("#mcp-snippet").textContent || "");
+        showToast("JSON konfigurace zkopírována do schránky.");
+      } catch (_) {
+        showToast("Zkopírujte prosím text ručně.", "err");
+      }
+    });
+    $("#mcp-copy-cmd")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText($("#mcp-claude-cmd").textContent || "");
+        showToast("Příkaz pro Claude Code zkopírován.");
+      } catch (_) {
+        showToast("Zkopírujte prosím příkaz ručně.", "err");
+      }
+    });
+  }
+
+  // --- Fáze 1–3: Formát plátna, vizuální časová osa, inspektor efektů/split-screenu, dabing, texty a finální render ---
+
+  const renderUi = { timer: null, last: null };
+
+  function updateSplitCombineBtn() {
+    const n = edit.selectedSplitIds ? edit.selectedSplitIds.size : 0;
+    const btn = $("#edit-combine-split");
+    if (!btn) return;
+    btn.disabled = n < 2 || n > 3;
+    $("#edit-combine-label").textContent = n >= 2 && n <= 3
+      ? `Spojit ${n} vybrané záběry vedle sebe (${n}×)`
+      : "Spojit 2–3 vybrané vedle sebe";
+  }
+
+  function applyStageAspect(p) {
+    const stage = $("#edit-stage");
+    if (!stage) return;
+    const st = (p && p.settings) || {};
+    stage.classList.remove("ar-9-16", "ar-16-9", "ar-1-1", "ar-4-5", "fit-cover");
+    const ar = st.aspect_ratio || "auto";
+    if (ar !== "auto") stage.classList.add("ar-" + ar.replace(":", "-"));
+    if ((st.fit_mode || "cover") === "cover") stage.classList.add("fit-cover");
+  }
+
+  function renderPhase3Edit(p) {
+    const hasProj = Boolean(p);
+    const hasItems = Boolean(p && p.items && p.items.length);
+    $("#edit-format-bar")?.classList.toggle("hidden", !hasProj);
+    $("#edit-timeline")?.classList.toggle("hidden", !hasItems);
+    $("#edit-split-bar")?.classList.toggle("hidden", !(p && p.items && p.items.length >= 2));
+    $("#edit-voiceover")?.classList.toggle("hidden", !hasProj);
+    $("#edit-overlays")?.classList.toggle("hidden", !hasProj);
+    if ($("#edit-render-start")) {
+      $("#edit-render-start").disabled = !hasItems || Boolean(renderUi.last && renderUi.last.running);
+    }
+    applyStageAspect(p);
+    updateSplitCombineBtn();
+    if (!p) {
+      $("#edit-inspector")?.classList.add("hidden");
+      return;
+    }
+    const st = p.settings || {};
+    const focus = document.activeElement;
+    if (focus !== $("#edit-set-aspect")) $("#edit-set-aspect").value = st.aspect_ratio || "auto";
+    if (focus !== $("#edit-set-fps")) $("#edit-set-fps").value = String(st.fps || 30);
+    if (focus !== $("#edit-set-fit")) $("#edit-set-fit").value = st.fit_mode || "cover";
+    if (focus !== $("#edit-set-sub-style")) $("#edit-set-sub-style").value = st.subtitle_style || "reels_bold";
+    if (focus !== $("#edit-set-sub-src")) $("#edit-set-sub-src").value = st.subtitle_source || "auto";
+    const duckVal = st.music_ducking_db != null ? Number(st.music_ducking_db) : -12;
+    if (focus !== $("#edit-duck-db")) $("#edit-duck-db").value = String(duckVal);
+    $("#edit-duck-val").textContent = String(duckVal);
+
+    renderTimeline(p);
+    renderInspector(p);
+    renderOverlaysPanel(p);
+    renderVoiceoversPanel(p);
+  }
+
+  function renderTimeline(p) {
+    const tracks = $("#tl-tracks");
+    if (!tracks) return;
+    const total = Math.max(0.1, Number(p.total_sec) || 0.1);
+    $("#tl-total-label").textContent = `Celkem ${fmtLen(p.total_sec)} · ${(p.settings || {}).aspect_ratio || "auto"} · ${(p.settings || {}).fps || 30} fps`;
+    const pct = (sec) => Math.max(0, Math.min(100, (Number(sec) / total) * 100));
+
+    // 1. Video stopa
+    let videoHtml = "";
+    (p.items || []).forEach((it, idx) => {
+      const s = Number(it.start_sec != null ? it.start_sec : 0);
+      const len = Math.max(0.1, Number(it.length_sec || 0));
+      const left = pct(s);
+      const width = Math.max(1.5, Math.min(100 - left, (len / total) * 100));
+      const eff = it.effects || {};
+      const panels = eff.panels || [];
+      const isSplit = panels.length > 0;
+      const cls = `tl-block clip${isSplit ? " split" : ""}${it.id === edit.selectedItemId ? " selected" : ""}${idx === edit.playIdx ? " playing" : ""}`;
+      const label = `${idx + 1}. ${isSplit ? `[${panels.length + 1}×] ` : ""}${it.filename}`;
+      videoHtml += `<button type="button" class="${cls}" data-clip-id="${it.id}" data-clip-idx="${idx}" style="left:${left}%;width:${width}%" title="${escHtml(label)} (${fmtLen(len)})">${escHtml(label)}</button>`;
+      if (idx > 0 && eff.transition && eff.transition !== "none") {
+        videoHtml += `<span class="tl-tr-dot" style="left:${left}%" title="Přechod: ${escHtml(eff.transition)} (${eff.transition_sec}s)"></span>`;
+      }
+    });
+
+    // 2. Texty stopa
+    const ovs = p.overlays || [];
+    let textHtml = ovs.map((ov) => {
+      const left = pct(ov.start_sec);
+      const width = Math.max(2, Math.min(100 - left, ((Number(ov.end_sec) - Number(ov.start_sec)) / total) * 100));
+      return `<div class="tl-block text" style="left:${left}%;width:${width}%" title="${escHtml(ov.text)} (${fmtTc(ov.start_sec)}–${fmtTc(ov.end_sec)})">${escHtml(ov.text)}</div>`;
+    }).join("");
+
+    // 3. Dabing stopa
+    const vos = p.voiceovers || [];
+    let voHtml = vos.map((vo) => {
+      const voDur = Math.max(0.5, (Number(vo.out_sec || vo.duration_sec || 3) - Number(vo.in_sec || 0)));
+      const left = pct(vo.start_sec || 0);
+      const width = Math.max(2, Math.min(100 - left, (voDur / total) * 100));
+      return `<div class="tl-block vo" style="left:${left}%;width:${width}%" title="${escHtml(vo.name)}">${escHtml(vo.name)}</div>`;
+    }).join("");
+
+    // 4. Hudba stopa (pokud je)
+    let musRow = "";
+    if (p.music && p.music.analysis) {
+      const off = Number(p.music.offset_sec || 0);
+      const beats = (p.music.analysis.beats || []).map((b) => b - off).filter((b) => b >= 0 && b <= total);
+      const bars = new Set((p.music.analysis.bars || []).map((b) => Math.round((b - off) * 100)));
+      const ticks = beats.map((b) => `<i class="${bars.has(Math.round(b * 100)) ? "bar" : ""}" style="left:${pct(b)}%"></i>`).join("");
+      musRow = `<div class="tl-row"><span class="tl-label">Hudba</span><div class="tl-lane sm edit-beats">${ticks}</div></div>`;
+    }
+
+    tracks.innerHTML =
+      `<div class="tl-row"><span class="tl-label">Video</span><div class="tl-lane">${videoHtml}</div></div>` +
+      (ovs.length ? `<div class="tl-row"><span class="tl-label">Texty</span><div class="tl-lane sm">${textHtml}</div></div>` : "") +
+      (vos.length ? `<div class="tl-row"><span class="tl-label">Dabing</span><div class="tl-lane sm">${voHtml}</div></div>` : "") +
+      musRow;
+
+    tracks.querySelectorAll(".tl-block.clip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cid = Number(btn.dataset.clipId);
+        const idx = Number(btn.dataset.clipIdx);
+        edit.selectedItemId = cid;
+        playEditItem(idx, false);
+        renderEdit();
+      });
+    });
+  }
+
+  function renderInspector(p) {
+    const box = $("#edit-inspector");
+    if (!box) return;
+    const it = (p.items || []).find((x) => x.id === edit.selectedItemId);
+    box.classList.toggle("hidden", !it);
+    if (!it) return;
+    const eff = it.effects || {};
+    const panels = eff.panels || [];
+    $("#insp-title").textContent = it.filename;
+    $("#insp-sub").textContent = `${fmtLen(it.length_sec)} · ${it.width || "?"}×${it.height || "?"}${panels.length ? ` · ${panels.length + 1}× vedle sebe` : ""}`;
+    $("#insp-transition").value = eff.transition || "none";
+    $("#insp-transition-sec").value = String(eff.transition_sec != null ? eff.transition_sec : 0.45);
+    $("#insp-speed").value = String(eff.speed != null ? eff.speed : 1);
+    $("#insp-fit").value = eff.fit_mode || "auto";
+    $("#insp-zoom").value = String(eff.zoom != null ? eff.zoom : 1);
+    $("#insp-zoom-val").textContent = Number(eff.zoom != null ? eff.zoom : 1).toFixed(2);
+    $("#insp-cropx").value = String(eff.crop_x != null ? eff.crop_x : 0.5);
+    $("#insp-cropx-val").textContent = eff.crop_x != null ? `${Math.round(Number(eff.crop_x) * 100)} %` : "auto";
+    $("#insp-kb").value = eff.ken_burns || "none";
+    $("#insp-color").value = eff.color_preset || "none";
+    $("#insp-brightness").value = String(eff.brightness || 0);
+    $("#insp-br-val").textContent = String(eff.brightness || 0);
+    $("#insp-contrast").value = String(eff.contrast != null ? eff.contrast : 1);
+    $("#insp-ct-val").textContent = Number(eff.contrast != null ? eff.contrast : 1).toFixed(2);
+    $("#insp-saturation").value = String(eff.saturation != null ? eff.saturation : 1);
+    $("#insp-sat-val").textContent = Number(eff.saturation != null ? eff.saturation : 1).toFixed(2);
+    $("#insp-volume").value = String(eff.volume != null ? eff.volume : 1);
+    $("#insp-vol-val").textContent = String(Math.round(Number(eff.volume != null ? eff.volume : 1) * 100));
+    $("#insp-autoface").checked = eff.auto_face_crop !== false;
+    $("#insp-muted").checked = Boolean(eff.muted);
+
+    $("#insp-unsplit").classList.toggle("hidden", !panels.length);
+    const plist = $("#insp-panels");
+    if (!panels.length) {
+      plist.innerHTML = '<div class="muted-xs">Samostatný záběr. Pro 2–3 vertikální videa vedle sebe zaškrtněte 2–3 položky v seznamu níže a klikněte na „Spojit vedle sebe“.</div>';
+    } else {
+      const allP = [{ ...it, _primary: true }, ...panels];
+      plist.innerHTML = allP.map((sp, k) => `
+        <div class="insp-panel-row">
+          ${sp.thumb_rel_path ? `<img src="${thumbUrl(sp.thumb_rel_path)}" alt="" />` : ""}
+          <span class="insp-p-name"><strong>Panel ${k + 1}:</strong> ${escHtml(sp.filename || `#${sp.media_id}`)} <span class="muted-xs">(${fmtTc(sp.in_sec || 0)})</span></span>
+          ${sp._primary ? '<span class="edit-chip">hlavní</span>' : `<button type="button" class="btn-link danger" data-rm-panel="${k - 1}">Odebrat</button>`}
+        </div>
+      `).join("");
+      plist.querySelectorAll("[data-rm-panel]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.rmPanel);
+          const next = panels.filter((_, j) => j !== idx).map((x) => ({
+            media_id: x.media_id, in_sec: x.in_sec, out_sec: x.out_sec, speed: x.speed,
+            crop_x: x.crop_x, crop_y: x.crop_y, zoom: x.zoom, ken_burns: x.ken_burns,
+            color_preset: x.color_preset, volume: x.volume, muted: x.muted,
+          }));
+          saveSelectedClipEffects({ panels: next });
+        });
+      });
+    }
+  }
+
+  async function saveProjectSettings(patch) {
+    if (!edit.project) return;
+    try {
+      const res = await apiJson(`/api/projects/${edit.project.id}/settings`, { method: "PATCH", body: JSON.stringify(patch) });
+      edit.project = res.project;
+      renderEdit();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  async function saveSelectedClipEffects(patch) {
+    if (!edit.selectedItemId) return;
+    try {
+      await apiJson(`/api/clip-items/${edit.selectedItemId}`, { method: "PATCH", body: JSON.stringify({ effects: patch }) });
+      await reloadEditProject();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  function renderOverlaysPanel(p) {
+    const list = $("#edit-ov-list");
+    if (!list) return;
+    const ovs = p.overlays || [];
+    if (!ovs.length) {
+      list.innerHTML = '<div class="muted-xs">Zatím žádné vlastní texty.</div>';
+      return;
+    }
+    list.innerHTML = ovs.map((ov) => `
+      <div class="edit-ov-item">
+        <div class="edit-ov-top">
+          <strong>${escHtml(ov.text)}</strong>
+          <button type="button" class="btn-link danger" data-del-ov="${escHtml(ov.id)}">Smazat</button>
+        </div>
+        <div class="muted-xs">${fmtTc(ov.start_sec)} – ${fmtTc(ov.end_sec)} · ${escHtml(ov.position)} · ${escHtml(ov.style)}</div>
+      </div>
+    `).join("");
+    list.querySelectorAll("[data-del-ov]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          const res = await apiJson(`/api/projects/${p.id}/overlays/${encodeURIComponent(btn.dataset.delOv)}`, { method: "DELETE" });
+          edit.project = res.project;
+          renderEdit();
+        } catch (e) {
+          showToast(e.message, "err");
+        }
+      });
+    });
+  }
+
+  function renderVoiceoversPanel(p) {
+    const list = $("#edit-vo-list");
+    if (!list) return;
+    const vos = p.voiceovers || [];
+    if (!vos.length) {
+      list.innerHTML = '<div class="muted-xs">Zatím žádný dabing.</div>';
+      return;
+    }
+    list.innerHTML = vos.map((vo) => {
+      const tr = vo.transcript || [];
+      const trHtml = tr.length
+        ? `<div class="edit-vo-tr">${tr.map((s) => `${fmtTc(s.start)}: ${escHtml(s.text)}`).join("<br/>")}</div>`
+        : '<div class="muted-xs">Bez přepisu (klikněte na Přepsat řeč).</div>';
+      return `
+        <div class="edit-vo-item">
+          <div class="edit-vo-top">
+            <strong>${escHtml(vo.name)}</strong>
+            <button type="button" class="btn-link danger" data-del-vo="${escHtml(vo.id)}">Odebrat</button>
+          </div>
+          <audio controls preload="none" src="/api/projects/${p.id}/voiceovers/${encodeURIComponent(vo.id)}/file"></audio>
+          <div class="edit-inline">
+            <label class="muted-xs">Od (s) <input type="number" class="input-xs vo-start" data-vo-id="${escHtml(vo.id)}" min="0" step="0.1" value="${Number(vo.start_sec || 0).toFixed(1)}" style="width:68px" /></label>
+            <label class="muted-xs">Hlasitost <input type="number" class="input-xs vo-vol" data-vo-id="${escHtml(vo.id)}" min="0" max="2.5" step="0.1" value="${Number(vo.volume != null ? vo.volume : 1.15).toFixed(2)}" style="width:62px" /></label>
+            <button type="button" class="btn-link" data-tr-vo="${escHtml(vo.id)}">Přepsat řeč</button>
+          </div>
+          ${trHtml}
+        </div>
+      `;
+    }).join("");
+    list.querySelectorAll("[data-del-vo]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          const res = await apiJson(`/api/projects/${p.id}/voiceovers/${encodeURIComponent(btn.dataset.delVo)}`, { method: "DELETE" });
+          edit.project = res.project;
+          renderEdit();
+        } catch (e) { showToast(e.message, "err"); }
+      });
+    });
+    list.querySelectorAll("[data-tr-vo]").forEach((btn) => {
+      btn.addEventListener("click", () => withBusy(btn, async () => {
+        try {
+          const res = await apiJson(`/api/projects/${p.id}/voiceovers/${encodeURIComponent(btn.dataset.trVo)}/transcribe`, { method: "POST" });
+          edit.project = res.project;
+          showToast(`Přepis dabingu: ${res.segments} úseků.`);
+          renderEdit();
+        } catch (e) { showToast(e.message, "err"); }
+      }));
+    });
+    list.querySelectorAll(".vo-start").forEach((inp) => {
+      inp.addEventListener("change", async () => {
+        const v = Number(String(inp.value).replace(",", "."));
+        if (isNaN(v) || v < 0) return;
+        try {
+          const res = await apiJson(`/api/projects/${p.id}/voiceovers/${encodeURIComponent(inp.dataset.voId)}`, { method: "PATCH", body: JSON.stringify({ start_sec: v }) });
+          edit.project = res.project;
+          renderEdit();
+        } catch (e) { showToast(e.message, "err"); }
+      });
+    });
+    list.querySelectorAll(".vo-vol").forEach((inp) => {
+      inp.addEventListener("change", async () => {
+        const v = Number(String(inp.value).replace(",", "."));
+        if (isNaN(v) || v < 0) return;
+        try {
+          const res = await apiJson(`/api/projects/${p.id}/voiceovers/${encodeURIComponent(inp.dataset.voId)}`, { method: "PATCH", body: JSON.stringify({ volume: v }) });
+          edit.project = res.project;
+          renderEdit();
+        } catch (e) { showToast(e.message, "err"); }
+      });
+    });
+  }
+
+  function renderFinalStatus(st) {
+    renderUi.last = st;
+    const box = $("#edit-render-status");
+    if (!box) return;
+    const mine = st && edit.project && st.project_id === edit.project.id;
+    box.classList.toggle("hidden", !(mine && (st.running || st.stage === "error" || st.stage === "stopped")));
+    $("#edit-render-start").disabled = !(edit.project && edit.project.items.length) || (st && st.running);
+    if (!mine) return;
+    const pct = st.total ? Math.round((st.done / st.total) * 100) : 0;
+    $("#edit-render-fill").style.width = `${pct}%`;
+    $("#edit-render-text").textContent = st.running
+      ? `Renderuji finální MP4 ${Math.min(st.done + 1, st.total)}/${st.total}${st.current ? ` · ${st.current}` : ""}…`
+      : st.stage === "error" ? `Chyba: ${st.error}` : "Zastaveno.";
+    $("#edit-render-stop").classList.toggle("hidden", !st.running);
+    if (st.stage === "done" && st.result && !st.running) {
+      $("#edit-preview-title").textContent = "Finální video MP4";
+      showPreviewResult(st.result);
+    }
+  }
+
+  async function pollFinalRender() {
+    clearTimeout(renderUi.timer);
+    try {
+      const st = await apiJson("/api/render/status");
+      renderFinalStatus(st);
+      if (st.running) renderUi.timer = setTimeout(pollFinalRender, 700);
+    } catch (_) {}
+  }
+
+  async function startFinalRender(btn) {
+    if (!edit.project) return;
+    await withBusy(btn, async () => {
+      try {
+        const qs = new URLSearchParams({
+          subtitles: String($("#edit-render-subs").checked),
+          overlays: String($("#edit-render-overlays").checked),
+          music: "true",
+          voiceover: "true",
+          wait: "false",
+        });
+        renderFinalStatus(await apiJson(`/api/projects/${edit.project.id}/render?${qs}`, { method: "POST" }));
+        pollFinalRender();
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+  }
+
+  function bindPhase3EditEvents() {
+    // Nastavení formátu projektu
+    $("#edit-set-aspect")?.addEventListener("change", (e) => saveProjectSettings({ aspect_ratio: e.target.value }));
+    $("#edit-set-fps")?.addEventListener("change", (e) => saveProjectSettings({ fps: Number(e.target.value) }));
+    $("#edit-set-fit")?.addEventListener("change", (e) => saveProjectSettings({ fit_mode: e.target.value }));
+    $("#edit-set-sub-style")?.addEventListener("change", (e) => saveProjectSettings({ subtitle_style: e.target.value }));
+    $("#edit-set-sub-src")?.addEventListener("change", (e) => saveProjectSettings({ subtitle_source: e.target.value }));
+    $("#edit-duck-db")?.addEventListener("input", (e) => { $("#edit-duck-val").textContent = e.target.value; });
+    $("#edit-duck-db")?.addEventListener("change", (e) => saveProjectSettings({ music_ducking_db: Number(e.target.value) }));
+
+    // Inspektor vybraného klipu
+    $("#insp-close")?.addEventListener("click", () => { edit.selectedItemId = null; renderEdit(); });
+    $("#insp-transition")?.addEventListener("change", (e) => saveSelectedClipEffects({ transition: e.target.value }));
+    $("#insp-transition-sec")?.addEventListener("change", (e) => saveSelectedClipEffects({ transition_sec: Number(e.target.value) }));
+    $("#insp-speed")?.addEventListener("change", (e) => saveSelectedClipEffects({ speed: Number(e.target.value) }));
+    $("#insp-fit")?.addEventListener("change", (e) => saveSelectedClipEffects({ fit_mode: e.target.value }));
+    $("#insp-zoom")?.addEventListener("input", (e) => { $("#insp-zoom-val").textContent = Number(e.target.value).toFixed(2); });
+    $("#insp-zoom")?.addEventListener("change", (e) => saveSelectedClipEffects({ zoom: Number(e.target.value) }));
+    $("#insp-cropx")?.addEventListener("input", (e) => { $("#insp-cropx-val").textContent = `${Math.round(Number(e.target.value) * 100)} %`; });
+    $("#insp-cropx")?.addEventListener("change", (e) => saveSelectedClipEffects({ crop_x: Number(e.target.value), auto_face_crop: false }));
+    $("#insp-kb")?.addEventListener("change", (e) => saveSelectedClipEffects({ ken_burns: e.target.value }));
+    $("#insp-color")?.addEventListener("change", (e) => saveSelectedClipEffects({ color_preset: e.target.value }));
+    $("#insp-brightness")?.addEventListener("input", (e) => { $("#insp-br-val").textContent = e.target.value; });
+    $("#insp-brightness")?.addEventListener("change", (e) => saveSelectedClipEffects({ brightness: Number(e.target.value) }));
+    $("#insp-contrast")?.addEventListener("input", (e) => { $("#insp-ct-val").textContent = Number(e.target.value).toFixed(2); });
+    $("#insp-contrast")?.addEventListener("change", (e) => saveSelectedClipEffects({ contrast: Number(e.target.value) }));
+    $("#insp-saturation")?.addEventListener("input", (e) => { $("#insp-sat-val").textContent = Number(e.target.value).toFixed(2); });
+    $("#insp-saturation")?.addEventListener("change", (e) => saveSelectedClipEffects({ saturation: Number(e.target.value) }));
+    $("#insp-volume")?.addEventListener("input", (e) => { $("#insp-vol-val").textContent = String(Math.round(Number(e.target.value) * 100)); });
+    $("#insp-volume")?.addEventListener("change", (e) => saveSelectedClipEffects({ volume: Number(e.target.value) }));
+    $("#insp-autoface")?.addEventListener("change", (e) => saveSelectedClipEffects({ auto_face_crop: e.target.checked, crop_x: e.target.checked ? null : Number($("#insp-cropx").value) }));
+    $("#insp-muted")?.addEventListener("change", (e) => saveSelectedClipEffects({ muted: e.target.checked }));
+
+    // Split-screen spojit / rozdělit
+    $("#edit-combine-split")?.addEventListener("click", async (e) => {
+      if (!edit.project || !edit.selectedSplitIds) return;
+      const ordered = edit.project.items.map((x) => x.id).filter((id) => edit.selectedSplitIds.has(id));
+      if (ordered.length < 2 || ordered.length > 3) return;
+      await withBusy(e.currentTarget, async () => {
+        try {
+          const res = await apiJson(`/api/projects/${edit.project.id}/split-combine`, {
+            method: "POST",
+            body: JSON.stringify({ item_ids: ordered }),
+          });
+          edit.selectedSplitIds.clear();
+          edit.selectedItemId = res.item_id;
+          edit.project = res.project;
+          showToast(`Spojeno ${ordered.length} záběrů vedle sebe.`);
+          await loadEditProjects();
+          renderEdit();
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
+    });
+    $("#insp-unsplit")?.addEventListener("click", async (e) => {
+      if (!edit.selectedItemId) return;
+      await withBusy(e.currentTarget, async () => {
+        try {
+          const res = await apiJson(`/api/clip-items/${edit.selectedItemId}/unsplit`, { method: "POST" });
+          edit.project = res.project;
+          showToast("Split-screen rozdělen zpět na samostatné záběry.");
+          await loadEditProjects();
+          renderEdit();
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
+    });
+
+    // Textové vrstvy
+    $("#edit-overlay-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!edit.project) return;
+      const txt = ($("#ov-text").value || "").trim();
+      if (!txt) return showToast("Zadejte text nadpisu nebo popisku.", "err");
+      try {
+        const res = await apiJson(`/api/projects/${edit.project.id}/overlays`, {
+          method: "POST",
+          body: JSON.stringify({
+            text: txt,
+            start_sec: Number($("#ov-start").value || 0),
+            end_sec: Number($("#ov-end").value || 3),
+            position: $("#ov-pos").value,
+            style: $("#ov-style").value,
+            color: $("#ov-color").value || "#FFFFFF",
+          }),
+        });
+        $("#ov-text").value = "";
+        edit.project = res.project;
+        renderEdit();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // Dabing / Voiceover
+    $("#edit-vo-file")?.addEventListener("change", async (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (!f) return;
+      const pid = edit.project ? edit.project.id : (await ensureEditProject());
+      const fd = new FormData();
+      fd.append("file", f, f.name);
+      showToast(`Nahrávám a přepisuji dabing „${f.name}“…`);
+      try {
+        const res = await fetch(`/api/projects/${pid}/voiceovers/upload?transcribe=true`, { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        edit.project = data.project;
+        showToast(`Dabing připojen (${(data.voiceover.transcript || []).length} vět v přepisu).`);
+        renderEdit();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+    $("#edit-vo-path")?.addEventListener("click", async () => {
+      const path = prompt("Celá cesta k audio souboru s dabingem (wav, mp3, m4a…):", "");
+      if (!path || !path.trim()) return;
+      const pid = edit.project ? edit.project.id : (await ensureEditProject());
+      showToast("Připojuji a přepisuji dabing…");
+      try {
+        const res = await apiJson(`/api/projects/${pid}/voiceovers`, {
+          method: "POST",
+          body: JSON.stringify({ path: path.trim(), transcribe: true }),
+        });
+        edit.project = res.project;
+        showToast("Dabing připojen.");
+        renderEdit();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // Finální render MP4
+    $("#edit-render-start")?.addEventListener("click", (e) => startFinalRender(e.currentTarget));
+    $("#edit-render-stop")?.addEventListener("click", async () => renderFinalStatus(await apiJson("/api/render/stop", { method: "POST" })));
+    pollFinalRender();
+  }
+
   async function init() {
     bindEvents();
+    bindMcpEvents();
     bindEditEvents();
     bindStrihAiEvents();
+    bindPhase3EditEvents();
     bindPhoneEvents();
     loadScopes().catch(() => {});
     bindCustomObjectEvents();
