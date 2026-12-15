@@ -156,6 +156,9 @@
   // --- Navigace záložek ---
 
   function switchTab(tabName) {
+    if (state.tab === "edit" && tabName !== "edit" && typeof stopEditPlayback === "function") {
+      stopEditPlayback();
+    }
     state.tab = tabName;
     $$(".nav-tab").forEach((btn) => btn.classList.toggle("active", btn.dataset.tab === tabName));
     $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tabName}`));
@@ -483,12 +486,21 @@
       });
     }
     if (state.search.event_id) {
-      const ev = scope.events.find((x) => x.id === state.search.event_id);
-      addChip(`Akce: ${ev ? ev.name : "#" + state.search.event_id}`, () => {
+      const evId = state.search.event_id;
+      const ev = scope.events.find((x) => x.id === evId);
+      addChip(`Akce: ${ev ? ev.name : "#" + evId}`, () => {
         state.search.event_id = null;
         $("#filter-event").value = "";
         runSearch(true);
       });
+      const dismissChip = document.createElement("button");
+      dismissChip.type = "button";
+      dismissChip.className = "chip-action-danger";
+      dismissChip.id = "btn-gallery-dismiss-event";
+      dismissChip.title = "Odebrat status akce — fotky v archivu zůstanou";
+      dismissChip.textContent = "Zrušit tuto akci";
+      dismissChip.addEventListener("click", () => dismissEventById(evId, { confirmFirst: true, fromGallery: true }));
+      wrap.appendChild(dismissChip);
     }
     if (state.search.collection_id) {
       const col = scope.collections.find((x) => x.id === state.search.collection_id);
@@ -1647,7 +1659,18 @@
     if (!locUi.map) {
       locUi.map = L.map("loc-map", { zoomSnap: 0.5 }).setView([49.8, 15.5], 7);
       const cfg = BASEMAPS.streets;
-      L.tileLayer(cfg.url, cfg.opts).addTo(locUi.map);
+      let ok = 0, bad = 0, switched = false;
+      const layer = L.tileLayer(cfg.url, cfg.opts);
+      layer.on("tileload", () => { ok++; });
+      layer.on("tileerror", () => {
+        bad++;
+        if (!switched && bad >= 4 && ok === 0 && cfg.fallbackUrl) {
+          switched = true;
+          locUi.map.removeLayer(layer);
+          L.tileLayer(cfg.fallbackUrl, cfg.fallbackOpts || cfg.opts).addTo(locUi.map);
+        }
+      });
+      layer.addTo(locUi.map);
       locUi.map.on("click", (e) => setLocPoint(e.latlng.lat, e.latlng.lng));
     }
     setTimeout(() => {
@@ -4729,19 +4752,38 @@
   }
 
   // --- Mapa: kde vznikly fotky a videa (100 % bez API klíčů) ---
+  const OSM_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+  const OSM_TILE_OPTS = {
+    maxZoom: 19,
+    referrerPolicy: "strict-origin-when-cross-origin",
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+  };
+  const ESRI_STREET_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}";
+  const ESRI_STREET_OPTS = { maxZoom: 19, attribution: "Mapa &copy; Esri, OpenStreetMap" };
   const BASEMAPS = {
     dark: {
-      url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-      opts: { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' },
-      fallbackUrl: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
-      fallbackOpts: { maxZoom: 19, attribution: "Mapa &copy; Esri, OpenStreetMap" },
+      url: "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+      opts: { maxZoom: 19, maxNativeZoom: 15, attribution: "Mapa &copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors" },
+      labelsUrl: "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}",
+      labelsOpts: { maxZoom: 19, maxNativeZoom: 15, pane: "labelsPane", opacity: 0.92 },
+      slateBoost: true,
+      darkFilter: false,
+      fallbackUrl: OSM_TILE_URL,
+      fallbackOpts: OSM_TILE_OPTS,
+      fallbackDarkFilter: true,
+    },
+    "dark-osm": {
+      url: OSM_TILE_URL,
+      opts: OSM_TILE_OPTS,
+      fallbackUrl: ESRI_STREET_URL,
+      fallbackOpts: ESRI_STREET_OPTS,
       darkFilter: true,
     },
     streets: {
-      url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-      opts: { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' },
-      fallbackUrl: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
-      fallbackOpts: { maxZoom: 19, attribution: "Mapa &copy; Esri, OpenStreetMap" },
+      url: OSM_TILE_URL,
+      opts: OSM_TILE_OPTS,
+      fallbackUrl: ESRI_STREET_URL,
+      fallbackOpts: ESRI_STREET_OPTS,
       darkFilter: false,
     },
     sat: {
@@ -4753,8 +4795,10 @@
   const MAP_PAGE = 90;
   const MAP_CLUSTER_CELL_PX = 54;
   const MAP_DEG2RAD = Math.PI / 180;
+  const savedMapLayer = localStorage.getItem("findex-map-layer");
   const mapUi = {
-    map: null, loading: null, heatLoading: null, base: null, layer: "dots",
+    map: null, loading: null, base: null, baseLabels: null,
+    layer: savedMapLayer === "heat" || savedMapLayer === "both" || savedMapLayer === "dots" ? savedMapLayer : "heat",
     markersLayer: null, heat: null, heatDirty: true, pinIcons: null,
     points: [], lats: null, lons: null, normX: null, normY: null, approxFlag: null,
     visible: [], clusterPoints: null, shown: 0, key: null, total: 0, withoutGps: 0, approx: 0,
@@ -4795,25 +4839,28 @@
     return mapUi.loading;
   }
 
-  function ensureLeafletHeat() {
-    if (window.L && typeof L.heatLayer === "function") return Promise.resolve();
-    if (!mapUi.heatLoading) {
-      mapUi.heatLoading = ensureLeaflet().then(() => loadScript("/static/vendor/leaflet/leaflet-heat.js"));
-    }
-    return mapUi.heatLoading;
-  }
-
   function setBasemap(name, useFallback = false) {
     if (!BASEMAPS[name]) name = "dark";
     localStorage.setItem("findex-map-base", name);
     $("#map-base").value = name;
-    if (mapUi.base) mapUi.map.removeLayer(mapUi.base);
+    if (mapUi.base) {
+      mapUi.map.removeLayer(mapUi.base);
+      mapUi.base = null;
+    }
+    if (mapUi.baseLabels) {
+      mapUi.map.removeLayer(mapUi.baseLabels);
+      mapUi.baseLabels = null;
+    }
     mapUi.tilesOk = 0;
     mapUi.tilesBad = 0;
     $("#map-offline").classList.add("hidden");
     const cfg = BASEMAPS[name];
     const canvas = $("#map-canvas");
-    if (canvas) canvas.classList.toggle("map-base-dark", Boolean(cfg.darkFilter));
+    if (canvas) {
+      const useDarkFilter = Boolean(useFallback ? (cfg.fallbackDarkFilter ?? cfg.darkFilter) : cfg.darkFilter);
+      canvas.classList.toggle("map-base-dark", useDarkFilter);
+      canvas.classList.toggle("map-base-slate", Boolean(!useFallback && cfg.slateBoost));
+    }
     const url = useFallback && cfg.fallbackUrl ? cfg.fallbackUrl : cfg.url;
     const opts = useFallback && cfg.fallbackOpts ? cfg.fallbackOpts : cfg.opts;
     const layer = L.tileLayer(url, opts);
@@ -4835,10 +4882,17 @@
       }
     });
     layer.addTo(mapUi.map);
+    if (!useFallback && cfg.labelsUrl) {
+      mapUi.baseLabels = L.tileLayer(cfg.labelsUrl, cfg.labelsOpts).addTo(mapUi.map);
+    }
   }
 
   function initMap() {
     const map = L.map("map-canvas", { worldCopyJump: true, preferCanvas: true, zoomSnap: 1 }).setView([49.8, 15.5], 7);
+    const labelsPane = map.createPane("labelsPane");
+    labelsPane.classList.add("leaflet-labels-pane");
+    labelsPane.style.zIndex = "450";
+    labelsPane.style.pointerEvents = "none";
     mapUi.map = map;
     mapUi.markersLayer = L.layerGroup().addTo(map);
     setBasemap(localStorage.getItem("findex-map-base") || "dark");
@@ -4849,6 +4903,9 @@
         renderMapViewport();
       }, 45);
     });
+    map.on("click", handleHeatMapClick);
+    map.on("mousemove", handleHeatMapHover);
+    map.on("mouseout", () => $("#map-canvas")?.classList.remove("map-heat-pointer"));
     map.on("popupopen", (e) => {
       const el = e.popup.getElement();
       if (!el) return;
@@ -5011,7 +5068,8 @@
     const checkWrap = drwW < -180 || drwE > 180;
 
     const zoom = mapUi.map.getZoom();
-    const invCell = (256 * Math.pow(2, zoom)) / MAP_CLUSTER_CELL_PX;
+    const cellPx = mapUi.layer === "both" ? 72 : MAP_CLUSTER_CELL_PX;
+    const invCell = (256 * Math.pow(2, zoom)) / cellPx;
     const lats = mapUi.lats;
     const lons = mapUi.lons;
     const normX = mapUi.normX;
@@ -5099,75 +5157,521 @@
     }
   }
 
-  function buildHeatData() {
-    const n = mapUi.points.length;
-    const lats = mapUi.lats;
-    const lons = mapUi.lons;
-    if (n <= 3000) {
-      const out = new Array(n);
-      for (let i = 0; i < n; i++) out[i] = [lats[i], lons[i], 1];
-      return out;
+  let densityLutCache = null;
+  function getDensityLut() {
+    if (densityLutCache) return densityLutCache;
+    const stops = [
+      [0.00, 24, 12, 68, 0],
+      [0.05, 66, 26, 138, 132],
+      [0.18, 118, 42, 184, 198],
+      [0.36, 178, 38, 138, 224],
+      [0.55, 224, 62, 62, 238],
+      [0.72, 246, 128, 26, 246],
+      [0.86, 255, 206, 46, 252],
+      [0.95, 255, 244, 168, 255],
+      [1.00, 255, 253, 232, 255],
+    ];
+    const lut = new Uint8ClampedArray(256 * 4);
+    let si = 0;
+    for (let i = 0; i < 256; i++) {
+      const t = i / 255;
+      while (si < stops.length - 2 && t > stops[si + 1][0]) si++;
+      const a = stops[si];
+      const b = stops[si + 1];
+      const span = b[0] - a[0];
+      const u = span > 0 ? Math.max(0, Math.min(1, (t - a[0]) / span)) : 0;
+      const o = i * 4;
+      lut[o] = Math.round(a[1] + (b[1] - a[1]) * u);
+      lut[o + 1] = Math.round(a[2] + (b[2] - a[2]) * u);
+      lut[o + 2] = Math.round(a[3] + (b[3] - a[3]) * u);
+      lut[o + 3] = Math.round(a[4] + (b[4] - a[4]) * u);
     }
-    // U 10k+ fotek sloučíme body do jemné ~50m mřížky s logaritmickou vahou — vzhled stejný, vykreslení 20× rychlejší
-    const bins = new Map();
-    for (let i = 0; i < n; i++) {
-      const lat = lats[i];
-      const lon = lons[i];
-      const bx = Math.round((lon + 180) * 2000);
-      const by = Math.round((lat + 90) * 2000);
-      const key = bx * 524288 + by;
-      const b = bins.get(key);
-      if (b === undefined) {
-        bins.set(key, [lat, lon, 1]);
-      } else {
-        b[2]++;
-      }
-    }
-    const out = [];
-    for (const b of bins.values()) {
-      const w = Math.min(1, 0.35 + Math.log1p(b[2]) * 0.22);
-      out.push([b[0], b[1], w]);
-    }
-    return out;
+    densityLutCache = lut;
+    return lut;
   }
 
-  async function syncHeatLayer() {
+  function binomial3x3(src, dst, tmp, w, h) {
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      if (w === 1) {
+        tmp[row] = src[row];
+        continue;
+      }
+      tmp[row] = (3 * src[row] + src[row + 1]) * 0.25;
+      for (let x = 1; x < w - 1; x++) {
+        tmp[row + x] = (src[row + x - 1] + 2 * src[row + x] + src[row + x + 1]) * 0.25;
+      }
+      tmp[row + w - 1] = (src[row + w - 2] + 3 * src[row + w - 1]) * 0.25;
+    }
+    for (let x = 0; x < w; x++) {
+      if (h === 1) {
+        dst[x] = tmp[x];
+        continue;
+      }
+      dst[x] = (3 * tmp[x] + tmp[w + x]) * 0.25;
+      for (let y = 1; y < h - 1; y++) {
+        const idx = y * w + x;
+        dst[idx] = (tmp[idx - w] + 2 * tmp[idx] + tmp[idx + w]) * 0.25;
+      }
+      const last = (h - 1) * w + x;
+      dst[last] = (tmp[last - w] + 3 * tmp[last]) * 0.25;
+    }
+  }
+
+  function boxBlurPass(src, dst, tmp, w, h, r) {
+    const inv = 1 / (2 * r + 1);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      let acc = 0;
+      for (let k = -r; k <= r; k++) {
+        const idx = k < 0 ? 0 : k >= w ? w - 1 : k;
+        acc += src[row + idx];
+      }
+      for (let x = 0; x < w; x++) {
+        tmp[row + x] = acc * inv;
+        if (x + 1 < w) {
+          const addIdx = x + r + 1 < w ? x + r + 1 : w - 1;
+          const subIdx = x - r >= 0 ? x - r : 0;
+          acc += src[row + addIdx] - src[row + subIdx];
+        }
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      let acc = 0;
+      for (let k = -r; k <= r; k++) {
+        const yy = k < 0 ? 0 : k >= h ? h - 1 : k;
+        acc += tmp[yy * w + x];
+      }
+      for (let y = 0; y < h; y++) {
+        dst[y * w + x] = acc * inv;
+        if (y + 1 < h) {
+          const addY = y + r + 1 < h ? y + r + 1 : h - 1;
+          const subY = y - r >= 0 ? y - r : 0;
+          acc += tmp[addY * w + x] - tmp[subY * w + x];
+        }
+      }
+    }
+  }
+
+  function createDensityLayer(onStats) {
+    const CELL_PX = 2;
+    const MIN_SCORE = 0.06;
+    const HIST_BINS = 64;
+    const HIST_MAX = 16;
+    const DensityLayer = L.Layer.extend({
+      initialize(statsCb) {
+        this._onStats = statsCb;
+        this._normX = null;
+        this._normY = null;
+        this._count = 0;
+        this._bufCap = 0;
+        this._raw = null;
+        this._work = null;
+        this._fine = null;
+        this._fineScore = null;
+        this._glow = null;
+        this._tmp = null;
+        this._scoreCap = 0;
+        this._scores = null;
+        this._gw = 0;
+        this._gh = 0;
+        this._hasData = false;
+        this._hist = new Uint32Array(HIST_BINS);
+      },
+      setData(normX, normY, count) {
+        this._normX = normX;
+        this._normY = normY;
+        this._count = count || 0;
+        this.redraw();
+      },
+      onAdd(map) {
+        this._map = map;
+        if (!this._canvas) {
+          const canvas = (this._canvas = L.DomUtil.create("canvas", "leaflet-density-layer leaflet-layer"));
+          const originProp = L.DomUtil.testProp(["transformOrigin", "WebkitTransformOrigin", "msTransformOrigin"]);
+          if (originProp) canvas.style[originProp] = "50% 50%";
+          const animated = map.options.zoomAnimation && L.Browser.any3d;
+          L.DomUtil.addClass(canvas, "leaflet-zoom-" + (animated ? "animated" : "hide"));
+          this._ctx = canvas.getContext("2d");
+          this._offCanvas = document.createElement("canvas");
+          this._offCtx = this._offCanvas.getContext("2d");
+        }
+        map.getPanes().overlayPane.appendChild(this._canvas);
+        map.on("moveend zoomend viewreset resize", this._reset, this);
+        if (map.options.zoomAnimation && L.Browser.any3d) {
+          map.on("zoomanim", this._animateZoom, this);
+        }
+        this._reset();
+      },
+      onRemove(map) {
+        if (this._frame) {
+          L.Util.cancelAnimFrame(this._frame);
+          this._frame = null;
+        }
+        if (this._canvas && this._canvas.parentNode) {
+          this._canvas.parentNode.removeChild(this._canvas);
+        }
+        map.off("moveend zoomend viewreset resize", this._reset, this);
+        if (map.options.zoomAnimation && L.Browser.any3d) {
+          map.off("zoomanim", this._animateZoom, this);
+        }
+        this._map = null;
+      },
+      redraw() {
+        if (this._map && !this._frame && !this._map._animatingZoom) {
+          this._frame = L.Util.requestAnimFrame(this._redraw, this);
+        }
+        return this;
+      },
+      _ensureBuffers(bufLen, scoreLen) {
+        if (bufLen > this._bufCap) {
+          this._bufCap = bufLen;
+          this._raw = new Float32Array(bufLen);
+          this._work = new Float32Array(bufLen);
+          this._fine = new Float32Array(bufLen);
+          this._fineScore = new Float32Array(bufLen);
+          this._glow = new Float32Array(bufLen);
+          this._tmp = new Float32Array(bufLen);
+        }
+        if (scoreLen > this._scoreCap) {
+          this._scoreCap = scoreLen;
+          this._scores = new Float32Array(scoreLen);
+        }
+      },
+      _reset() {
+        if (!this._map || !this._canvas) return;
+        const topLeft = this._map.containerPointToLayerPoint([0, 0]);
+        L.DomUtil.setPosition(this._canvas, topLeft);
+        const sz = this._map.getSize();
+        if (this._canvas.width !== sz.x || this._canvas.height !== sz.y) {
+          this._canvas.width = sz.x;
+          this._canvas.height = sz.y;
+          this._canvas.style.width = `${sz.x}px`;
+          this._canvas.style.height = `${sz.y}px`;
+        }
+        this.redraw();
+      },
+      _animateZoom(e) {
+        if (!this._map || !this._canvas) return;
+        const scale = this._map.getZoomScale(e.zoom);
+        const offset = this._map._getCenterOffset(e.center)._multiplyBy(-scale).subtract(this._map._getMapPanePos());
+        if (L.DomUtil.setTransform) {
+          L.DomUtil.setTransform(this._canvas, offset, scale);
+        } else {
+          this._canvas.style[L.DomUtil.TRANSFORM] = `${L.DomUtil.getTranslateString(offset)} scale(${scale})`;
+        }
+      },
+      hasDensityAt(cx, cy) {
+        if (!this._hasData || !this._scores || !this._gw || !this._gh) return false;
+        const gx = Math.floor(cx / CELL_PX);
+        const gy = Math.floor(cy / CELL_PX);
+        if (gx < 0 || gx >= this._gw || gy < 0 || gy >= this._gh) return false;
+        for (let dy = -1; dy <= 1; dy++) {
+          const yy = gy + dy;
+          if (yy < 0 || yy >= this._gh) continue;
+          const row = yy * this._gw;
+          for (let dx = -1; dx <= 1; dx++) {
+            const xx = gx + dx;
+            if (xx >= 0 && xx < this._gw && this._scores[row + xx] >= 0.1) return true;
+          }
+        }
+        return false;
+      },
+      _redraw() {
+        this._frame = null;
+        if (!this._map || !this._canvas || !this._ctx) return;
+        const map = this._map;
+        const sz = map.getSize();
+        const width = sz.x;
+        const height = sz.y;
+        if (width <= 0 || height <= 0 || !this._count || !this._normX || !this._normY) {
+          this._ctx.clearRect(0, 0, this._canvas.width, this._canvas.height);
+          this._hasData = false;
+          if (this._onStats) this._onStats(0, 0);
+          return;
+        }
+
+        const zoom = map.getZoom();
+        const gw = Math.ceil(width / CELL_PX);
+        const gh = Math.ceil(height / CELL_PX);
+        const rFine = zoom <= 7 ? 1 : zoom <= 10 ? 2 : zoom <= 13 ? 3 : zoom <= 15 ? 4 : 5;
+        const rF = rFine === 1 ? 1 : Math.max(1, Math.round(rFine * 0.65));
+        const rG = zoom <= 6 ? 3 : zoom <= 9 ? 4 : zoom <= 12 ? 5 : zoom <= 15 ? 7 : 9;
+        const pad = Math.max(rF, rG) * 3 + 2;
+        const bw = gw + 2 * pad;
+        const bh = gh + 2 * pad;
+        const bufLen = bw * bh;
+        const nPix = gw * gh;
+        this._ensureBuffers(bufLen, nPix);
+        this._gw = gw;
+        this._gh = gh;
+
+        const raw = this._raw;
+        raw.fill(0, 0, bufLen);
+
+        const origin = map.getPixelBounds().min;
+        const worldPx = 256 * Math.pow(2, zoom);
+        const padPx = pad * CELL_PX;
+        const minWrap = Math.floor((origin.x - padPx) / worldPx);
+        const maxWrap = Math.floor((origin.x + width + padPx) / worldPx);
+        const normX = this._normX;
+        const normY = this._normY;
+        const n = this._count;
+        let visibleCount = 0;
+
+        for (let i = 0; i < n; i++) {
+          const cy = normY[i] * worldPx - origin.y;
+          if (cy < -padPx || cy >= height + padPx) continue;
+          const baseX = normX[i] * worldPx - origin.x;
+          for (let w = minWrap; w <= maxWrap; w++) {
+            const cx = baseX + w * worldPx;
+            if (cx < -padPx || cx >= width + padPx) continue;
+            const fx = cx / CELL_PX - 0.5 + pad;
+            const fy = cy / CELL_PX - 0.5 + pad;
+            const ix = Math.floor(fx);
+            const iy = Math.floor(fy);
+            if (ix < 0 || ix >= bw - 1 || iy < 0 || iy >= bh - 1) continue;
+            const dx = fx - ix;
+            const dy = fy - iy;
+            const idx = iy * bw + ix;
+            raw[idx] += (1 - dx) * (1 - dy);
+            raw[idx + 1] += dx * (1 - dy);
+            raw[idx + bw] += (1 - dx) * dy;
+            raw[idx + bw + 1] += dx * dy;
+            if (cx >= 0 && cx < width && cy >= 0 && cy < height) visibleCount++;
+          }
+        }
+
+        if (visibleCount === 0) {
+          this._ctx.clearRect(0, 0, width, height);
+          this._hasData = false;
+          if (this._onStats) this._onStats(0, 0);
+          return;
+        }
+
+        const work = this._work;
+        const fine = this._fine;
+        const fineScore = this._fineScore;
+        const glow = this._glow;
+        const tmp = this._tmp;
+
+        if (rFine === 1) {
+          binomial3x3(raw, fine, tmp, bw, bh);
+        } else {
+          boxBlurPass(raw, fine, tmp, bw, bh, rF);
+          boxBlurPass(fine, work, tmp, bw, bh, rF);
+          boxBlurPass(work, fine, tmp, bw, bh, rF);
+        }
+        const fineScale = rFine === 1 ? 4.0 : 2 * Math.PI * rF * (rF + 1);
+        for (let i = 0; i < bufLen; i++) {
+          const v = fine[i];
+          fineScore[i] = v > 1e-6 ? Math.log1p(v * fineScale) : 0;
+        }
+        boxBlurPass(fineScore, glow, tmp, bw, bh, rG);
+        boxBlurPass(glow, work, tmp, bw, bh, rG);
+        boxBlurPass(work, glow, tmp, bw, bh, rG);
+
+        const scores = this._scores;
+        const hist = this._hist;
+        hist.fill(0);
+
+        let maxScore = 0;
+        let activePixels = 0;
+        let max3x3Raw = 0;
+
+        for (let y = 0; y < gh; y++) {
+          const bRow = (y + pad) * bw + pad;
+          const sRow = y * gw;
+          for (let x = 0; x < gw; x++) {
+            const off = bRow + x;
+            const s = 0.75 * fineScore[off] + 0.55 * glow[off];
+            scores[sRow + x] = s;
+            if (s > maxScore) maxScore = s;
+            if (s >= 0.08) {
+              activePixels++;
+              const bin = Math.min(HIST_BINS - 1, Math.floor((s / HIST_MAX) * HIST_BINS));
+              hist[bin]++;
+            }
+            if (raw[off] > 0.08) {
+              const sum3 =
+                raw[off - bw - 1] + raw[off - bw] + raw[off - bw + 1] +
+                raw[off - 1] + raw[off] + raw[off + 1] +
+                raw[off + bw - 1] + raw[off + bw] + raw[off + bw + 1];
+              if (sum3 > max3x3Raw) max3x3Raw = sum3;
+            }
+          }
+        }
+
+        let p995 = maxScore;
+        if (activePixels > 0) {
+          const target = Math.ceil(activePixels * 0.995);
+          let cum = 0;
+          for (let b = 0; b < HIST_BINS; b++) {
+            cum += hist[b];
+            if (cum >= target) {
+              p995 = ((b + 1) / HIST_BINS) * HIST_MAX;
+              break;
+            }
+          }
+        }
+        const refMax = Math.max(2.6, Math.min(maxScore, p995 * 1.15));
+        const invRef = 1 / refMax;
+
+        if (this._offCanvas.width !== gw || this._offCanvas.height !== gh) {
+          this._offCanvas.width = gw;
+          this._offCanvas.height = gh;
+          this._imgData = this._offCtx.createImageData(gw, gh);
+        } else if (!this._imgData) {
+          this._imgData = this._offCtx.createImageData(gw, gh);
+        }
+
+        const data = this._imgData.data;
+        const lut = getDensityLut();
+        for (let p = 0, q = 0; p < nPix; p++, q += 4) {
+          const s = scores[p];
+          if (s < MIN_SCORE) {
+            data[q + 3] = 0;
+            continue;
+          }
+          const t = Math.pow(Math.min(1, s * invRef), 0.9);
+          const lutIdx = Math.min(255, Math.max(1, Math.round(t * 255))) * 4;
+          data[q] = lut[lutIdx];
+          data[q + 1] = lut[lutIdx + 1];
+          data[q + 2] = lut[lutIdx + 2];
+          data[q + 3] = lut[lutIdx + 3];
+        }
+
+        this._offCtx.putImageData(this._imgData, 0, 0);
+        this._ctx.clearRect(0, 0, width, height);
+        this._ctx.imageSmoothingEnabled = true;
+        this._ctx.drawImage(this._offCanvas, 0, 0, gw, gh, 0, 0, gw * CELL_PX, gh * CELL_PX);
+        this._hasData = true;
+        if (this._onStats) this._onStats(visibleCount, Math.max(1, Math.round(max3x3Raw)));
+      },
+    });
+    return new DensityLayer(onStats);
+  }
+
+  function updateMapLegend(visibleCount, peakCount) {
+    const maxEl = $("#map-legend-max");
+    if (!maxEl) return;
+    maxEl.textContent = !visibleCount || peakCount <= 1 ? "nejvyšší" : `${peakCount.toLocaleString("cs-CZ")}+`;
+  }
+
+  function handleHeatMapHover(e) {
+    const canvas = $("#map-canvas");
+    if (!canvas) return;
+    if (mapUi.layer !== "heat" || !mapUi.heat || !e || !e.containerPoint) {
+      canvas.classList.remove("map-heat-pointer");
+      return;
+    }
+    canvas.classList.toggle("map-heat-pointer", mapUi.heat.hasDensityAt(e.containerPoint.x, e.containerPoint.y));
+  }
+
+  function handleHeatMapClick(e) {
+    if (mapUi.layer !== "heat" || !mapUi.points.length || !e || !e.containerPoint) return;
+    if (e.originalEvent && e.originalEvent.target && e.originalEvent.target.closest(".leaflet-popup, .leaflet-control")) return;
+    const map = mapUi.map;
+    const clickPt = e.containerPoint;
+    const zoom = map.getZoom();
+    const worldPx = 256 * Math.pow(2, zoom);
+    const origin = map.getPixelBounds().min;
+    const sz = map.getSize();
+    const rPx = 24;
+    const r2 = rPx * rPx;
+    const minWrap = Math.floor((origin.x - rPx) / worldPx);
+    const maxWrap = Math.floor((origin.x + sz.x + rPx) / worldPx);
+    const pts = mapUi.points;
+    const lats = mapUi.lats;
+    const lons = mapUi.lons;
+    const normX = mapUi.normX;
+    const normY = mapUi.normY;
+    const indices = [];
+    let sumLat = 0, sumLon = 0;
+    let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+
+    for (let i = 0; i < pts.length; i++) {
+      const cy = normY[i] * worldPx - origin.y;
+      const dy = cy - clickPt.y;
+      if (dy < -rPx || dy > rPx) continue;
+      const baseX = normX[i] * worldPx - origin.x;
+      for (let w = minWrap; w <= maxWrap; w++) {
+        const cx = baseX + w * worldPx;
+        const dx = cx - clickPt.x;
+        if (dx * dx + dy * dy <= r2) {
+          const lat = lats[i];
+          const lon = lons[i] + w * 360;
+          indices.push(i);
+          sumLat += lat;
+          sumLon += lon;
+          if (lat < minLat) minLat = lat;
+          if (lat > maxLat) maxLat = lat;
+          if (lon < minLon) minLon = lon;
+          if (lon > maxLon) maxLon = lon;
+          break;
+        }
+      }
+    }
+
+    if (indices.length === 0) {
+      if (mapUi.clusterPoints) clearClusterSelection();
+      return;
+    }
+    if (indices.length === 1) {
+      const idx = indices[0];
+      openPinPopup(pts[idx], [lats[idx], lons[idx]]);
+      return;
+    }
+    handleClusterClick({
+      count: indices.length,
+      firstIdx: indices[0],
+      indices,
+      sumLat,
+      sumLon,
+      minLat,
+      maxLat,
+      minLon,
+      maxLon,
+    });
+  }
+
+  function syncHeatLayer() {
     if (!mapUi.map) return;
     const wantHeat = mapUi.layer !== "dots";
-    if (!wantHeat) {
+    const legend = $("#map-legend");
+    if (!wantHeat || !mapUi.points.length) {
       if (mapUi.heat && mapUi.map.hasLayer(mapUi.heat)) mapUi.map.removeLayer(mapUi.heat);
+      if (legend) legend.classList.add("hidden");
       return;
     }
     const sz = mapUi.map.getSize();
-    if (!sz || sz.x <= 0 || sz.y <= 0 || !mapUi.points.length) {
+    if (!sz || sz.x <= 0 || sz.y <= 0) {
       if (mapUi.heat && mapUi.map.hasLayer(mapUi.heat)) mapUi.map.removeLayer(mapUi.heat);
       return;
     }
-    try {
-      await ensureLeafletHeat();
-    } catch (_) {
-      return;
+    if (legend) legend.classList.remove("hidden");
+    if (!mapUi.heat) {
+      mapUi.heat = createDensityLayer(updateMapLegend);
     }
-    if (mapUi.layer === "dots") return;
-    if (mapUi.heatDirty || !mapUi.heat) {
-      if (mapUi.heat && mapUi.map.hasLayer(mapUi.heat)) mapUi.map.removeLayer(mapUi.heat);
-      mapUi.heat = L.heatLayer(buildHeatData(), {
-        radius: 22,
-        blur: 18,
-        maxZoom: 13,
-        minOpacity: 0.35,
-        gradient: { 0.2: "#3b2a6b", 0.45: "#b4361c", 0.7: "#f5a51c", 1: "#fff3c4" },
-      });
+    if (mapUi.heatDirty) {
+      mapUi.heat.setData(mapUi.normX, mapUi.normY, mapUi.points.length);
       mapUi.heatDirty = false;
     }
     if (!mapUi.map.hasLayer(mapUi.heat)) {
       try { mapUi.heat.addTo(mapUi.map); } catch (_) {}
+    } else {
+      mapUi.heat._reset();
     }
   }
 
   function applyMapLayer() {
     if (!mapUi.map) return;
     const wantDots = mapUi.layer !== "heat";
+    const canvas = $("#map-canvas");
+    if (canvas) {
+      canvas.classList.toggle("map-layer-both", mapUi.layer === "both");
+      if (mapUi.layer !== "heat") canvas.classList.remove("map-heat-pointer");
+    }
     if (wantDots) {
       if (mapUi.markersLayer && !mapUi.map.hasLayer(mapUi.markersLayer)) mapUi.markersLayer.addTo(mapUi.map);
     } else if (mapUi.markersLayer && mapUi.map.hasLayer(mapUi.markersLayer)) {
@@ -5624,11 +6128,28 @@
     playAll: false,
     playIdx: -1,
     stillTimer: null,
-    tlTime: 0, // pozice jezdce na časové ose (s)
-    clock: null, // {t0, base} — hodiny pro fotky a split-screen (nemají vlastní currentTime)
-    rafId: 0,
     cutDir: "",
     cutTimer: null,
+  };
+  const editLive = {
+    t: 0,
+    playing: false,
+    loopSelected: false,
+    previewRes: [360, 480, 720].includes(Number(localStorage.getItem("findex.editPreviewRes")))
+      ? Number(localStorage.getItem("findex.editPreviewRes"))
+      : 480,
+    rafId: null,
+    lastPerf: 0,
+    redrawQueued: false,
+    bufA: null,
+    bufB: null,
+    imgCache: new Map(),
+    videoPool: new Map(),
+    musicAudio: null,
+    voAudios: new Map(),
+    subtitles: [],
+    subSig: "",
+    scrubbing: false,
   };
 
   /** 65.25 → „1:05.2“ (pro přesné body střihu); celé hodiny „1:02:03.0“. */
@@ -5875,9 +6396,7 @@
   const projectsSig = (list) => list.map((p) => `${p.id}:${p.updated_at}:${p.item_count}`).join("|");
 
   async function checkEditChanges() {
-    if (state.tab !== "edit" || document.hidden || edit.playAll) return;
-    const player = $("#edit-player");
-    if (player && !player.paused) return;
+    if (state.tab !== "edit" || document.hidden || editLive.playing) return;
     const focus = document.activeElement;
     if (focus && focus.closest && focus.closest("#view-edit") && focus.matches("input, textarea, select")) return;
     let data;
@@ -5899,6 +6418,13 @@
   function startEditWatch() {
     if (!editWatchTimer) editWatchTimer = setInterval(checkEditChanges, 4000);
   }
+
+  const KB_LABELS = {
+    zoom_in: "Přiblížení",
+    zoom_out: "Oddálení",
+    pan_left: "Posun ←",
+    pan_right: "Posun →",
+  };
 
   function renderEdit() {
     const sel = $("#edit-project-select");
@@ -5926,9 +6452,8 @@
     renderEditExtras(p);
     $("#edit-cut-start").disabled = !hasItems;
     $("#edit-play-all").disabled = !hasItems;
+    if ($("#edit-loop-clip")) $("#edit-loop-clip").disabled = !hasItems;
     $("#edit-empty").classList.toggle("hidden", hasItems);
-    const player = $("#edit-player");
-    if (hasItems && !player.dataset.mediaId && items[0].thumb_rel_path) player.poster = thumbUrl(items[0].thumb_rel_path);
     $(".edit-player-wrap").classList.toggle("hidden", !hasItems);
 
     const ul = $("#edit-list");
@@ -5951,7 +6476,7 @@
       if (panels.length) chips.push(`<span class="edit-chip split">${panels.length + 1}× vedle sebe</span>`);
       if (eff.transition && eff.transition !== "none") chips.push(`<span class="edit-chip tr">↔ ${escHtml(eff.transition)} ${Number(eff.transition_sec || 0.45).toFixed(2)}s</span>`);
       if (eff.speed && Math.abs(Number(eff.speed) - 1) > 0.01) chips.push(`<span class="edit-chip">${Number(eff.speed)}×</span>`);
-      if (eff.ken_burns && eff.ken_burns !== "none") chips.push(`<span class="edit-chip">Ken Burns</span>`);
+      if (eff.ken_burns && eff.ken_burns !== "none") chips.push(`<span class="edit-chip">${escHtml(KB_LABELS[eff.ken_burns] || "Ken Burns")}</span>`);
       if (eff.color_preset && eff.color_preset !== "none") chips.push(`<span class="edit-chip">${escHtml(eff.color_preset)}</span>`);
       if (eff.muted) chips.push(`<span class="edit-chip">ztlumeno</span>`);
       const splitSub = panels.length
@@ -5995,7 +6520,15 @@
         renderPhase3Edit(edit.project);
       };
       li.querySelector('[data-act="fx"]').onclick = () => {
-        edit.selectedItemId = edit.selectedItemId === it.id ? null : it.id;
+        const opening = edit.selectedItemId !== it.id;
+        edit.selectedItemId = opening ? it.id : null;
+        if (opening) {
+          const cStart = Number(it.start_sec || 0);
+          const cEnd = Number(it.end_sec != null ? it.end_sec : cStart + Number(it.length_sec || 0));
+          if (editLive.t < cStart || editLive.t >= cEnd) {
+            seekEditTime(cStart + Math.min(0.25, Number(it.length_sec || 0) * 0.2));
+          }
+        }
         renderEdit();
         if (edit.selectedItemId) $("#edit-inspector")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
       };
@@ -6060,6 +6593,7 @@
     });
     renderPhase3Edit(p);
     updateEditBadge();
+    syncLiveAfterProjectUpdate(p);
   }
 
   async function reloadEditProject() {
@@ -6087,7 +6621,11 @@
     reorderEdit(ids);
   }
 
-  // --- Přehrávač sestřihu (záběry za sebou jako hrubý střih, včetně 2–3× split-screenu a textů) ---
+  // --- Živý Canvas kompozitor v reálném čase (Ken Burns pro fotky i videa, zoom, výřezy, přechody, split-screen, texty, titulky, zvuk) ---
+
+  const clampNum = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const round3 = (v) => Math.round(v * 1000) / 1000;
+  const easeInOut = (u) => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
 
   function cssFilterForEffects(eff) {
     if (!eff) return "";
@@ -6096,220 +6634,1085 @@
     let br = 1 + Number(eff.brightness || 0);
     let ct = Number(eff.contrast != null ? eff.contrast : 1);
     let sat = Number(eff.saturation != null ? eff.saturation : 1);
-    if (preset === "vivid") { ct *= 1.1; sat *= 1.25; br *= 1.03; }
-    else if (preset === "cinematic") { ct *= 1.14; sat *= 0.88; br *= 0.97; }
+    if (preset === "vivid") { ct *= 1.1; sat *= 1.25; br += 0.02; }
+    else if (preset === "cinematic") { ct *= 1.14; sat *= 0.88; br -= 0.02; }
     else if (preset === "bw") { sat = 0; ct *= 1.15; }
     else if (preset === "warm") { parts.push("sepia(0.18)"); }
     else if (preset === "cool") { parts.push("hue-rotate(12deg)"); }
+    br = clampNum(br, 0.3, 1.8);
+    ct = clampNum(ct, 0.4, 2.2);
+    sat = clampNum(sat, 0, 2.8);
     if (Math.abs(br - 1) > 0.01) parts.push(`brightness(${br.toFixed(2)})`);
     if (Math.abs(ct - 1) > 0.01) parts.push(`contrast(${ct.toFixed(2)})`);
     if (Math.abs(sat - 1) > 0.01) parts.push(`saturate(${sat.toFixed(2)})`);
     return parts.join(" ");
   }
 
-  function updateLiveOverlayForTime(tlSec) {
-    const box = $("#edit-live-overlay");
-    if (!box) return;
-    const ovs = (edit.project && edit.project.overlays) || [];
-    const hit = ovs.find((o) => tlSec >= Number(o.start_sec) && tlSec <= Number(o.end_sec));
-    if (!hit) {
-      box.classList.add("hidden");
+  function resolveProjectAspectSize(p) {
+    const st = (p && p.settings) || {};
+    const ar = st.aspect_ratio || "auto";
+    if (ar === "9:16") return { baseW: 1080, baseH: 1920, arClass: "ar-9-16" };
+    if (ar === "16:9") return { baseW: 1920, baseH: 1080, arClass: "ar-16-9" };
+    if (ar === "1:1") return { baseW: 1080, baseH: 1080, arClass: "ar-1-1" };
+    if (ar === "4:5") return { baseW: 1080, baseH: 1350, arClass: "ar-4-5" };
+    const items = (p && p.items) || [];
+    const counts = new Map();
+    let bestCount = 0;
+    let bestW = 1920;
+    let bestH = 1080;
+    for (const it of items) {
+      if (it.media_type === "video" && it.width && it.height) {
+        const w = Number(it.width);
+        const h = Number(it.height);
+        const key = `${w}x${h}`;
+        const n = (counts.get(key) || 0) + 1;
+        counts.set(key, n);
+        if (n > bestCount) { bestCount = n; bestW = w; bestH = h; }
+      }
+    }
+    if (!bestCount) {
+      for (const it of items) {
+        if (it.width && it.height) { bestW = Number(it.width); bestH = Number(it.height); break; }
+      }
+    }
+    if (bestH > bestW) return { baseW: 1080, baseH: 1920, arClass: "ar-9-16" };
+    if (bestW === bestH) return { baseW: 1080, baseH: 1080, arClass: "ar-1-1" };
+    return { baseW: 1920, baseH: 1080, arClass: "ar-16-9" };
+  }
+
+  function recomputeEditTimings(p) {
+    if (!p || !Array.isArray(p.items)) return 0;
+    let cursor = 0;
+    p.items.forEach((it, idx) => {
+      const eff = it.effects || {};
+      const speed = clampNum(Number(eff.speed != null ? eff.speed : 1), 0.25, 4);
+      const rawLen = Math.max(0.05, Number(it.out_sec || 0) - Number(it.in_sec || 0));
+      const len = round3(rawLen / speed);
+      it.length_sec = len;
+      const tr = String(eff.transition || "none");
+      let overlap = 0;
+      if (idx > 0 && tr !== "none") {
+        const prevLen = Math.max(0, Number(p.items[idx - 1].length_sec || 0));
+        const wanted = Number(eff.transition_sec != null ? eff.transition_sec : 0.45);
+        const maxOv = Math.max(0, Math.min(prevLen, len) * 0.45);
+        overlap = maxOv >= 0.08 ? round3(Math.min(wanted, maxOv)) : 0;
+      }
+      const start = Math.max(0, cursor - overlap);
+      const end = start + len;
+      it.start_sec = round3(start);
+      it.end_sec = round3(end);
+      it.overlap_sec = overlap;
+      cursor = end;
+    });
+    p.total_sec = round3(cursor);
+    return p.total_sec;
+  }
+
+  function syncLiveCanvasSize(p) {
+    const canvas = $("#edit-live-canvas");
+    if (!canvas) return { w: 854, h: 480 };
+    const { baseW, baseH } = resolveProjectAspectSize(p);
+    const res = [360, 480, 720].includes(Number(editLive.previewRes)) ? Number(editLive.previewRes) : 480;
+    let outW;
+    let outH;
+    if (baseH > baseW) {
+      outW = res;
+      outH = Math.round((outW * baseH) / baseW);
+    } else {
+      outH = res;
+      outW = Math.round((outH * baseW) / baseH);
+    }
+    outW = Math.max(64, Math.floor(outW / 2) * 2);
+    outH = Math.max(64, Math.floor(outH / 2) * 2);
+    if (canvas.width !== outW || canvas.height !== outH) {
+      canvas.width = outW;
+      canvas.height = outH;
+    }
+    return { w: outW, h: outH };
+  }
+
+  function getLiveBuffer(key, w, h) {
+    if (!editLive[key]) editLive[key] = document.createElement("canvas");
+    const c = editLive[key];
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+    }
+    return c;
+  }
+
+  function scheduleLiveDraw() {
+    if (editLive.playing || editLive.redrawQueued) return;
+    editLive.redrawQueued = true;
+    requestAnimationFrame(() => {
+      editLive.redrawQueued = false;
+      if (!editLive.playing && state.tab === "edit") renderLiveFrame();
+    });
+  }
+
+  function loadCachedImage(primaryUrl, fallbackUrl) {
+    if (!primaryUrl && !fallbackUrl) return null;
+    const url = primaryUrl || fallbackUrl;
+    let rec = editLive.imgCache.get(url);
+    if (!rec) {
+      const img = new Image();
+      rec = { img, loaded: false, failed: false, triedFallback: false };
+      img.onload = () => {
+        rec.loaded = true;
+        scheduleLiveDraw();
+      };
+      img.onerror = () => {
+        if (!rec.triedFallback && fallbackUrl) {
+          let nextHref = fallbackUrl;
+          try { nextHref = new URL(fallbackUrl, location.href).href; } catch (_) {}
+          if (img.src !== nextHref) {
+            rec.triedFallback = true;
+            img.src = fallbackUrl;
+            return;
+          }
+        }
+        rec.failed = true;
+        scheduleLiveDraw();
+      };
+      editLive.imgCache.set(url, rec);
+      img.src = url;
+    }
+    return rec.loaded && rec.img.naturalWidth > 0 ? rec.img : null;
+  }
+
+  function getPhotoMedia(spec) {
+    const photoW = editLive.previewRes <= 480 ? 960 : 1440;
+    const online = sourceConnected(spec.source_id);
+    const fallback = spec.thumb_rel_path ? thumbUrl(spec.thumb_rel_path) : null;
+    const primary = online
+      ? `/api/media/${spec.media_id}/frame.jpg?t=0&w=${photoW}&precise=true&cache=1`
+      : (fallback || `/api/media/${spec.media_id}/frame.jpg?t=0&w=${photoW}&precise=false&cache=1`);
+    return loadCachedImage(primary, fallback);
+  }
+
+  function getFallbackVideoFrame(spec) {
+    const photoW = editLive.previewRes <= 480 ? 960 : 1440;
+    const tVal = Math.max(0, Number(spec.in_sec || 0)).toFixed(2);
+    const online = sourceConnected(spec.source_id);
+    const fallback = spec.thumb_rel_path ? thumbUrl(spec.thumb_rel_path) : null;
+    const primary = online
+      ? `/api/media/${spec.media_id}/frame.jpg?t=${tVal}&w=${photoW}&precise=false&cache=1`
+      : (fallback || `/api/media/${spec.media_id}/frame.jpg?t=${tVal}&w=${photoW}&precise=false&cache=1`);
+    return loadCachedImage(primary, fallback);
+  }
+
+  function getVideoEntry(slotKey, spec) {
+    if (!sourceConnected(spec.source_id)) {
+      return { el: null, fallbackImg: getFallbackVideoFrame(spec) };
+    }
+    const pool = $("#edit-media-pool");
+    let entry = editLive.videoPool.get(slotKey);
+    const srcUrl = `/api/media/${spec.media_id}/original`;
+    if (!entry || entry.mediaId !== spec.media_id) {
+      if (entry && entry.el) {
+        entry.el.pause();
+        entry.el.removeAttribute("src");
+        entry.el.load();
+        entry.el.remove();
+      }
+      const el = document.createElement("video");
+      el.playsInline = true;
+      el.preload = "auto";
+      el.muted = true;
+      el.src = srcUrl;
+      if (pool) pool.appendChild(el);
+      entry = { el, mediaId: spec.media_id, src: srcUrl, failed: false, desiredTime: null };
+      const syncSeek = () => {
+        if (entry.desiredTime != null && !editLive.playing && !el.seeking && Math.abs(el.currentTime - entry.desiredTime) > 0.045) {
+          try { el.currentTime = entry.desiredTime; } catch (_) {}
+        }
+        scheduleLiveDraw();
+      };
+      el.addEventListener("loadedmetadata", syncSeek);
+      el.addEventListener("loadeddata", scheduleLiveDraw);
+      el.addEventListener("canplay", scheduleLiveDraw);
+      el.addEventListener("seeked", syncSeek);
+      el.addEventListener("error", () => {
+        entry.failed = true;
+        scheduleLiveDraw();
+      });
+      editLive.videoPool.set(slotKey, entry);
+    }
+    if (entry.failed) return { el: null, fallbackImg: getFallbackVideoFrame(spec) };
+    return entry;
+  }
+
+  function getPanelMediaSource(slotKey, spec) {
+    if (spec.media_type !== "video") return getPhotoMedia(spec);
+    const entry = getVideoEntry(slotKey, spec);
+    if (entry.el && entry.el.readyState >= 2) return entry.el;
+    return entry.fallbackImg || getFallbackVideoFrame(spec);
+  }
+
+  function ensureVoAudio(vo, projectId) {
+    let a = editLive.voAudios.get(vo.id);
+    const src = `/api/projects/${projectId}/voiceovers/${encodeURIComponent(vo.id)}/file?v=${encodeURIComponent(vo.path || "")}`;
+    if (!a || a.dataset.src !== src) {
+      if (a) { a.pause(); a.remove(); }
+      a = document.createElement("audio");
+      a.preload = "auto";
+      a.dataset.src = src;
+      a.src = src;
+      $("#edit-media-pool")?.appendChild(a);
+      editLive.voAudios.set(vo.id, a);
+    }
+    return a;
+  }
+
+  function pruneMediaPool(p) {
+    const validVideos = new Set();
+    const validVos = new Set();
+    if (p && Array.isArray(p.items)) {
+      p.items.forEach((it) => {
+        const eff = it.effects || {};
+        const panels = eff.panels || [];
+        if (panels.length) {
+          [it, ...panels.slice(0, 2)].forEach((sp, k) => {
+            if (sp.media_type === "video") validVideos.add(`${it.id}_p${k}_${sp.media_id}`);
+          });
+        } else if (it.media_type === "video") {
+          validVideos.add(`${it.id}_p0_${it.media_id}`);
+        }
+      });
+    }
+    for (const [key, entry] of editLive.videoPool.entries()) {
+      if (!validVideos.has(key)) {
+        if (entry.el) {
+          entry.el.pause();
+          entry.el.removeAttribute("src");
+          entry.el.load();
+          entry.el.remove();
+        }
+        editLive.videoPool.delete(key);
+      }
+    }
+    if (p && Array.isArray(p.voiceovers)) {
+      p.voiceovers.forEach((vo) => validVos.add(vo.id));
+    }
+    for (const [vid, a] of editLive.voAudios.entries()) {
+      if (!validVos.has(vid)) {
+        a.pause();
+        a.remove();
+        editLive.voAudios.delete(vid);
+      }
+    }
+    const mus = p && p.music;
+    if (!mus) {
+      if (editLive.musicAudio) {
+        editLive.musicAudio.pause();
+        editLive.musicAudio.remove();
+        editLive.musicAudio = null;
+      }
+    } else {
+      const mSrc = `/api/projects/${p.id}/music/file?v=${encodeURIComponent(mus.path || "")}`;
+      if (!editLive.musicAudio) {
+        editLive.musicAudio = document.createElement("audio");
+        editLive.musicAudio.preload = "auto";
+        $("#edit-media-pool")?.appendChild(editLive.musicAudio);
+      }
+      if (editLive.musicAudio.dataset.src !== mSrc) {
+        editLive.musicAudio.dataset.src = mSrc;
+        editLive.musicAudio.src = mSrc;
+      }
+    }
+  }
+
+  function findActivePlaybackState(p, t) {
+    const items = (p && p.items) || [];
+    if (!items.length) return { idx: -1, curr: null, prev: null, u: 0 };
+    const total = Number(p.total_sec || 0);
+    const tc = clampNum(t, 0, Math.max(0, total));
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      const s = Number(it.start_sec || 0);
+      const e = Number(it.end_sec != null ? it.end_sec : s + Number(it.length_sec || 0));
+      const ov = Number(it.overlap_sec || 0);
+      if (i > 0 && ov > 0.01 && tc >= s && tc < Number(items[i - 1].end_sec || s + ov)) {
+        const u = clampNum((tc - s) / ov, 0, 1);
+        return { idx: i, curr: it, prev: items[i - 1], u };
+      }
+      if (tc >= s && (tc < e || i === items.length - 1)) {
+        return { idx: i, curr: it, prev: null, u: 0 };
+      }
+    }
+    return { idx: 0, curr: items[0], prev: null, u: 0 };
+  }
+
+  function setCtxFilter(ctx, flt) {
+    try { ctx.filter = flt || "none"; } catch (_) {}
+  }
+
+  function drawPanelToCtx(ctx, mediaSource, spec, eff, boxX, boxY, boxW, boxH, localT, clipLen, settings, isSplitCell) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(boxX, boxY, boxW, boxH);
+    ctx.clip();
+    ctx.fillStyle = settings.split_bg || "#0b0d14";
+    ctx.fillRect(boxX, boxY, boxW, boxH);
+
+    if (!mediaSource) {
+      ctx.fillStyle = "#64748b";
+      ctx.font = `600 ${Math.max(12, Math.round(boxH * 0.04))}px system-ui, sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("Načítám…", boxX + boxW / 2, boxY + boxH / 2);
+      ctx.restore();
       return;
     }
-    box.className = `edit-live-overlay pos-${hit.position || "center"}`;
-    box.textContent = hit.text;
-    box.style.color = hit.color || "#FFFFFF";
-    const bgOn = ["pill", "lower_third", "caption"].includes(hit.style || "title");
-    box.style.background = bgOn ? "rgba(0,0,0,0.58)" : "transparent";
+
+    const sw = mediaSource.videoWidth || mediaSource.naturalWidth;
+    const sh = mediaSource.videoHeight || mediaSource.naturalHeight;
+    if (!sw || !sh) {
+      ctx.restore();
+      return;
+    }
+
+    const p = clampNum(localT / Math.max(0.001, clipLen), 0, 1);
+    const fit = isSplitCell ? "cover" : ((eff.fit_mode && eff.fit_mode !== "auto") ? eff.fit_mode : (settings.fit_mode || "cover"));
+    const baseZoom = clampNum(Number(eff.zoom != null ? eff.zoom : 1), 1, 2.5);
+    let cx = 0.5;
+    if (eff.crop_x != null) cx = clampNum(Number(eff.crop_x), 0, 1);
+    else if (eff.auto_face_crop !== false && spec.face_crop_x != null) cx = clampNum(Number(spec.face_crop_x), 0, 1);
+    const cy = clampNum(Number(eff.crop_y != null ? eff.crop_y : 0.5), 0, 1);
+    const kb = eff.ken_burns || "none";
+
+    let z = baseZoom;
+    let fx = cx;
+    let fy = cy;
+    let coverFx = cx;
+    if (kb === "zoom_in") {
+      const z1 = Math.min(3.0, baseZoom * 1.20);
+      z = baseZoom + (z1 - baseZoom) * p;
+    } else if (kb === "zoom_out") {
+      const z0 = Math.min(3.0, baseZoom * 1.20);
+      z = z0 - (z0 - baseZoom) * p;
+    } else if (kb === "pan_left") {
+      z = Math.min(3.0, Math.max(1.18, baseZoom * 1.15));
+      fx = 1 - p;
+      coverFx = 0.5;
+    } else if (kb === "pan_right") {
+      z = Math.min(3.0, Math.max(1.18, baseZoom * 1.15));
+      fx = p;
+      coverFx = 0.5;
+    }
+
+    const flt = cssFilterForEffects(eff);
+    ctx.translate(boxX, boxY);
+    ctx.translate(-boxW * (z - 1) * fx, -boxH * (z - 1) * fy);
+    ctx.scale(z, z);
+
+    if (fit === "cover") {
+      const s = Math.max(boxW / sw, boxH / sh);
+      const dw = sw * s;
+      const dh = sh * s;
+      const dx = -(dw - boxW) * coverFx;
+      const dy = -(dh - boxH) * cy;
+      setCtxFilter(ctx, flt || "none");
+      ctx.drawImage(mediaSource, dx, dy, dw, dh);
+    } else if (fit === "blur_bg") {
+      const sBg = Math.max(boxW / sw, boxH / sh);
+      const dwBg = sw * sBg;
+      const dhBg = sh * sBg;
+      const bgExpand = 1.08;
+      const blurPx = Math.max(6, Math.round(boxH * 0.032));
+      setCtxFilter(ctx, (flt ? `${flt} ` : "") + `blur(${blurPx}px)`);
+      ctx.drawImage(
+        mediaSource,
+        -(dwBg * bgExpand - boxW) / 2,
+        -(dhBg * bgExpand - boxH) / 2,
+        dwBg * bgExpand,
+        dhBg * bgExpand
+      );
+      const sFg = Math.min(boxW / sw, boxH / sh);
+      const dwFg = sw * sFg;
+      const dhFg = sh * sFg;
+      setCtxFilter(ctx, flt || "none");
+      ctx.drawImage(mediaSource, (boxW - dwFg) / 2, (boxH - dhFg) / 2, dwFg, dhFg);
+    } else {
+      const sFg = Math.min(boxW / sw, boxH / sh);
+      const dwFg = sw * sFg;
+      const dhFg = sh * sFg;
+      setCtxFilter(ctx, flt || "none");
+      ctx.drawImage(mediaSource, (boxW - dwFg) / 2, (boxH - dhFg) / 2, dwFg, dhFg);
+    }
+
+    setCtxFilter(ctx, "none");
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const preset = eff.color_preset || "none";
+    if (preset === "warm" || preset === "cool" || preset === "cinematic") {
+      ctx.globalCompositeOperation = "soft-light";
+      ctx.fillStyle =
+        preset === "warm" ? "rgba(255, 145, 50, 0.14)" :
+        preset === "cool" ? "rgba(50, 130, 255, 0.14)" : "rgba(20, 45, 95, 0.12)";
+      ctx.fillRect(boxX, boxY, boxW, boxH);
+    }
+    ctx.restore();
+  }
+
+  function renderClipSlotToCtx(ctx, item, localT, w, h, settings) {
+    const eff = item.effects || {};
+    const panels = eff.panels || [];
+    const clipLen = Math.max(0.15, Number(item.length_sec || 0.15));
+    if (panels.length) {
+      ctx.fillStyle = settings.split_bg || "#0b0d14";
+      ctx.fillRect(0, 0, w, h);
+      const allSpecs = [item, ...panels.slice(0, 2)];
+      const k = allSpecs.length;
+      const gap = Math.max(0, Math.round((Number(settings.split_gap != null ? settings.split_gap : 8) * w) / 1920));
+      const cellW = Math.max(16, Math.floor((w - gap * (k - 1)) / k));
+      const totalPanelsW = cellW * k + gap * (k - 1);
+      const xStart = Math.max(0, Math.floor((w - totalPanelsW) / 2));
+      allSpecs.forEach((sp, j) => {
+        const pEff = j === 0 ? eff : sp;
+        const slotKey = `${item.id}_p${j}_${sp.media_id}`;
+        const src = getPanelMediaSource(slotKey, sp);
+        drawPanelToCtx(ctx, src, sp, pEff, xStart + j * (cellW + gap), 0, cellW, h, localT, clipLen, settings, true);
+      });
+      return;
+    }
+    const slotKey = `${item.id}_p0_${item.media_id}`;
+    const src = getPanelMediaSource(slotKey, item);
+    drawPanelToCtx(ctx, src, item, eff, 0, 0, w, h, localT, clipLen, settings, false);
+  }
+
+  function compositeTransition(ctx, bufA, bufB, tr, u, w, h) {
+    ctx.save();
+    if (tr === "fadeblack" || tr === "fadewhite") {
+      ctx.fillStyle = tr === "fadewhite" ? "#ffffff" : "#000000";
+      ctx.fillRect(0, 0, w, h);
+      if (u < 0.5) {
+        ctx.globalAlpha = clampNum(1 - 2 * u, 0, 1);
+        ctx.drawImage(bufA, 0, 0);
+      } else {
+        ctx.globalAlpha = clampNum(2 * u - 1, 0, 1);
+        ctx.drawImage(bufB, 0, 0);
+      }
+      ctx.restore();
+      return;
+    }
+    if (tr === "slideleft" || tr === "smoothleft") {
+      const e = tr === "smoothleft" ? easeInOut(u) : u;
+      ctx.drawImage(bufA, -w * e, 0);
+      ctx.drawImage(bufB, w * (1 - e), 0);
+      ctx.restore();
+      return;
+    }
+    if (tr === "slideright" || tr === "smoothright") {
+      const e = tr === "smoothright" ? easeInOut(u) : u;
+      ctx.drawImage(bufA, w * e, 0);
+      ctx.drawImage(bufB, -w * (1 - e), 0);
+      ctx.restore();
+      return;
+    }
+    if (tr === "wipeleft") {
+      ctx.drawImage(bufA, 0, 0);
+      ctx.beginPath();
+      ctx.rect(w * (1 - u), 0, w * u, h);
+      ctx.clip();
+      ctx.drawImage(bufB, 0, 0);
+      ctx.restore();
+      return;
+    }
+    if (tr === "wiperight") {
+      ctx.drawImage(bufA, 0, 0);
+      ctx.beginPath();
+      ctx.rect(0, 0, w * u, h);
+      ctx.clip();
+      ctx.drawImage(bufB, 0, 0);
+      ctx.restore();
+      return;
+    }
+    if (tr === "wipeup") {
+      ctx.drawImage(bufA, 0, 0);
+      ctx.beginPath();
+      ctx.rect(0, h * (1 - u), w, h * u);
+      ctx.clip();
+      ctx.drawImage(bufB, 0, 0);
+      ctx.restore();
+      return;
+    }
+    if (tr === "wipedown") {
+      ctx.drawImage(bufA, 0, 0);
+      ctx.beginPath();
+      ctx.rect(0, 0, w, h * u);
+      ctx.clip();
+      ctx.drawImage(bufB, 0, 0);
+      ctx.restore();
+      return;
+    }
+    if (tr === "zoomin") {
+      const s = 1 + 0.45 * u;
+      ctx.save();
+      ctx.translate(w / 2, h / 2);
+      ctx.scale(s, s);
+      ctx.drawImage(bufA, -w / 2, -h / 2);
+      ctx.restore();
+      ctx.globalAlpha = clampNum(u, 0, 1);
+      ctx.drawImage(bufB, 0, 0);
+      ctx.restore();
+      return;
+    }
+    if (tr === "circleopen") {
+      ctx.drawImage(bufA, 0, 0);
+      const maxR = Math.hypot(w / 2, h / 2);
+      ctx.beginPath();
+      ctx.arc(w / 2, h / 2, Math.max(0.5, u * maxR), 0, Math.PI * 2);
+      ctx.clip();
+      ctx.drawImage(bufB, 0, 0);
+      ctx.restore();
+      return;
+    }
+    // fade / dissolve
+    ctx.drawImage(bufA, 0, 0);
+    ctx.globalAlpha = clampNum(u, 0, 1);
+    ctx.drawImage(bufB, 0, 0);
+    ctx.restore();
+  }
+
+  function fillRoundedRect(ctx, x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+    ctx.lineTo(x + w, y + h - rr);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+    ctx.lineTo(x + rr, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+    ctx.lineTo(x, y + rr);
+    ctx.quadraticCurveTo(x, y, x + rr, y);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function wrapCanvasLines(ctx, text, maxW) {
+    const out = [];
+    String(text || "").split(/\r?\n/).forEach((para) => {
+      const words = para.trim().split(/\s+/).filter(Boolean);
+      if (!words.length) return;
+      let line = words[0];
+      for (let i = 1; i < words.length; i++) {
+        const test = `${line} ${words[i]}`;
+        if (ctx.measureText(test).width <= maxW) line = test;
+        else { out.push(line); line = words[i]; }
+      }
+      out.push(line);
+    });
+    return out.length ? out : [String(text || "")];
+  }
+
+  function drawLiveOverlays(ctx, p, tlSec, w, h) {
+    const ovs = ((p && p.overlays) || []).filter((o) => tlSec >= Number(o.start_sec) && tlSec <= Number(o.end_sec));
+    if (!ovs.length) return;
+    ovs.forEach((ov) => {
+      ctx.save();
+      const fontSize = Math.max(13, Math.round((Number(ov.font_size || 64) * h) / 1080));
+      ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
+      const lines = wrapCanvasLines(ctx, ov.text, w * 0.84);
+      const lineH = Math.round(fontSize * 1.24);
+      const blockH = lines.length * lineH;
+      const maxLineW = Math.max(...lines.map((l) => ctx.measureText(l).width), 20);
+      const pos = ov.position || "center";
+      const style = ov.style || "title";
+      const padX = Math.round(fontSize * 0.45);
+      const padY = Math.round(fontSize * 0.25);
+
+      let cx = w / 2;
+      let startY = h / 2 - blockH / 2 + lineH / 2;
+      ctx.textAlign = "center";
+      if (pos === "top") startY = h * 0.1 + lineH / 2;
+      else if (pos === "bottom") startY = h * 0.86 - blockH + lineH / 2;
+      else if (pos === "lower_third") {
+        startY = h * 0.86 - blockH + lineH / 2;
+        cx = w * 0.07 + padX;
+        ctx.textAlign = "left";
+      }
+      ctx.textBaseline = "middle";
+
+      if (["pill", "lower_third", "caption"].includes(style)) {
+        const bx = pos === "lower_third" ? w * 0.07 : w / 2 - maxLineW / 2 - padX;
+        const by = startY - lineH / 2 - padY;
+        ctx.fillStyle = ov.bg_color || "#000000";
+        ctx.globalAlpha = ov.bg_opacity != null ? Number(ov.bg_opacity) : 0.6;
+        fillRoundedRect(ctx, bx, by, maxLineW + padX * 2, blockH + padY * 2, Math.round(fontSize * 0.28));
+        ctx.globalAlpha = 1;
+      }
+
+      const outline = Math.max(1, Math.round((Number(ov.outline != null ? ov.outline : 3) * h) / 1080));
+      ctx.lineJoin = "round";
+      ctx.strokeStyle = "rgba(0,0,0,0.85)";
+      ctx.lineWidth = outline * 2;
+      ctx.fillStyle = ov.color || "#FFFFFF";
+      lines.forEach((line, li) => {
+        const y = startY + li * lineH;
+        if (outline > 0) ctx.strokeText(line, cx, y);
+        ctx.fillText(line, cx, y);
+      });
+      ctx.restore();
+    });
+  }
+
+  function drawLiveSubtitles(ctx, p, tlSec, w, h) {
+    const st = (p && p.settings) || {};
+    const subSrc = st.subtitle_source || "auto";
+    if (subSrc === "none" || !editLive.subtitles.length) return;
+    const hit = editLive.subtitles.find((c) => {
+      if (tlSec < Number(c.start) || tlSec > Number(c.end)) return false;
+      if (subSrc === "voiceover") return c.source === "voiceover";
+      if (subSrc === "clips") return c.source === "clip";
+      return true;
+    });
+    if (!hit) return;
+
+    ctx.save();
+    const style = st.subtitle_style || "reels_bold";
+    const pos = st.subtitle_position || "bottom";
+    const fontSize = Math.max(13, Math.round(((Number(st.subtitle_size || 56) * h) / 1080) * (style === "reels_bold" || style === "karaoke" ? 1.0 : 0.86)));
+    ctx.font = `800 ${fontSize}px system-ui, -apple-system, sans-serif`;
+    const lines = wrapCanvasLines(ctx, hit.text, w * 0.86).slice(0, 3);
+    const lineH = Math.round(fontSize * 1.25);
+    const blockH = lines.length * lineH;
+    const baseY = pos === "top" ? h * 0.14 : pos === "center" ? h * 0.5 - blockH / 2 + lineH / 2 : h * 0.88 - blockH + lineH / 2;
+
+    if (style === "minimal" || style === "classic") {
+      const maxW = Math.max(...lines.map((l) => ctx.measureText(l).width), 20);
+      const padX = Math.round(fontSize * 0.42);
+      const padY = Math.round(fontSize * 0.22);
+      ctx.fillStyle = "rgba(0, 0, 0, 0.62)";
+      fillRoundedRect(ctx, w / 2 - maxW / 2 - padX, baseY - lineH / 2 - padY, maxW + padX * 2, blockH + padY * 2, Math.round(fontSize * 0.25));
+    }
+
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.9)";
+    ctx.lineWidth = Math.max(2, Math.round(fontSize * 0.18));
+    const fgColor = st.subtitle_color || "#FFFFFF";
+    const hiColor = st.subtitle_highlight || "#FFE135";
+
+    if (style === "karaoke") {
+      const words = String(hit.text || "").trim().split(/\s+/).filter(Boolean);
+      const prog = clampNum((tlSec - Number(hit.start)) / Math.max(0.1, Number(hit.end) - Number(hit.start)), 0, 0.999);
+      const activeIdx = Math.floor(prog * words.length);
+      let wordOffset = 0;
+      lines.forEach((line, li) => {
+        const lWords = line.split(" ");
+        const totalLineW = ctx.measureText(line).width;
+        let xCur = w / 2 - totalLineW / 2;
+        const y = baseY + li * lineH;
+        ctx.textAlign = "left";
+        lWords.forEach((wd, wi) => {
+          const piece = wi < lWords.length - 1 ? `${wd} ` : wd;
+          const isAct = (wordOffset + wi) <= activeIdx;
+          ctx.fillStyle = isAct ? hiColor : fgColor;
+          ctx.strokeText(piece, xCur, y);
+          ctx.fillText(piece, xCur, y);
+          xCur += ctx.measureText(piece).width;
+        });
+        wordOffset += lWords.length;
+      });
+    } else {
+      ctx.textAlign = "center";
+      ctx.fillStyle = fgColor;
+      lines.forEach((line, li) => {
+        const y = baseY + li * lineH;
+        ctx.strokeText(line, w / 2, y);
+        ctx.fillText(line, w / 2, y);
+      });
+    }
+    ctx.restore();
+  }
+
+  function renderLiveFrame() {
+    const canvas = $("#edit-live-canvas");
+    const p = edit.project;
+    if (!canvas || !p || !(p.items || []).length) {
+      if (canvas) canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+    const { w, h } = syncLiveCanvasSize(p);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const st = p.settings || {};
+    const act = findActivePlaybackState(p, editLive.t);
+    ctx.fillStyle = st.split_bg || "#0b0d14";
+    ctx.fillRect(0, 0, w, h);
+
+    if (act.curr && act.prev && act.u > 0) {
+      const bufA = getLiveBuffer("bufA", w, h);
+      const bufB = getLiveBuffer("bufB", w, h);
+      const ctxA = bufA.getContext("2d");
+      const ctxB = bufB.getContext("2d");
+      const localA = Math.max(0, editLive.t - Number(act.prev.start_sec || 0));
+      const localB = Math.max(0, editLive.t - Number(act.curr.start_sec || 0));
+      renderClipSlotToCtx(ctxA, act.prev, localA, w, h, st);
+      renderClipSlotToCtx(ctxB, act.curr, localB, w, h, st);
+      const tr = String((act.curr.effects && act.curr.effects.transition) || "fade");
+      compositeTransition(ctx, bufA, bufB, tr, act.u, w, h);
+    } else if (act.curr) {
+      const localT = Math.max(0, editLive.t - Number(act.curr.start_sec || 0));
+      renderClipSlotToCtx(ctx, act.curr, localT, w, h, st);
+      if (act.idx === 0) {
+        const eff0 = act.curr.effects || {};
+        const tr0 = String(eff0.transition || "none");
+        const trSec = Number(eff0.transition_sec || 0.45);
+        if (["fade", "fadeblack", "fadewhite"].includes(tr0) && trSec > 0.05 && localT < trSec) {
+          ctx.save();
+          ctx.fillStyle = tr0 === "fadewhite" ? "#ffffff" : "#000000";
+          ctx.globalAlpha = clampNum(1 - localT / trSec, 0, 1);
+          ctx.fillRect(0, 0, w, h);
+          ctx.restore();
+        }
+      }
+    }
+
+    drawLiveOverlays(ctx, p, editLive.t, w, h);
+    drawLiveSubtitles(ctx, p, editLive.t, w, h);
+
+    const badge = $("#edit-live-badge");
+    if (badge) {
+      if (act.curr) {
+        const trLabel = act.prev ? ` · ${act.curr.effects.transition}` : "";
+        badge.textContent = `${act.idx + 1}/${p.items.length} · ${w}×${h}${trLabel}`;
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+    }
+  }
+
+  function pauseAllPoolMedia() {
+    for (const entry of editLive.videoPool.values()) {
+      if (entry.el && !entry.el.paused) entry.el.pause();
+    }
+    if (editLive.musicAudio && !editLive.musicAudio.paused) editLive.musicAudio.pause();
+    for (const a of editLive.voAudios.values()) {
+      if (!a.paused) a.pause();
+    }
+  }
+
+  function syncMediaAtTime(t, isPlaying) {
+    const p = edit.project;
+    if (!p || !(p.items || []).length) {
+      pauseAllPoolMedia();
+      return;
+    }
+    const items = p.items;
+    const act = findActivePlaybackState(p, t);
+    const mus = p.music;
+    const musicOnly = mus && (mus.audio_mode || "music") === "music";
+    const activeEntries = new Map();
+
+    const registerSlot = (item, weight) => {
+      if (!item) return;
+      const eff = item.effects || {};
+      const panels = eff.panels || [];
+      const specs = panels.length ? [item, ...panels.slice(0, 2)] : [item];
+      const localT = Math.max(0, t - Number(item.start_sec || 0));
+      specs.forEach((sp, k) => {
+        if (sp.media_type !== "video") return;
+        const pEff = k === 0 ? eff : sp;
+        const slotKey = `${item.id}_p${k}_${sp.media_id}`;
+        const entry = getVideoEntry(slotKey, sp);
+        if (!entry.el || entry.failed) return;
+        const speed = clampNum(Number(pEff.speed != null ? pEff.speed : 1), 0.25, 4);
+        const rawNeed = Number(sp.in_sec || 0) + localT * speed;
+        const maxDur = sp.duration_sec ? Number(sp.duration_sec) - 0.02 : 1e9;
+        const expectedSrc = clampNum(rawNeed, 0, Math.max(0, maxDur));
+        const muted = musicOnly || Boolean(pEff.muted) || (k > 0 && pEff.muted !== false);
+        const vol = muted ? 0 : clampNum(Number(pEff.volume != null ? pEff.volume : 1) * weight, 0, 1);
+        activeEntries.set(slotKey, { entry, expectedSrc, speed, vol });
+      });
+    };
+
+    if (act.prev && act.u > 0) {
+      registerSlot(act.prev, 1 - act.u);
+      registerSlot(act.curr, act.u);
+    } else if (act.curr) {
+      registerSlot(act.curr, 1);
+    }
+
+    // Přednačíst následující klip 1.5 s před střihem
+    if (act.idx >= 0 && act.idx + 1 < items.length) {
+      const nxt = items[act.idx + 1];
+      if (Number(nxt.start_sec || 0) - t <= 1.5) {
+        if (nxt.media_type === "video") getVideoEntry(`${nxt.id}_p0_${nxt.media_id}`, nxt);
+        else getPhotoMedia(nxt);
+      }
+    }
+
+    for (const [key, entry] of editLive.videoPool.entries()) {
+      const el = entry.el;
+      if (!el || entry.failed) continue;
+      const specAct = activeEntries.get(key);
+      if (!specAct) {
+        if (!el.paused) el.pause();
+        continue;
+      }
+      entry.desiredTime = specAct.expectedSrc;
+      try { el.playbackRate = specAct.speed; } catch (_) {}
+      el.muted = specAct.vol <= 0.001;
+      el.volume = specAct.vol;
+      if (isPlaying) {
+        if (!el.seeking && el.readyState >= 1 && Math.abs(el.currentTime - specAct.expectedSrc) > 0.25) {
+          try { el.currentTime = specAct.expectedSrc; } catch (_) {}
+        }
+        if (el.paused && el.readyState >= 2) {
+          el.play().catch(() => {});
+        }
+      } else {
+        if (!el.paused) el.pause();
+        if (!el.seeking && el.readyState >= 1 && Math.abs(el.currentTime - specAct.expectedSrc) > 0.035) {
+          try { el.currentTime = specAct.expectedSrc; } catch (_) {}
+        }
+      }
+    }
+
+    if (!isPlaying) {
+      if (editLive.musicAudio && !editLive.musicAudio.paused) editLive.musicAudio.pause();
+      for (const a of editLive.voAudios.values()) if (!a.paused) a.pause();
+      return;
+    }
+
+    // Dabing + auto-ducking hudby
+    let anyVoActive = false;
+    (p.voiceovers || []).forEach((vo) => {
+      const voStart = Number(vo.start_sec || 0);
+      const voIn = Number(vo.in_sec || 0);
+      const voLen = vo.out_sec != null ? Math.max(0.1, Number(vo.out_sec) - voIn) : (Number(vo.duration_sec || 0) || 1e9);
+      const active = t >= voStart && t < voStart + voLen;
+      const a = ensureVoAudio(vo, p.id);
+      if (active) {
+        anyVoActive = true;
+        const targetPos = voIn + (t - voStart);
+        a.volume = clampNum(Number(vo.volume != null ? vo.volume : 1.15), 0, 1);
+        if (a.readyState >= 1 && !a.seeking && Math.abs(a.currentTime - targetPos) > 0.25) {
+          try { a.currentTime = targetPos; } catch (_) {}
+        }
+        if (a.paused && a.readyState >= 2) a.play().catch(() => {});
+      } else if (!a.paused) {
+        a.pause();
+      }
+    });
+
+    if (mus && editLive.musicAudio && (mus.audio_mode || "music") !== "original") {
+      const ma = editLive.musicAudio;
+      const targetPos = Math.max(0, Number(mus.offset_sec || 0) + t);
+      const dur = Number(mus.analysis && mus.analysis.duration) || ma.duration || 1e9;
+      if (targetPos < dur) {
+        const duckDb = Number((p.settings || {}).music_ducking_db != null ? p.settings.music_ducking_db : -12);
+        const duck = anyVoActive ? Math.pow(10, duckDb / 20) : 1.0;
+        ma.volume = clampNum(Number(mus.volume != null ? mus.volume : 1) * duck, 0, 1);
+        if (ma.readyState >= 1 && !ma.seeking && Math.abs(ma.currentTime - targetPos) > 0.25) {
+          try { ma.currentTime = targetPos; } catch (_) {}
+        }
+        if (ma.paused && ma.readyState >= 2) ma.play().catch(() => {});
+      } else if (!ma.paused) {
+        ma.pause();
+      }
+    } else if (editLive.musicAudio && !editLive.musicAudio.paused) {
+      editLive.musicAudio.pause();
+    }
+  }
+
+  function updateLiveTransportUI() {
+    const p = edit.project;
+    const total = Number((p && p.total_sec) || 0);
+    const items = (p && p.items) || [];
+    const tcEl = $("#edit-live-tc");
+    if (tcEl) tcEl.textContent = `${fmtTc(editLive.t, true)} / ${fmtTc(total, true)}`;
+    const scrub = $("#edit-scrubber");
+    if (scrub && !editLive.scrubbing) {
+      scrub.disabled = !items.length;
+      scrub.value = total > 0 ? String(Math.round(clampNum(editLive.t / total, 0, 1) * 1000)) : "0";
+    }
+    const ph = $("#tl-playhead");
+    if (ph) {
+      const pct = total > 0 ? clampNum((editLive.t / total) * 100, 0, 100) : 0;
+      ph.style.left = `${pct}%`;
+    }
+    const act = findActivePlaybackState(p, editLive.t);
+    if (edit.playIdx !== act.idx) {
+      edit.playIdx = act.idx;
+      $$("#edit-list .edit-item").forEach((el, i) => el.classList.toggle("playing", i === act.idx));
+      $$(".tl-block.clip").forEach((el, i) => el.classList.toggle("playing", i === act.idx));
+    }
+    const np = $("#edit-now-playing");
+    if (np) {
+      if (act.curr) {
+        const it = act.curr;
+        const panels = (it.effects && it.effects.panels) || [];
+        np.textContent =
+          `${act.idx + 1}/${items.length} · ${panels.length ? `[${panels.length + 1}× vedle sebe] ` : ""}${it.filename}` +
+          `${it.media_type === "video" ? ` · ${fmtTc(it.in_sec, true)} – ${fmtTc(it.out_sec, true)}` : ""}`;
+      } else {
+        np.textContent = "Vyberte záběr, nebo přehrajte celý sestřih za sebou.";
+      }
+    }
+  }
+
+  function updateLoopBtnUI() {
+    const btn = $("#edit-loop-clip");
+    if (!btn) return;
+    btn.classList.toggle("active", Boolean(editLive.loopSelected));
+    btn.setAttribute("aria-pressed", editLive.loopSelected ? "true" : "false");
   }
 
   function stopEditPlayback() {
     edit.playAll = false;
+    editLive.playing = false;
+    if (editLive.rafId != null) {
+      cancelAnimationFrame(editLive.rafId);
+      editLive.rafId = null;
+    }
     clearTimeout(edit.stillTimer);
-    if (edit.clock) {
-      edit.tlTime = currentTimelineTime();
-      edit.clock = null;
-    }
-    const v = $("#edit-player");
-    if (v) v.pause();
-    const split = $("#edit-split-stage");
-    if (split) {
-      split.querySelectorAll("video").forEach((sv) => sv.pause());
-    }
-    $("#edit-play-all").innerHTML = `${icon("play")}Přehrát celý sestřih`;
+    pauseAllPoolMedia();
+    const playBtn = $("#edit-play-all");
+    if (playBtn) playBtn.innerHTML = `${icon("play")}Přehrát`;
+    updateLiveTransportUI();
   }
 
-  function playEditItem(idx, all, offset = 0, paused = false) {
+  function seekEditTime(sec, opts = {}) {
+    const p = edit.project;
+    const total = Number((p && p.total_sec) || 0);
+    editLive.t = clampNum(Number(sec) || 0, 0, Math.max(0, total));
+    syncMediaAtTime(editLive.t, editLive.playing);
+    updateLiveTransportUI();
+    if (opts.redraw !== false) renderLiveFrame();
+  }
+
+  function startEditPlayback(fromSec = null, opts = {}) {
+    const p = edit.project;
+    const items = (p && p.items) || [];
+    if (!items.length) return;
+    if (opts.loopSelected != null) {
+      editLive.loopSelected = Boolean(opts.loopSelected);
+      updateLoopBtnUI();
+    }
+    const musAudio = $("#edit-music-audio");
+    if (musAudio && !musAudio.paused) musAudio.pause();
+    const total = Math.max(0.05, Number(p.total_sec || 0));
+    if (fromSec != null) {
+      editLive.t = clampNum(Number(fromSec) || 0, 0, total);
+    } else if (editLive.t >= total - 0.04) {
+      editLive.t = 0;
+    }
+    if (editLive.loopSelected) {
+      const sel = items.find((x) => x.id === edit.selectedItemId) || findActivePlaybackState(p, editLive.t).curr || items[0];
+      if (sel) {
+        edit.selectedItemId = sel.id;
+        const cStart = Number(sel.start_sec || 0);
+        const cEnd = Number(sel.end_sec != null ? sel.end_sec : cStart + Number(sel.length_sec || 0));
+        if (editLive.t < cStart || editLive.t >= cEnd - 0.02) editLive.t = cStart;
+      }
+    }
+    if (editLive.rafId != null) cancelAnimationFrame(editLive.rafId);
+    editLive.playing = true;
+    edit.playAll = !editLive.loopSelected;
+    editLive.lastPerf = performance.now();
+    const playBtn = $("#edit-play-all");
+    if (playBtn) playBtn.innerHTML = `${icon("stop")}Zastavit`;
+
+    syncMediaAtTime(editLive.t, true);
+    renderLiveFrame();
+    updateLiveTransportUI();
+
+    const tick = (now) => {
+      if (!editLive.playing) return;
+      const dt = clampNum((now - editLive.lastPerf) / 1000, 0, 0.1);
+      editLive.lastPerf = now;
+      const proj = edit.project;
+      const projItems = (proj && proj.items) || [];
+      const projTotal = Number((proj && proj.total_sec) || 0);
+      if (!projItems.length || projTotal <= 0) {
+        stopEditPlayback();
+        return;
+      }
+      editLive.t += dt;
+      if (editLive.loopSelected) {
+        const sel = projItems.find((x) => x.id === edit.selectedItemId) || projItems[0];
+        const cStart = Number(sel.start_sec || 0);
+        const cLen = Math.max(0.1, Number(sel.length_sec || 0.5));
+        const cEnd = Number(sel.end_sec != null ? sel.end_sec : cStart + cLen);
+        if (editLive.t >= cEnd) {
+          editLive.t = cStart + ((editLive.t - cStart) % cLen);
+        }
+      } else if (editLive.t >= projTotal) {
+        editLive.t = projTotal;
+        syncMediaAtTime(editLive.t, false);
+        renderLiveFrame();
+        stopEditPlayback();
+        return;
+      }
+      syncMediaAtTime(editLive.t, true);
+      renderLiveFrame();
+      updateLiveTransportUI();
+      editLive.rafId = requestAnimationFrame(tick);
+    };
+    editLive.rafId = requestAnimationFrame(tick);
+  }
+
+  function playEditItem(idx, all) {
     const items = edit.project ? edit.project.items : [];
     if (idx < 0 || idx >= items.length) {
       stopEditPlayback();
-      if (idx >= items.length && edit.project) edit.tlTime = Number(edit.project.total_sec) || 0;
-      edit.playIdx = -1;
-      $("#edit-now-playing").textContent = "Konec sestřihu.";
-      updateLiveOverlayForTime(-1);
-      renderEdit();
       return;
     }
-    edit.playAll = all && !paused;
-    edit.playIdx = idx;
-    clearTimeout(edit.stillTimer);
     const it = items[idx];
-    const eff = it.effects || {};
-    const panels = eff.panels || [];
-    const len = Math.max(0.1, Number(it.length_sec) || 0.1);
-    // U videa kousek před koncem, jinak by kontrola konce záběru vrátila přehrávač na začátek
-    offset = Math.max(0, Math.min(len - (it.media_type === "video" ? 0.1 : 0.01), Number(offset) || 0));
-    const speed = Math.max(0.25, Number(eff.speed || 1));
-    const tlStart = Number(it.start_sec || 0);
-    edit.tlTime = tlStart + offset;
-    // Fotky a split-screen nemají vlastní čas — jezdec posouvají hodiny
-    edit.clock = null;
-    const startClock = () => {
-      if (!paused) edit.clock = { t0: performance.now(), base: tlStart + offset, end: tlStart + len };
-    };
-    const v = $("#edit-player");
-    const still = $("#edit-player-still");
-    const split = $("#edit-split-stage");
-    $$("#edit-list .edit-item").forEach((el, i) => el.classList.toggle("playing", i === idx));
-    $$(".tl-block.clip").forEach((el, i) => el.classList.toggle("playing", i === idx));
-    $("#edit-now-playing").textContent =
-      `${idx + 1}/${items.length} · ${panels.length ? `[${panels.length + 1}× vedle sebe] ` : ""}${it.filename}` +
-      `${it.media_type === "video" ? ` · ${fmtTc(it.in_sec, true)} – ${fmtTc(it.out_sec, true)}` : ""}`;
-    if (edit.playAll) $("#edit-play-all").innerHTML = `${icon("stop")}Zastavit`;
-    else $("#edit-play-all").innerHTML = `${icon("play")}Přehrát celý sestřih`;
-
-    updateLiveOverlayForTime(tlStart + Math.max(offset, Math.min(0.2, len / 2)));
-    updatePlayhead();
-    if (!paused) startPlayheadLoop();
-
-    // Split-screen živý náhled (2 nebo 3 vedle sebe synchronně)
-    if (panels.length && split) {
-      v.pause();
-      v.classList.add("hidden");
-      still.classList.add("hidden");
-      split.classList.remove("hidden");
-      const allSpecs = [it, ...panels.slice(0, 2)];
-      const seekSplit = (sv, k) => {
-        const sp = allSpecs[k];
-        const sSpeed = Math.max(0.25, Number((k === 0 ? eff.speed : sp.speed) || 1));
-        sv.playbackRate = sSpeed;
-        sv.currentTime = Number(sp.in_sec || 0) + offset * sSpeed;
-        if (paused) sv.pause();
-        else sv.play().catch(() => {});
-      };
-      // Při tažení jezdcem po stejném záběru jen posunout čas (nepřestavovat přehrávače)
-      if (split.dataset.itemId === String(it.id) && split.querySelector(".edit-split-cell")) {
-        split.querySelectorAll("video").forEach((sv, k) => (sv.readyState >= 1 ? seekSplit(sv, k) : null));
-        edit.current = it;
-        startClock();
-        if (!paused) {
-          edit.stillTimer = setTimeout(() => {
-            split.querySelectorAll("video").forEach((sv) => sv.pause());
-            if (edit.playAll) playEditItem(idx + 1, true);
-          }, Math.max(250, (len - offset) * 1000));
-        }
-        return;
-      }
-      split.dataset.itemId = String(it.id);
-      split.innerHTML = allSpecs.map((sp, k) => {
-        const src = `/api/media/${sp.media_id}/original`;
-        const tag = `<span class="edit-split-tag">${k + 1}. ${escHtml(sp.filename || `#${sp.media_id}`)}</span>`;
-        if (sp.media_type !== "video") return `<div class="edit-split-cell"><img src="${src}" alt="" />${tag}</div>`;
-        return `<div class="edit-split-cell"><video src="${src}" ${k > 0 || eff.muted ? "muted" : ""} playsinline preload="metadata"></video>${tag}</div>`;
-      }).join("");
-      split.querySelectorAll("video").forEach((sv, k) => {
-        const sp = allSpecs[k];
-        sv.playbackRate = Number((k === 0 ? eff.speed : sp.speed) || 1);
-        sv.style.filter = cssFilterForEffects(k === 0 ? eff : sp);
-        sv.addEventListener("loadedmetadata", () => seekSplit(sv, k), { once: true });
-      });
-      edit.current = it;
-      startClock();
-      if (!paused) {
-        edit.stillTimer = setTimeout(() => {
-          split.querySelectorAll("video").forEach((sv) => sv.pause());
-          if (edit.playAll) playEditItem(idx + 1, true);
-        }, Math.max(250, (len - offset) * 1000));
-      }
-      return;
-    }
-
-    if (split) {
-      split.querySelectorAll("video").forEach((sv) => sv.pause());
-      split.classList.add("hidden");
-      split.innerHTML = "";
-      delete split.dataset.itemId;
-    }
-
-    if (!sourceConnected(it.source_id)) {
-      showToast(`${it.filename}: disk je odpojený — přeskakuji`, "err");
-      edit.stillTimer = setTimeout(() => (edit.playAll ? playEditItem(idx + 1, true) : null), 600);
-      return;
-    }
-    const flt = cssFilterForEffects(eff);
-    if (it.media_type !== "video") {
-      v.pause();
-      v.classList.add("hidden");
-      still.classList.remove("hidden");
-      still.style.filter = flt;
-      const stillSrc = `/api/media/${it.media_id}/original`;
-      if (still.getAttribute("src") !== stillSrc) still.src = stillSrc;
-      edit.current = it;
-      startClock();
-      if (!paused) {
-        edit.stillTimer = setTimeout(() => {
-          edit.clock = null;
-          if (edit.playAll) playEditItem(idx + 1, true);
-          else edit.tlTime = tlStart + len;
-          updatePlayhead();
-        }, (len - offset) * 1000);
-      }
-      return;
-    }
-    still.classList.add("hidden");
-    v.classList.remove("hidden");
-    v.style.filter = flt;
-    v.playbackRate = Number(eff.speed || 1);
-    v.muted = Boolean(eff.muted);
-    v.volume = Math.min(1, Math.max(0, Number(eff.volume != null ? eff.volume : 1)));
-    const src = `/api/media/${it.media_id}/original`;
-    const start = () => {
-      v.playbackRate = speed;
-      v.currentTime = Number(it.in_sec) + offset * speed;
-      if (paused) v.pause();
-      else v.play().catch(() => {});
-    };
-    edit.current = it;
-    // Jen poslední požadavek: při rychlém tažení přes víc záběrů se nesmí uplatnit starší posun
-    edit.pendingStart = start;
-    const runPending = () => {
-      const f = edit.pendingStart;
-      edit.pendingStart = null;
-      if (f) f();
-    };
-    if (v.dataset.mediaId !== String(it.media_id)) {
-      v.dataset.mediaId = String(it.media_id);
-      v.src = src;
-      v.addEventListener("loadedmetadata", runPending, { once: true });
-    } else if (v.readyState >= 1) runPending();
+    edit.selectedItemId = it.id;
+    startEditPlayback(Number(it.start_sec || 0), { loopSelected: !all });
   }
 
-  function onEditPlayerTime() {
-    const v = $("#edit-player");
-    const it = edit.current;
-    if (!it || edit.playIdx < 0) return;
-    const speed = Number((it.effects && it.effects.speed) || 1);
-    const tlSec = Number(it.start_sec || 0) + Math.max(0, v.currentTime - it.in_sec) / Math.max(0.25, speed);
-    if (!edit.scrubbing) edit.tlTime = tlSec;
-    updateLiveOverlayForTime(tlSec);
-    updatePlayhead();
-    if (!v.paused && v.currentTime >= it.out_sec - 0.04) {
-      if (edit.playAll) playEditItem(edit.playIdx + 1, true);
-      else {
-        v.pause();
-        v.currentTime = it.in_sec;
-      }
+  function refreshLiveSubtitles(p) {
+    if (!p || !p.id) {
+      editLive.subtitles = [];
+      editLive.subSig = "";
+      return;
     }
+    const st = p.settings || {};
+    const srcMode = st.subtitle_source || "auto";
+    if (srcMode === "none") {
+      editLive.subtitles = [];
+      editLive.subSig = `${p.id}:none`;
+      return;
+    }
+    const sig = `${p.id}:${p.updated_at || ""}:${srcMode}`;
+    if (editLive.subSig === sig) return;
+    editLive.subSig = sig;
+    apiJson(`/api/projects/${p.id}/subtitles`)
+      .then((res) => {
+        if (editLive.subSig !== sig) return;
+        editLive.subtitles = Array.isArray(res && res.cues) ? res.cues : [];
+        scheduleLiveDraw();
+      })
+      .catch(() => {});
+  }
+
+  function syncLiveAfterProjectUpdate(p) {
+    const resSel = $("#edit-preview-res");
+    if (resSel && document.activeElement !== resSel) resSel.value = String(editLive.previewRes);
+    updateLoopBtnUI();
+    if (!p || !(p.items || []).length) {
+      if (editLive.playing) stopEditPlayback();
+      editLive.t = 0;
+      pruneMediaPool(p);
+      renderLiveFrame();
+      updateLiveTransportUI();
+      return;
+    }
+    const total = Number(p.total_sec || 0);
+    if (editLive.t > total) editLive.t = Math.max(0, total);
+    pruneMediaPool(p);
+    refreshLiveSubtitles(p);
+    syncLiveCanvasSize(p);
+    syncMediaAtTime(editLive.t, editLive.playing);
+    updateLiveTransportUI();
+    renderLiveFrame();
   }
 
   // --- Vyřezání záběrů do složky ---
@@ -6367,6 +7770,9 @@
 
     $("#edit-project-select").addEventListener("change", async (e) => {
       stopEditPlayback();
+      editLive.t = 0;
+      editLive.subtitles = [];
+      editLive.subSig = "";
       setActiveProject(Number(e.target.value) || null);
       await loadEdit();
     });
@@ -6397,6 +7803,9 @@
       if (!confirm(`Smazat střih „${edit.project.name}“? Originály na disku zůstanou beze změny.`)) return;
       try {
         stopEditPlayback();
+        editLive.t = 0;
+        editLive.subtitles = [];
+        editLive.subSig = "";
         await apiJson(`/api/projects/${edit.project.id}`, { method: "DELETE" });
         setActiveProject(null);
         await loadEdit();
@@ -6409,18 +7818,66 @@
         if ($(id).classList.contains("disabled")) e.preventDefault();
       });
     }
-    $("#edit-player").addEventListener("timeupdate", onEditPlayerTime);
     $("#edit-play-all").addEventListener("click", () => {
-      if (edit.playAll) {
-        stopEditPlayback();
-        return;
-      }
-      // Přehrávat od jezdce; když stojí na konci, od začátku
-      const total = edit.project ? Number(edit.project.total_sec) || 0 : 0;
-      seekTimeline(edit.tlTime < total - 0.15 ? edit.tlTime : 0, { play: true });
+      if (editLive.playing) stopEditPlayback();
+      else startEditPlayback();
     });
-    $("#edit-player").addEventListener("pause", () => updatePlayhead());
-    $("#edit-player").addEventListener("play", startPlayheadLoop);
+    $("#edit-loop-clip")?.addEventListener("click", () => {
+      editLive.loopSelected = !editLive.loopSelected;
+      updateLoopBtnUI();
+      if (editLive.loopSelected && edit.project && edit.project.items.length) {
+        const items = edit.project.items;
+        const sel = items.find((x) => x.id === edit.selectedItemId) || findActivePlaybackState(edit.project, editLive.t).curr || items[0];
+        if (sel) {
+          edit.selectedItemId = sel.id;
+          if (!editLive.playing) startEditPlayback(Number(sel.start_sec || 0), { loopSelected: true });
+        }
+      } else if (!editLive.loopSelected && editLive.playing) {
+        edit.playAll = true;
+      }
+    });
+    $("#edit-live-canvas")?.addEventListener("click", () => {
+      if (!edit.project || !(edit.project.items || []).length) return;
+      if (editLive.playing) stopEditPlayback();
+      else startEditPlayback();
+    });
+    $("#edit-preview-res")?.addEventListener("change", (e) => {
+      const v = Number(e.target.value);
+      if ([360, 480, 720].includes(v)) {
+        editLive.previewRes = v;
+        localStorage.setItem("findex.editPreviewRes", String(v));
+        renderLiveFrame();
+      }
+    });
+    const scrubEl = $("#edit-scrubber");
+    if (scrubEl) {
+      const seekFromSlider = () => {
+        const p = edit.project;
+        const total = Number((p && p.total_sec) || 0);
+        if (!total) return;
+        seekEditTime((Number(scrubEl.value) / 1000) * total);
+      };
+      scrubEl.addEventListener("pointerdown", () => { editLive.scrubbing = true; });
+      scrubEl.addEventListener("input", () => { editLive.scrubbing = true; seekFromSlider(); });
+      scrubEl.addEventListener("change", () => { editLive.scrubbing = false; seekFromSlider(); });
+      window.addEventListener("pointerup", () => { editLive.scrubbing = false; });
+    }
+    document.addEventListener("keydown", (e) => {
+      if (state.tab !== "edit" || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!$("#lightbox-modal").classList.contains("hidden")) return;
+      if (document.querySelector(".modal:not(.hidden)")) return;
+      if (e.target instanceof HTMLElement && e.target.matches("input, textarea, select, button")) return;
+      if (!edit.project || !(edit.project.items || []).length) return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (editLive.playing) stopEditPlayback();
+        else startEditPlayback();
+      } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        const step = (e.shiftKey ? 1.0 : 0.1) * (e.key === "ArrowLeft" ? -1 : 1);
+        seekEditTime(editLive.t + step);
+      }
+    });
     $("#edit-cut-pick").addEventListener("click", async (e) => {
       await withBusy(e.currentTarget, async () => {
         try {
@@ -6980,6 +8437,7 @@
     $$("#map-layer-seg .seg-btn").forEach((b) =>
       b.addEventListener("click", () => {
         mapUi.layer = b.dataset.layer;
+        localStorage.setItem("findex-map-layer", mapUi.layer);
         applyMapLayer();
       })
     );
@@ -7010,20 +8468,22 @@
   // hudba a střih do rytmu, náhled MP4, historie (Ctrl+Z / Ctrl+Y)
   // ==========================================================================
 
-  const scope = { events: [], collections: [], saved: [], sounds: [], previewTimer: null, lastPreview: null };
+  const scope = { events: [], dismissedEvents: [], collections: [], saved: [], sounds: [], previewTimer: null, lastPreview: null };
 
   function plural(n, one, few, many) {
     return `${n} ${n === 1 ? one : n >= 2 && n <= 4 ? few : many}`;
   }
 
   async function loadScopes() {
-    const [ev, col, saved, vocab] = await Promise.all([
+    const [ev, disEv, col, saved, vocab] = await Promise.all([
       apiJson("/api/events?limit=2000").catch(() => ({ events: [] })),
+      apiJson("/api/events/dismissed?limit=500").catch(() => ({ events: [] })),
       apiJson("/api/collections").catch(() => ({ collections: [] })),
       apiJson("/api/saved-searches").catch(() => ({ searches: [] })),
       scope.sounds.length ? Promise.resolve(null) : apiJson("/api/analysis/vocabulary").catch(() => null),
     ]);
     scope.events = ev.events || [];
+    scope.dismissedEvents = disEv.events || [];
     scope.collections = col.collections || [];
     scope.saved = saved.searches || [];
     if (vocab) scope.sounds = vocab.sounds || [];
@@ -7311,6 +8771,68 @@
     });
   }
 
+  async function dismissEventById(eventId, { confirmFirst = false, fromGallery = false } = {}) {
+    const id = Number(eventId);
+    const ev = scope.events.find((x) => x.id === id);
+    if (confirmFirst) {
+      const ok = confirm(`Zrušit akci „${ev ? ev.name : "#" + id}“? Fotky a videa zůstanou v archivu, jen už nebudou vedené jako akce.`);
+      if (!ok) return;
+    }
+    try {
+      await apiJson(`/api/events/${id}`, { method: "DELETE" });
+      if (state.search.event_id === id) {
+        state.search.event_id = null;
+        if ($("#filter-event")) $("#filter-event").value = "";
+      }
+      if (eventMerge.selected.includes(id)) {
+        eventMerge.selected = eventMerge.selected.filter((x) => x !== id);
+      }
+      showToast(`Akce „${ev ? ev.name : "#" + id}“ zrušena — fotky zůstaly v archivu.`);
+      await loadScopes();
+      if (state.tab === "collections") renderCollectionsView();
+      if (fromGallery || state.tab === "gallery") runSearch(true);
+    } catch (err) {
+      showToast(err.message, "err");
+    }
+  }
+
+  async function restoreEventById(eventId) {
+    const id = Number(eventId);
+    try {
+      const res = await apiJson(`/api/events/${id}/restore`, { method: "POST" });
+      showToast(`Akce „${res.event ? res.event.name : "#" + id}“ obnovena.`);
+      await Promise.all([loadCollectionsView(), loadScopes()]);
+    } catch (err) {
+      showToast(err.message, "err");
+    }
+  }
+
+  function renderDismissedEvents() {
+    const box = $("#events-dismissed-box");
+    const listEl = $("#events-dismissed-list");
+    const sumEl = $("#events-dismissed-summary");
+    if (!box || !listEl || !sumEl) return;
+    const list = scope.dismissedEvents || [];
+    box.classList.toggle("hidden", list.length === 0);
+    sumEl.textContent = `Zrušené akce (${list.length})`;
+    listEl.innerHTML = "";
+    for (const e of list) {
+      const vids = e.video_count ? `${plural(e.video_count, "video", "videa", "videí")}` : "";
+      const photos = e.photo_count ? plural(e.photo_count, "fotka", "fotky", "fotek") : "";
+      const row = document.createElement("div");
+      row.className = "dismissed-event-row";
+      row.innerHTML = `
+        ${e.cover_thumb ? `<img class="dismissed-event-thumb" src="${thumbUrl(e.cover_thumb)}" alt="" loading="lazy" />` : `<span class="dismissed-event-thumb">${icon("calendar")}</span>`}
+        <div class="dismissed-event-info">
+          <strong title="${escHtml(e.name)}">${escHtml(e.name)}</strong>
+          <span class="muted-xs">${escHtml([e.date_range, vids, photos].filter(Boolean).join(" · "))}</span>
+        </div>
+        <button type="button" class="btn-ghost btn-xs" data-restore-event="${e.id}">Obnovit akci</button>`;
+      row.querySelector("[data-restore-event]").onclick = () => restoreEventById(e.id);
+      listEl.appendChild(row);
+    }
+  }
+
   function renderEventGrid() {
     const q = ($("#events-filter").value || "").trim().toLowerCase();
     const list = scope.events.filter((e) => !q || `${e.name} ${e.city || ""} ${e.country || ""} ${e.date_range || ""}`.toLowerCase().includes(q));
@@ -7337,7 +8859,8 @@
               ? `<button type="button" class="btn-link" data-act="select">${isSelected ? "Odebrat z výběru" : "Vybrat ke sloučení"}</button>`
               : `<button type="button" class="btn-link" data-act="open">Zobrazit</button>
                  <button type="button" class="btn-link" data-act="rename">Přejmenovat</button>
-                 <button type="button" class="btn-link" data-act="merge">Sloučit</button>`}
+                 <button type="button" class="btn-link" data-act="merge">Sloučit</button>
+                 <button type="button" class="btn-link danger" data-act="dismiss" title="Odebrat status akce (fotky v archivu zůstanou)">Zrušit akci</button>`}
           </div>
         </div>`;
       if (eventMerge.active) {
@@ -7354,9 +8877,11 @@
           await Promise.all([loadCollectionsView(), loadScopes()]);
         };
         card.querySelector('[data-act="merge"]').onclick = () => enterEventMergeMode(e.id);
+        card.querySelector('[data-act="dismiss"]').onclick = () => dismissEventById(e.id);
       }
       grid.appendChild(card);
     }
+    renderDismissedEvents();
   }
 
   // --- Uložená hledání ---
@@ -8319,8 +9844,8 @@
     if (!stage) return;
     const st = (p && p.settings) || {};
     stage.classList.remove("ar-9-16", "ar-16-9", "ar-1-1", "ar-4-5", "fit-cover");
-    const ar = st.aspect_ratio || "auto";
-    if (ar !== "auto") stage.classList.add("ar-" + ar.replace(":", "-"));
+    const { arClass } = resolveProjectAspectSize(p);
+    if (arClass) stage.classList.add(arClass);
     if ((st.fit_mode || "cover") === "cover") stage.classList.add("fit-cover");
   }
 
@@ -8365,6 +9890,16 @@
     $("#tl-total-label").textContent = `Celkem ${fmtLen(p.total_sec)} · ${(p.settings || {}).aspect_ratio || "auto"} · ${(p.settings || {}).fps || 30} fps`;
     const pct = (sec) => Math.max(0, Math.min(100, (Number(sec) / total) * 100));
 
+    // 0. Pravítko času
+    const tickStep = total <= 10 ? 2 : total <= 30 ? 5 : total <= 90 ? 15 : 30;
+    let rulerHtml = "";
+    for (let ts = 0; ts < total - 0.15; ts += tickStep) {
+      rulerHtml += `<span class="tl-tick" style="left:${pct(ts)}%">${fmtTc(ts)}</span>`;
+    }
+    if (total > tickStep * 0.4) {
+      rulerHtml += `<span class="tl-tick" style="left:100%">${fmtTc(total)}</span>`;
+    }
+
     // 1. Video stopa
     let videoHtml = "";
     (p.items || []).forEach((it, idx) => {
@@ -8388,7 +9923,7 @@
     let textHtml = ovs.map((ov) => {
       const left = pct(ov.start_sec);
       const width = Math.max(2, Math.min(100 - left, ((Number(ov.end_sec) - Number(ov.start_sec)) / total) * 100));
-      return `<div class="tl-block text" style="left:${left}%;width:${width}%" title="${escHtml(ov.text)} (${fmtTc(ov.start_sec)}–${fmtTc(ov.end_sec)})">${escHtml(ov.text)}</div>`;
+      return `<div class="tl-block text" data-seek-sec="${Number(ov.start_sec)}" style="left:${left}%;width:${width}%" title="${escHtml(ov.text)} (${fmtTc(ov.start_sec)}–${fmtTc(ov.end_sec)})">${escHtml(ov.text)}</div>`;
     }).join("");
 
     // 3. Dabing stopa
@@ -8397,7 +9932,7 @@
       const voDur = Math.max(0.5, (Number(vo.out_sec || vo.duration_sec || 3) - Number(vo.in_sec || 0)));
       const left = pct(vo.start_sec || 0);
       const width = Math.max(2, Math.min(100 - left, (voDur / total) * 100));
-      return `<div class="tl-block vo" style="left:${left}%;width:${width}%" title="${escHtml(vo.name)}">${escHtml(vo.name)}</div>`;
+      return `<div class="tl-block vo" data-seek-sec="${Number(vo.start_sec || 0)}" style="left:${left}%;width:${width}%" title="${escHtml(vo.name)}">${escHtml(vo.name)}</div>`;
     }).join("");
 
     // 4. Hudba stopa (pokud je)
@@ -8410,215 +9945,53 @@
       musRow = `<div class="tl-row"><span class="tl-label">Hudba</span><div class="tl-lane sm edit-beats">${ticks}</div></div>`;
     }
 
-    // 0. Pravítko s časy a jezdcem (playhead) — tažením se posouváte po celém sestřihu
-    const step = rulerStep(total);
-    let rulerHtml = "";
-    for (let t = 0; t <= total + 1e-6; t += step / 2) {
-      const major = Math.abs(t / step - Math.round(t / step)) < 1e-6;
-      rulerHtml += `<i class="${major ? "major" : ""}" style="left:${pct(t)}%"></i>`;
-      if (major && pct(t) < 96) rulerHtml += `<em style="left:${pct(t)}%">${fmtTc(t)}</em>`;
-    }
-    const rulerRow =
-      `<div class="tl-row tl-ruler-row"><span class="tl-label tl-time" id="tl-time">${fmtTc(edit.tlTime, true)}</span>` +
-      `<div class="tl-lane sm tl-ruler" id="tl-ruler" role="slider" tabindex="0" aria-label="Pozice na časové ose"` +
-      ` aria-valuemin="0" aria-valuemax="${total.toFixed(1)}" title="Táhněte pro posun po sestřihu (šipky ±1 s, Shift ±5 s, mezerník přehrát/zastavit)">` +
-      `${rulerHtml}<span class="tl-hover hidden" id="tl-hover"></span></div></div>`;
-
     tracks.innerHTML =
-      rulerRow +
+      `<div class="tl-ruler-row"><span class="tl-label">Čas</span><div class="tl-ruler" title="Tažením posunete přehrávací hlavu">${rulerHtml}</div></div>` +
       `<div class="tl-row"><span class="tl-label">Video</span><div class="tl-lane">${videoHtml}</div></div>` +
       (ovs.length ? `<div class="tl-row"><span class="tl-label">Texty</span><div class="tl-lane sm">${textHtml}</div></div>` : "") +
       (vos.length ? `<div class="tl-row"><span class="tl-label">Dabing</span><div class="tl-lane sm">${voHtml}</div></div>` : "") +
       musRow +
-      `<div class="tl-playhead-layer" aria-hidden="true"><div class="tl-playhead" id="tl-playhead"><span class="tl-playhead-knob"></span></div></div>`;
-    bindTimelineScrub(tracks);
-    updatePlayhead();
+      `<div class="tl-playhead-wrap"><div class="tl-playhead" id="tl-playhead" style="left:${pct(editLive.t)}%"></div></div>`;
 
+    const scrubFromPointer = (laneEl, clientX) => {
+      const rect = laneEl.getBoundingClientRect();
+      if (!rect.width) return;
+      const frac = clampNum((clientX - rect.left) / rect.width, 0, 1);
+      seekEditTime(frac * total);
+    };
+    const ruler = tracks.querySelector(".tl-ruler");
+    if (ruler) {
+      ruler.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        editLive.scrubbing = true;
+        scrubFromPointer(ruler, e.clientX);
+        const onMove = (ev) => scrubFromPointer(ruler, ev.clientX);
+        const onUp = () => {
+          editLive.scrubbing = false;
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      });
+    }
+    tracks.querySelectorAll(".tl-block[data-seek-sec]").forEach((el) => {
+      el.addEventListener("click", () => seekEditTime(Number(el.dataset.seekSec || 0)));
+    });
     tracks.querySelectorAll(".tl-block.clip").forEach((btn) => {
       btn.addEventListener("click", () => {
         const cid = Number(btn.dataset.clipId);
         const idx = Number(btn.dataset.clipIdx);
+        const wasSelected = edit.selectedItemId === cid;
         edit.selectedItemId = cid;
-        playEditItem(idx, false);
+        const it = (p.items || [])[idx];
+        if (it && !wasSelected) {
+          seekEditTime(Number(it.start_sec || 0));
+        } else if (wasSelected) {
+          playEditItem(idx, false);
+        }
         renderEdit();
       });
-    });
-  }
-
-  /** Krok popisků pravítka, aby jich bylo nejvýš ~10. */
-  function rulerStep(total) {
-    const steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
-    return steps.find((s) => total / s <= 10) || 3600;
-  }
-
-  /** Aktuální čas na časové ose (video, nebo hodiny u fotek / split-screenu). */
-  function currentTimelineTime() {
-    if (edit.clock) {
-      const t = edit.clock.base + (performance.now() - edit.clock.t0) / 1000;
-      return Math.min(edit.clock.end, t);
-    }
-    const v = $("#edit-player");
-    const it = edit.current;
-    if (v && it && it.media_type === "video" && !v.classList.contains("hidden") && edit.playIdx >= 0 &&
-        v.dataset.mediaId === String(it.media_id) && v.readyState >= 1 && !edit.pendingStart) {
-      const speed = Math.max(0.25, Number((it.effects && it.effects.speed) || 1));
-      const t = Number(it.start_sec || 0) + Math.max(0, v.currentTime - Number(it.in_sec)) / speed;
-      return Math.min(Number(it.start_sec || 0) + Number(it.length_sec || 0), t);
-    }
-    return edit.tlTime;
-  }
-
-  function updatePlayhead() {
-    const ph = $("#tl-playhead");
-    const total = edit.project ? Math.max(0.1, Number(edit.project.total_sec) || 0.1) : 0;
-    if (!ph || !total) return;
-    if (!edit.scrubbing) edit.tlTime = currentTimelineTime();
-    const t = Math.max(0, Math.min(total, edit.tlTime));
-    ph.style.left = `${(t / total) * 100}%`;
-    const label = $("#tl-time");
-    if (label) label.textContent = fmtTc(t, true);
-    const ruler = $("#tl-ruler");
-    if (ruler) {
-      ruler.setAttribute("aria-valuenow", t.toFixed(1));
-      ruler.setAttribute("aria-valuetext", `${fmtTc(t, true)} z ${fmtTc(total)}`);
-    }
-  }
-
-  function isEditPlaying() {
-    const v = $("#edit-player");
-    return Boolean(edit.clock) || Boolean(v && !v.paused && !v.classList.contains("hidden"));
-  }
-
-  /** Plynulý pohyb jezdce (timeupdate videa chodí jen ~4× za sekundu). */
-  function startPlayheadLoop() {
-    if (edit.rafId) return;
-    const tick = () => {
-      if (state.tab !== "edit" || !isEditPlaying()) {
-        edit.rafId = 0;
-        updatePlayhead();
-        return;
-      }
-      updatePlayhead();
-      if (edit.clock) updateLiveOverlayForTime(edit.tlTime);
-      edit.rafId = requestAnimationFrame(tick);
-    };
-    edit.rafId = requestAnimationFrame(tick);
-  }
-
-  /** Najde záběr pod časem t (při přechodech má přednost ten pozdější). */
-  function itemAtTime(t) {
-    const items = edit.project ? edit.project.items : [];
-    let idx = 0;
-    items.forEach((it, i) => {
-      if (Number(it.start_sec || 0) <= t + 1e-6) idx = i;
-    });
-    const it = items[idx];
-    return it ? { idx, offset: Math.max(0, t - Number(it.start_sec || 0)) } : null;
-  }
-
-  /** Skok na čas t; play=true pokračuje v přehrávání celého sestřihu od toho místa. */
-  function seekTimeline(t, { play = false } = {}) {
-    const p = edit.project;
-    if (!p || !p.items.length) return;
-    const total = Number(p.total_sec) || 0;
-    t = Math.max(0, Math.min(total, Number(t) || 0));
-    const hit = itemAtTime(t);
-    if (!hit) return;
-    edit.tlTime = t;
-    playEditItem(hit.idx, play, hit.offset, !play);
-    edit.tlTime = t;
-    updatePlayhead();
-  }
-
-  function bindTimelineScrub(tracks) {
-    const ruler = $("#tl-ruler");
-    if (!ruler) return;
-    const timeAt = (clientX) => {
-      const r = ruler.getBoundingClientRect();
-      const total = edit.project ? Number(edit.project.total_sec) || 0 : 0;
-      return Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width))) * total;
-    };
-    let wasPlaying = false;
-    let lastSeek = 0;
-    let pending = null;
-    const doSeek = (t, final) => {
-      edit.tlTime = t;
-      updatePlayhead();
-      const now = performance.now();
-      // Během tažení přetáčet nejvýš ~12× za sekundu, ať disk a dekodér stíhají
-      if (!final && now - lastSeek < 80) {
-        clearTimeout(pending);
-        pending = setTimeout(() => doSeek(edit.tlTime, false), 85);
-        return;
-      }
-      clearTimeout(pending);
-      lastSeek = now;
-      seekTimeline(t, { play: final && wasPlaying });
-    };
-    const startDrag = (e) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      wasPlaying = edit.playAll;
-      if (wasPlaying || isEditPlaying()) stopEditPlayback();
-      edit.scrubbing = true;
-      tracks.classList.add("scrubbing");
-      const target = e.currentTarget;
-      target.setPointerCapture(e.pointerId);
-      doSeek(timeAt(e.clientX), false);
-      const move = (ev) => doSeek(timeAt(ev.clientX), false);
-      const up = (ev) => {
-        target.removeEventListener("pointermove", move);
-        target.removeEventListener("pointerup", up);
-        target.removeEventListener("pointercancel", up);
-        edit.scrubbing = false;
-        tracks.classList.remove("scrubbing");
-        doSeek(timeAt(ev.clientX), true);
-        ruler.focus({ preventScroll: true });
-      };
-      target.addEventListener("pointermove", move);
-      target.addEventListener("pointerup", up);
-      target.addEventListener("pointercancel", up);
-    };
-    ruler.addEventListener("pointerdown", startDrag);
-    // Kliknutí / tažení do prázdného místa stopy (mimo bloky) také posouvá jezdce
-    tracks.querySelectorAll(".tl-lane:not(.tl-ruler)").forEach((lane) => {
-      lane.addEventListener("pointerdown", (e) => {
-        if (e.target.closest(".tl-block")) return;
-        startDrag(e);
-      });
-    });
-    const hover = $("#tl-hover");
-    ruler.addEventListener("pointermove", (e) => {
-      if (!hover) return;
-      const r = ruler.getBoundingClientRect();
-      hover.classList.remove("hidden");
-      hover.style.left = `${Math.max(0, Math.min(100, ((e.clientX - r.left) / Math.max(1, r.width)) * 100))}%`;
-      hover.textContent = fmtTc(timeAt(e.clientX), true);
-    });
-    ruler.addEventListener("pointerleave", () => hover && hover.classList.add("hidden"));
-    ruler.addEventListener("keydown", (e) => {
-      const total = edit.project ? Number(edit.project.total_sec) || 0 : 0;
-      let t = null;
-      if (e.key === "ArrowLeft") t = edit.tlTime - (e.shiftKey ? 5 : 1);
-      else if (e.key === "ArrowRight") t = edit.tlTime + (e.shiftKey ? 5 : 1);
-      else if (e.key === "Home") t = 0;
-      else if (e.key === "End") t = total;
-      else if (e.key === "PageUp" || e.key === "PageDown") {
-        // Skok na začátek předchozího / dalšího záběru
-        const starts = edit.project.items.map((x) => Number(x.start_sec || 0));
-        t = e.key === "PageDown"
-          ? (starts.find((s) => s > edit.tlTime + 0.05) ?? total)
-          : ([...starts].reverse().find((s) => s < edit.tlTime - 0.05) ?? 0);
-      } else if (e.key === " ") {
-        e.preventDefault();
-        $("#edit-play-all").click();
-        return;
-      }
-      if (t == null) return;
-      e.preventDefault();
-      const playing = edit.playAll;
-      if (playing) stopEditPlayback();
-      seekTimeline(t, { play: playing });
     });
   }
 
@@ -8638,8 +10011,12 @@
     $("#insp-fit").value = eff.fit_mode || "auto";
     $("#insp-zoom").value = String(eff.zoom != null ? eff.zoom : 1);
     $("#insp-zoom-val").textContent = Number(eff.zoom != null ? eff.zoom : 1).toFixed(2);
-    $("#insp-cropx").value = String(eff.crop_x != null ? eff.crop_x : 0.5);
-    $("#insp-cropx-val").textContent = eff.crop_x != null ? `${Math.round(Number(eff.crop_x) * 100)} %` : "auto";
+    const autoFace = eff.auto_face_crop !== false;
+    const shownCx = eff.crop_x != null ? Number(eff.crop_x) : (autoFace && it.face_crop_x != null ? Number(it.face_crop_x) : 0.5);
+    $("#insp-cropx").value = String(shownCx);
+    $("#insp-cropx-val").textContent = eff.crop_x != null
+      ? `${Math.round(Number(eff.crop_x) * 100)} %`
+      : (autoFace && it.face_crop_x != null ? `auto (obličej ${Math.round(Number(it.face_crop_x) * 100)} %)` : "auto");
     $("#insp-kb").value = eff.ken_burns || "none";
     $("#insp-color").value = eff.color_preset || "none";
     $("#insp-brightness").value = String(eff.brightness || 0);
@@ -8851,38 +10228,149 @@
     });
   }
 
+  function previewClipEffectsLive(patch, opts = {}) {
+    const seekToSelected = opts.seekToSelected !== false;
+    const p = edit.project;
+    if (!p || !edit.selectedItemId) return null;
+    const it = (p.items || []).find((x) => x.id === edit.selectedItemId);
+    if (!it) return null;
+    it.effects = { ...(it.effects || {}), ...patch };
+    if ("speed" in patch || "transition" in patch || "transition_sec" in patch) {
+      recomputeEditTimings(p);
+      if ($("#tl-total-label")) {
+        $("#tl-total-label").textContent = `Celkem ${fmtLen(p.total_sec)} · ${(p.settings || {}).aspect_ratio || "auto"} · ${(p.settings || {}).fps || 30} fps`;
+      }
+    }
+    if (seekToSelected && !editLive.playing) {
+      const cStart = Number(it.start_sec || 0);
+      const cEnd = Number(it.end_sec != null ? it.end_sec : cStart + Number(it.length_sec || 0));
+      if (editLive.t < cStart || editLive.t >= cEnd) {
+        editLive.t = cStart + Math.min(0.25, Number(it.length_sec || 0) * 0.2);
+      }
+    }
+    syncMediaAtTime(editLive.t, editLive.playing);
+    updateLiveTransportUI();
+    renderLiveFrame();
+    return it;
+  }
+
   function bindPhase3EditEvents() {
     // Nastavení formátu projektu
-    $("#edit-set-aspect")?.addEventListener("change", (e) => saveProjectSettings({ aspect_ratio: e.target.value }));
+    const previewProjectSettingLive = (patch) => {
+      if (!edit.project) return;
+      edit.project.settings = { ...(edit.project.settings || {}), ...patch };
+      applyStageAspect(edit.project);
+      if ("subtitle_source" in patch) refreshLiveSubtitles(edit.project);
+      renderLiveFrame();
+    };
+    $("#edit-set-aspect")?.addEventListener("change", (e) => {
+      previewProjectSettingLive({ aspect_ratio: e.target.value });
+      saveProjectSettings({ aspect_ratio: e.target.value });
+    });
     $("#edit-set-fps")?.addEventListener("change", (e) => saveProjectSettings({ fps: Number(e.target.value) }));
-    $("#edit-set-fit")?.addEventListener("change", (e) => saveProjectSettings({ fit_mode: e.target.value }));
-    $("#edit-set-sub-style")?.addEventListener("change", (e) => saveProjectSettings({ subtitle_style: e.target.value }));
-    $("#edit-set-sub-src")?.addEventListener("change", (e) => saveProjectSettings({ subtitle_source: e.target.value }));
-    $("#edit-duck-db")?.addEventListener("input", (e) => { $("#edit-duck-val").textContent = e.target.value; });
+    $("#edit-set-fit")?.addEventListener("change", (e) => {
+      previewProjectSettingLive({ fit_mode: e.target.value });
+      saveProjectSettings({ fit_mode: e.target.value });
+    });
+    $("#edit-set-sub-style")?.addEventListener("change", (e) => {
+      previewProjectSettingLive({ subtitle_style: e.target.value });
+      saveProjectSettings({ subtitle_style: e.target.value });
+    });
+    $("#edit-set-sub-src")?.addEventListener("change", (e) => {
+      previewProjectSettingLive({ subtitle_source: e.target.value });
+      saveProjectSettings({ subtitle_source: e.target.value });
+    });
+    $("#edit-duck-db")?.addEventListener("input", (e) => {
+      $("#edit-duck-val").textContent = e.target.value;
+      if (edit.project) {
+        edit.project.settings = { ...(edit.project.settings || {}), music_ducking_db: Number(e.target.value) };
+        syncMediaAtTime(editLive.t, editLive.playing);
+      }
+    });
     $("#edit-duck-db")?.addEventListener("change", (e) => saveProjectSettings({ music_ducking_db: Number(e.target.value) }));
 
     // Inspektor vybraného klipu
     $("#insp-close")?.addEventListener("click", () => { edit.selectedItemId = null; renderEdit(); });
-    $("#insp-transition")?.addEventListener("change", (e) => saveSelectedClipEffects({ transition: e.target.value }));
-    $("#insp-transition-sec")?.addEventListener("change", (e) => saveSelectedClipEffects({ transition_sec: Number(e.target.value) }));
-    $("#insp-speed")?.addEventListener("change", (e) => saveSelectedClipEffects({ speed: Number(e.target.value) }));
-    $("#insp-fit")?.addEventListener("change", (e) => saveSelectedClipEffects({ fit_mode: e.target.value }));
-    $("#insp-zoom")?.addEventListener("input", (e) => { $("#insp-zoom-val").textContent = Number(e.target.value).toFixed(2); });
+    const onTransitionChange = () => {
+      const tr = $("#insp-transition").value;
+      const trSec = Number($("#insp-transition-sec").value || 0.45);
+      const it = previewClipEffectsLive({ transition: tr, transition_sec: trSec }, { seekToSelected: false });
+      if (tr !== "none" && it) {
+        startEditPlayback(Math.max(0, Number(it.start_sec || 0) - 0.35), { loopSelected: false });
+      }
+      saveSelectedClipEffects({ transition: tr, transition_sec: trSec });
+    };
+    $("#insp-transition")?.addEventListener("change", onTransitionChange);
+    $("#insp-transition-sec")?.addEventListener("change", onTransitionChange);
+    $("#insp-speed")?.addEventListener("change", (e) => {
+      const v = Number(e.target.value);
+      previewClipEffectsLive({ speed: v });
+      saveSelectedClipEffects({ speed: v });
+    });
+    $("#insp-fit")?.addEventListener("change", (e) => {
+      previewClipEffectsLive({ fit_mode: e.target.value });
+      saveSelectedClipEffects({ fit_mode: e.target.value });
+    });
+    $("#insp-zoom")?.addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      $("#insp-zoom-val").textContent = v.toFixed(2);
+      previewClipEffectsLive({ zoom: v });
+    });
     $("#insp-zoom")?.addEventListener("change", (e) => saveSelectedClipEffects({ zoom: Number(e.target.value) }));
-    $("#insp-cropx")?.addEventListener("input", (e) => { $("#insp-cropx-val").textContent = `${Math.round(Number(e.target.value) * 100)} %`; });
+    $("#insp-cropx")?.addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      $("#insp-cropx-val").textContent = `${Math.round(v * 100)} %`;
+      if ($("#insp-autoface")) $("#insp-autoface").checked = false;
+      previewClipEffectsLive({ crop_x: v, auto_face_crop: false });
+    });
     $("#insp-cropx")?.addEventListener("change", (e) => saveSelectedClipEffects({ crop_x: Number(e.target.value), auto_face_crop: false }));
-    $("#insp-kb")?.addEventListener("change", (e) => saveSelectedClipEffects({ ken_burns: e.target.value }));
-    $("#insp-color")?.addEventListener("change", (e) => saveSelectedClipEffects({ color_preset: e.target.value }));
-    $("#insp-brightness")?.addEventListener("input", (e) => { $("#insp-br-val").textContent = e.target.value; });
+    $("#insp-kb")?.addEventListener("change", (e) => {
+      const val = e.target.value;
+      const it = previewClipEffectsLive({ ken_burns: val });
+      if (val !== "none" && it) {
+        editLive.loopSelected = true;
+        updateLoopBtnUI();
+        startEditPlayback(Number(it.start_sec || 0), { loopSelected: true });
+      }
+      saveSelectedClipEffects({ ken_burns: val });
+    });
+    $("#insp-color")?.addEventListener("change", (e) => {
+      previewClipEffectsLive({ color_preset: e.target.value });
+      saveSelectedClipEffects({ color_preset: e.target.value });
+    });
+    $("#insp-brightness")?.addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      $("#insp-br-val").textContent = e.target.value;
+      previewClipEffectsLive({ brightness: v });
+    });
     $("#insp-brightness")?.addEventListener("change", (e) => saveSelectedClipEffects({ brightness: Number(e.target.value) }));
-    $("#insp-contrast")?.addEventListener("input", (e) => { $("#insp-ct-val").textContent = Number(e.target.value).toFixed(2); });
+    $("#insp-contrast")?.addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      $("#insp-ct-val").textContent = v.toFixed(2);
+      previewClipEffectsLive({ contrast: v });
+    });
     $("#insp-contrast")?.addEventListener("change", (e) => saveSelectedClipEffects({ contrast: Number(e.target.value) }));
-    $("#insp-saturation")?.addEventListener("input", (e) => { $("#insp-sat-val").textContent = Number(e.target.value).toFixed(2); });
+    $("#insp-saturation")?.addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      $("#insp-sat-val").textContent = v.toFixed(2);
+      previewClipEffectsLive({ saturation: v });
+    });
     $("#insp-saturation")?.addEventListener("change", (e) => saveSelectedClipEffects({ saturation: Number(e.target.value) }));
-    $("#insp-volume")?.addEventListener("input", (e) => { $("#insp-vol-val").textContent = String(Math.round(Number(e.target.value) * 100)); });
+    $("#insp-volume")?.addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      $("#insp-vol-val").textContent = String(Math.round(v * 100));
+      previewClipEffectsLive({ volume: v }, { seekToSelected: false });
+    });
     $("#insp-volume")?.addEventListener("change", (e) => saveSelectedClipEffects({ volume: Number(e.target.value) }));
-    $("#insp-autoface")?.addEventListener("change", (e) => saveSelectedClipEffects({ auto_face_crop: e.target.checked, crop_x: e.target.checked ? null : Number($("#insp-cropx").value) }));
-    $("#insp-muted")?.addEventListener("change", (e) => saveSelectedClipEffects({ muted: e.target.checked }));
+    $("#insp-autoface")?.addEventListener("change", (e) => {
+      const patch = { auto_face_crop: e.target.checked, crop_x: e.target.checked ? null : Number($("#insp-cropx").value) };
+      previewClipEffectsLive(patch);
+      saveSelectedClipEffects(patch);
+    });
+    $("#insp-muted")?.addEventListener("change", (e) => {
+      previewClipEffectsLive({ muted: e.target.checked }, { seekToSelected: false });
+      saveSelectedClipEffects({ muted: e.target.checked });
+    });
 
     // Split-screen spojit / rozdělit
     $("#edit-combine-split")?.addEventListener("click", async (e) => {
@@ -8928,12 +10416,14 @@
       const txt = ($("#ov-text").value || "").trim();
       if (!txt) return showToast("Zadejte text nadpisu nebo popisku.", "err");
       try {
+        const startSec = Number($("#ov-start").value || 0);
+        const endSec = Number($("#ov-end").value || 3);
         const res = await apiJson(`/api/projects/${edit.project.id}/overlays`, {
           method: "POST",
           body: JSON.stringify({
             text: txt,
-            start_sec: Number($("#ov-start").value || 0),
-            end_sec: Number($("#ov-end").value || 3),
+            start_sec: startSec,
+            end_sec: endSec,
             position: $("#ov-pos").value,
             style: $("#ov-style").value,
             color: $("#ov-color").value || "#FFFFFF",
@@ -8941,6 +10431,10 @@
         });
         $("#ov-text").value = "";
         edit.project = res.project;
+        if (!editLive.playing && (editLive.t < startSec || editLive.t > endSec)) {
+          const ovLen = Math.max(0.2, endSec - startSec);
+          editLive.t = Math.min(Number(res.project.total_sec || 0), startSec + Math.min(0.2, ovLen / 2));
+        }
         renderEdit();
       } catch (err) {
         showToast(err.message, "err");

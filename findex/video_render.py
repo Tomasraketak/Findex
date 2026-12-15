@@ -643,30 +643,92 @@ def _cover_crop_filter(w: int, h: int, crop_x: float, crop_y: float, zoom: float
     )
 
 
-def _ken_burns_filter(w: int, h: int, length: float, fps: int, mode: str) -> str:
+def _ken_burns_upscale(w: int, h: int, is_photo: bool) -> Tuple[int, int]:
+    """Vypočítá mezilehlé zvětšení zdroje před zoompan pro hladký pohyb bez OOM."""
+    max_dim = max(1, max(w, h))
+    if is_photo:
+        sf = min(3.0, 3840.0 / max_dim)
+        sf = max(2.0 if max_dim <= 1920 else 1.5, sf)
+    else:
+        sf = min(2.0, 2560.0 / max_dim)
+        sf = max(1.5 if max_dim <= 1920 else 1.0, sf)
+    up_w = max(w, int(round(w * sf)) // 2 * 2)
+    up_h = max(h, int(round(h * sf)) // 2 * 2)
+    return up_w, up_h
+
+
+def _ken_burns_zoompan_filter(
+    w: int,
+    h: int,
+    length: float,
+    fps: int,
+    mode: str,
+    *,
+    is_photo: bool = True,
+    zoom: float = 1.0,
+    crop_x: float = 0.5,
+    crop_y: float = 0.5,
+) -> str:
     frames = max(2, int(round(length * fps)))
-    # Zvětšit zdroj na 2x cílové rozlišení kvůli hladkému zoom/pan bez cukání
-    up_w, up_h = (w * 2) // 2 * 2, (h * 2) // 2 * 2
+    denom = max(1, frames - 1)
+    # Čárka v min(1\,on/...) musí být v FFmpeg výrazu escapovaná zpětným lomítkem.
+    p_expr = f"min(1\\,on/{denom})"
+    z_base = _clamp(zoom, 1.0, 2.5)
+    cx = _clamp(crop_x, 0.0, 1.0)
+    cy = _clamp(crop_y, 0.0, 1.0)
+
     if mode == "zoom_in":
-        z_expr = f"1+0.14*on/{frames}"
-        x_expr = "iw/2-(iw/zoom/2)"
-        y_expr = "ih/2-(ih/zoom/2)"
+        z0 = z_base
+        z1 = min(3.0, z_base * 1.20)
+        dz = z1 - z0
+        z_expr = f"{z0:.3f}+{dz:.3f}*{p_expr}"
+        x_expr = f"(iw-iw/zoom)*{cx:.3f}"
+        y_expr = f"(ih-ih/zoom)*{cy:.3f}"
     elif mode == "zoom_out":
-        z_expr = f"1.14-0.14*on/{frames}"
-        x_expr = "iw/2-(iw/zoom/2)"
-        y_expr = "ih/2-(ih/zoom/2)"
+        z0 = min(3.0, z_base * 1.20)
+        z1 = z_base
+        dz = z0 - z1
+        z_expr = f"{z0:.3f}-{dz:.3f}*{p_expr}"
+        x_expr = f"(iw-iw/zoom)*{cx:.3f}"
+        y_expr = f"(ih-ih/zoom)*{cy:.3f}"
     elif mode == "pan_left":
-        z_expr = "1.12"
-        x_expr = f"(iw-iw/zoom)*(1-on/{frames})"
-        y_expr = "ih/2-(ih/zoom/2)"
+        zp = min(3.0, max(1.18, z_base * 1.15))
+        z_expr = f"{zp:.3f}"
+        x_expr = f"(iw-iw/zoom)*(1-{p_expr})"
+        y_expr = f"(ih-ih/zoom)*{cy:.3f}"
     else:  # pan_right
-        z_expr = "1.12"
-        x_expr = f"(iw-iw/zoom)*(on/{frames})"
-        y_expr = "ih/2-(ih/zoom/2)"
+        zp = min(3.0, max(1.18, z_base * 1.15))
+        z_expr = f"{zp:.3f}"
+        x_expr = f"(iw-iw/zoom)*{p_expr}"
+        y_expr = f"(ih-ih/zoom)*{cy:.3f}"
+
+    d_val = frames if is_photo else 1
+    return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={d_val}:s={w}x{h}:fps={fps}"
+
+
+def _ken_burns_filter(
+    w: int,
+    h: int,
+    length: float,
+    fps: int,
+    mode: str,
+    *,
+    is_photo: bool = True,
+    zoom: float = 1.0,
+    crop_x: float = 0.5,
+    crop_y: float = 0.5,
+) -> str:
+    up_w, up_h = _ken_burns_upscale(w, h, is_photo)
+    cx = _clamp(crop_x, 0.0, 1.0)
+    cy = _clamp(crop_y, 0.0, 1.0)
+    cover_cx = 0.5 if mode in ("pan_left", "pan_right") else cx
+    zp = _ken_burns_zoompan_filter(
+        w, h, length, fps, mode, is_photo=is_photo, zoom=zoom, crop_x=cx, crop_y=cy
+    )
     return (
         f"scale={up_w}:{up_h}:force_original_aspect_ratio=increase,"
-        f"crop={up_w}:{up_h},"
-        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={frames}:s={w}x{h}:fps={fps}"
+        f"crop={up_w}:{up_h}:(iw-{up_w})*{cover_cx:.3f}:(ih-{up_h})*{cy:.3f},"
+        f"{zp}"
     )
 
 
@@ -690,22 +752,54 @@ def _panel_video_chain(
 ) -> List[str]:
     """Vytvoří filter_complex řetězec pro jeden obrazový vstup (celý záběr nebo 1 panel split-screenu)."""
     filters: List[str] = []
-    if is_photo and ken_burns != "none":
-        chain = [_ken_burns_filter(w, h, length, fps, ken_burns)]
-        chain.extend(color_parts)
-        chain.extend(["setsar=1", "format=yuv420p"])
-        filters.append(f"[{in_label}]{','.join(chain)}[{out_label}]")
-        return filters
-
     pre: List[str] = []
     if not is_photo and abs(speed - 1.0) > 1e-3:
         pre.append(f"setpts=PTS/{speed:.4f}")
     if not is_photo and pad_short:
         pre.append(f"tpad=stop_mode=clone:stop_duration={length:.3f}")
 
+    if ken_burns != "none":
+        if not is_photo:
+            pre.append(f"fps={fps}")
+        up_w, up_h = _ken_burns_upscale(w, h, is_photo)
+        zp = _ken_burns_zoompan_filter(
+            w, h, length, fps, ken_burns, is_photo=is_photo, zoom=zoom, crop_x=crop_x, crop_y=crop_y
+        )
+        tail = [zp] + list(color_parts) + ["setsar=1", f"trim=duration={length:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"]
+        if fit_mode == "blur_bg":
+            pre_str = (",".join(pre) + ",") if pre else ""
+            blur_r = max(12, min(48, int(round(24 * up_w / max(1, w)))))
+            filters.append(f"[{in_label}]{pre_str}split=2[_bg_{out_label}][_fg_{out_label}]")
+            filters.append(
+                f"[_bg_{out_label}]scale={up_w}:{up_h}:force_original_aspect_ratio=increase,"
+                f"crop={up_w}:{up_h},boxblur={blur_r}:6[_bg2_{out_label}]"
+            )
+            filters.append(
+                f"[_fg_{out_label}]scale={up_w}:{up_h}:force_original_aspect_ratio=decrease[_fg2_{out_label}]"
+            )
+            filters.append(
+                f"[_bg2_{out_label}][_fg2_{out_label}]overlay=(W-w)/2:(H-h)/2:shortest=1,{','.join(tail)}[{out_label}]"
+            )
+            return filters
+        if fit_mode == "contain":
+            bg = bg_hex.lstrip("#")
+            chain = list(pre) + [
+                f"scale={up_w}:{up_h}:force_original_aspect_ratio=decrease,pad={up_w}:{up_h}:(ow-iw)/2:(oh-ih)/2:0x{bg}"
+            ] + tail
+            filters.append(f"[{in_label}]{','.join(chain)}[{out_label}]")
+            return filters
+        chain = list(pre) + [
+            _ken_burns_filter(
+                w, h, length, fps, ken_burns, is_photo=is_photo, zoom=zoom, crop_x=crop_x, crop_y=crop_y
+            )
+        ] + list(color_parts) + ["setsar=1", f"trim=duration={length:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"]
+        filters.append(f"[{in_label}]{','.join(chain)}[{out_label}]")
+        return filters
+
     if fit_mode == "blur_bg":
         pre_str = (",".join(pre) + ",") if pre else ""
         color_str = ("," + ",".join(color_parts)) if color_parts else ""
+        zoom_str = f",{_cover_crop_filter(w, h, crop_x, crop_y, zoom)}" if float(zoom) > 1.001 else ""
         filters.append(f"[{in_label}]{pre_str}split=2[_bg_{out_label}][_fg_{out_label}]")
         filters.append(
             f"[_bg_{out_label}]scale={w}:{h}:force_original_aspect_ratio=increase,"
@@ -715,7 +809,7 @@ def _panel_video_chain(
             f"[_fg_{out_label}]scale={w}:{h}:force_original_aspect_ratio=decrease{color_str}[_fg2_{out_label}]"
         )
         filters.append(
-            f"[_bg2_{out_label}][_fg2_{out_label}]overlay=(W-w)/2:(H-h)/2:shortest=1,"
+            f"[_bg2_{out_label}][_fg2_{out_label}]overlay=(W-w)/2:(H-h)/2:shortest=1{zoom_str},"
             f"setsar=1,fps={fps},trim=duration={length:.3f},setpts=PTS-STARTPTS,format=yuv420p[{out_label}]"
         )
         return filters
@@ -726,8 +820,10 @@ def _panel_video_chain(
     else:
         bg = bg_hex.lstrip("#")
         chain.append(f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:0x{bg}")
+        if float(zoom) > 1.001:
+            chain.append(_cover_crop_filter(w, h, crop_x, crop_y, zoom))
     chain.extend(color_parts)
-    chain.extend([f"setsar=1", f"fps={fps}", f"trim=duration={length:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"])
+    chain.extend(["setsar=1", f"fps={fps}", f"trim=duration={length:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"])
     filters.append(f"[{in_label}]{','.join(chain)}[{out_label}]")
     return filters
 
@@ -788,7 +884,7 @@ def _build_slot_command(
         raw_dur = max(0.15, float(item["out_sec"]) - float(item["in_sec"]))
         fit = eff["fit_mode"] if eff["fit_mode"] != "auto" else settings["fit_mode"]
         cx = eff["crop_x"]
-        if cx is None and eff.get("auto_face_crop") and fit == "cover":
+        if cx is None and eff.get("auto_face_crop") and (fit == "cover" or float(eff["zoom"]) > 1.001 or eff["ken_burns"] in ("zoom_in", "zoom_out")):
             cx = detect_face_crop_x(db, int(item["media_id"]), float(item["in_sec"]), float(item["out_sec"]))
         cx = 0.5 if cx is None else float(cx)
         cy = float(eff["crop_y"])

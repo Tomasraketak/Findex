@@ -63,6 +63,8 @@ def test_middleware_in_app_and_security_headers():
         assert "script-src 'self'" in r.headers["content-security-policy"]
         assert r.headers["x-content-type-options"] == "nosniff"
         assert r.headers["x-frame-options"] == "DENY"
+        # OpenStreetMap dlaždice vyžadují Referer (same-origin / no-referrer vyvolá HTTP 403)
+        assert r.headers["referrer-policy"] == "strict-origin-when-cross-origin"
         assert c.get("/api/status").status_code == 200
 
         evil = c.post("/api/index/stop", headers={"Origin": "https://evil.example"})

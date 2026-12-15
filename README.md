@@ -145,10 +145,9 @@ Tlačítko **Z telefonu** v horní liště (nebo *Importovat z telefonu…* v ok
   Na kartě ve výsledcích stačí kliknout na **+**.
 - **Záložka Střih:** záběry seřazené za sebou (přetažením nebo šipkami), úprava časů, poznámky a přehrání
   celého sestřihu jako hrubého střihu. Projektů může být víc.
-- **Jezdec na časové ose:** zelená svislá čára ukazuje, kde v sestřihu právě jste (čas vlevo nahoře na ose).
-  Tažením po pravítku s časy (nebo po prázdném místě stopy) se plynule posouváte po celém sestřihu a náhled
-  ukazuje přesný snímek. Šipky ←/→ posunou o 1 s (se Shiftem o 5 s), PageUp/PageDown skočí na předchozí/další
-  záběr, Home/End na začátek/konec a mezerník přehraje sestřih od jezdce.
+- **Přehrávací hlava na časové ose:** svislá čára ukazuje, kde v sestřihu právě jste. Tažením po pravítku s časy
+  nebo posuvníkem pod náhledem se plynule posouváte po celém sestřihu. Mezerník přehraje / zastaví, šipky ←/→
+  posunou o 0,1 s (se Shiftem o 1 s).
 - **Export:** *Premiere Pro / DaVinci Resolve (XML)* — časová osa se záběry za sebou, odkazuje přímo na
   originály (Premiere: Soubor → Importovat, DaVinci: File → Import → Timeline). Dále *seznam záběrů (CSV)*
   a *Vyřezat záběry do složky* (ffmpeg; rychle bez ztráty kvality, nebo přesně na snímek). Do složek

@@ -347,3 +347,69 @@ def test_reels_full_pipeline_voiceover_ducking_texts_effects_ken_burns(studio_en
         assert v.height > v.width and container.streams.audio
         dur = float(container.duration) / av.time_base
         assert abs(dur - 3.85) < 0.45, dur
+
+
+def test_ken_burns_filter_photos_and_videos_all_modes_and_fit_types():
+    """Ověří generování Ken Burns filtrů pro fotky (d=frames) i videa (d=1) a všechny fit módy."""
+    from findex.video_render import _ken_burns_filter, _panel_video_chain
+
+    # 1. Fotka: d = frames, clamp min(1\,on/denom), zoom i ořez jsou zohledněné
+    kb_photo = _ken_burns_filter(640, 360, 3.0, 30, "zoom_in", is_photo=True, zoom=1.5, crop_x=0.25, crop_y=0.75)
+    assert "d=90:s=640x360:fps=30" in kb_photo
+    assert "min(1\\,on/89)" in kb_photo
+    assert "1.500+0.300*" in kb_photo
+    assert "*0.250" in kb_photo and "*0.750" in kb_photo
+
+    for mode in ("zoom_in", "zoom_out", "pan_left", "pan_right"):
+        # Fotka a video v režimech cover, blur_bg, contain
+        for is_photo in (True, False):
+            for fit in ("cover", "blur_bg", "contain"):
+                chain = _panel_video_chain(
+                    "0:v:0", "vout", 720, 1280, 2.5, 30, is_photo, fit, 0.3, 0.5, 1.25,
+                    mode, 1.5, [], "#0b0d14", pad_short=(not is_photo),
+                )
+                joined = ";".join(chain)
+                assert "zoompan=" in joined
+                assert f":s=720x1280:fps=30" in joined
+                assert "min(1\\,on/74)" in joined
+                if is_photo:
+                    assert ":d=75:" in joined
+                else:
+                    assert ":d=1:" in joined
+                    assert "setpts=PTS/1.5000" in joined
+                    assert "tpad=stop_mode=clone" in joined
+                    assert ",fps=30," in joined or joined.startswith("[0:v:0]fps=30")
+                if fit == "blur_bg":
+                    assert "boxblur=" in joined and "overlay=" in joined
+                elif fit == "contain":
+                    assert "pad=" in joined
+
+    # 2. Bez Ken Burns + zoom > 1 se uplatní i v blur_bg a contain
+    blur_zoom = ";".join(_panel_video_chain("0:v:0", "vout", 640, 360, 2.0, 30, False, "blur_bg", 0.2, 0.5, 1.6, "none", 1.0, [], "#0b0d14"))
+    assert "crop=640:360:(iw-640)*0.200" in blur_zoom
+
+
+def test_project_exposes_face_crop_x_for_live_preview():
+    """Ověří, že db.get_clip_project vrací předpočítaný face_crop_x i u split-screen panelů."""
+    from findex.db import FindexDB
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = FindexDB(Path(tmp) / "test.db")
+        with db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO media_files (id, source_id, rel_path, folder, filename, media_type, duration_sec, width, height, file_size, mtime, indexed_at) "
+                "VALUES (1, 1, 'a.mp4', '', 'a.mp4', 'video', 10.0, 1920, 1080, 1000, 1.0, '2026-01-01T00:00:00Z'), "
+                "(2, 1, 'b.jpg', '', 'b.jpg', 'photo', NULL, 1920, 1080, 1000, 1.0, '2026-01-01T00:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO faces (media_id, timestamp_sec, bbox_json, det_score, embedding_idx) VALUES "
+                "(1, 1.5, '[1400, 100, 1600, 300]', 0.99, 0), (2, NULL, '[400, 100, 600, 300]', 0.99, 1)"
+            )
+        pid = db.create_clip_project("Test Face Crop")
+        db.add_clip_items(pid, [{"media_id": 1, "in_sec": 0.0, "out_sec": 3.0, "effects": {"panels": [{"media_id": 2}]}}])
+        proj = db.get_clip_project(pid)
+        assert proj is not None and len(proj["items"]) == 1
+        it = proj["items"][0]
+        assert it["face_crop_x"] == pytest.approx(1500.0 / 1920.0, abs=0.01)
+        assert it["effects"]["panels"][0]["face_crop_x"] == pytest.approx(500.0 / 1920.0, abs=0.01)
+

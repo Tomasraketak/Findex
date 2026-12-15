@@ -1654,9 +1654,10 @@ def create_app(
             raise HTTPException(status_code=404, detail="Médium nebylo nalezeno.")
         return dict(row)
 
-    def _jpeg(img: Any, source: str = "") -> Response:
+    def _jpeg(img: Any, source: str = "", cache: bool = False) -> Response:
+        cc = "private, max-age=300" if cache else "no-store"
         return Response(content=storyboard.image_to_jpeg(img), media_type="image/jpeg",
-                        headers={"Cache-Control": "no-store", "X-Findex-Frame-Source": source})
+                        headers={"Cache-Control": cc, "X-Findex-Frame-Source": source})
 
     @app.get("/api/media/{media_id}/frame.jpg")
     def api_media_frame(
@@ -1664,12 +1665,13 @@ def create_app(
         t: float = Query(default=0.0, ge=0),
         w: int = Query(default=640, ge=64, le=1920),
         precise: bool = Query(default=True, description="Přesně z originálu (ffmpeg); jinak nejbližší náhled"),
+        cache: bool = Query(default=False, description="Umožní krátkou soukromou cache v prohlížeči pro živý náhled"),
     ) -> Response:
         media = _media_row_or_404(media_id)
         img, source = storyboard.frame_image(cfg, db, media, t, w, precise=precise)
         if img is None:
             raise HTTPException(status_code=404, detail="Snímek není k dispozici (disk odpojený a bez náhledu).")
-        return _jpeg(img, source)
+        return _jpeg(img, source, cache=cache)
 
     @app.get("/api/media/{media_id}/sheet.jpg")
     def api_media_sheet(
@@ -2096,6 +2098,10 @@ def create_app(
     def api_events(q: str = Query(default=""), limit: int = Query(default=500, ge=1, le=5000)) -> Dict[str, Any]:
         return {"events": events_mod.list_events(db, q, limit)}
 
+    @app.get("/api/events/dismissed")
+    def api_events_dismissed(q: str = Query(default=""), limit: int = Query(default=500, ge=1, le=5000)) -> Dict[str, Any]:
+        return {"events": events_mod.list_events(db, q, limit, dismissed=True)}
+
     @app.post("/api/events/rebuild")
     def api_events_rebuild() -> Dict[str, Any]:
         res = events_mod.rebuild_events(
@@ -2131,6 +2137,20 @@ def create_app(
         if not events_mod.rename_event(db, event_id, payload.name):
             raise HTTPException(status_code=404, detail="Akce nebyla nalezena.")
         return {"event": events_mod.get_event(db, event_id)}
+
+    @app.delete("/api/events/{event_id}")
+    def api_event_dismiss(event_id: int) -> Dict[str, Any]:
+        res = events_mod.dismiss_event(db, event_id)
+        if not res:
+            raise HTTPException(status_code=404, detail="Akce nebyla nalezena.")
+        return {**res, "events": events_mod.list_events(db), "dismissed": events_mod.list_events(db, dismissed=True)}
+
+    @app.post("/api/events/{event_id}/restore")
+    def api_event_restore(event_id: int) -> Dict[str, Any]:
+        res = events_mod.restore_event(db, event_id)
+        if not res:
+            raise HTTPException(status_code=404, detail="Zrušená akce nebyla nalezena.")
+        return {**res, "events": events_mod.list_events(db), "dismissed": events_mod.list_events(db, dismissed=True)}
 
     # --- Kolekce (oblíbené, B-roll…) a uložená hledání ---
 

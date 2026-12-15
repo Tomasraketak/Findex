@@ -44,7 +44,8 @@ APP_CSP = (
 _COMMON_HEADERS: List[Tuple[bytes, bytes]] = [
     (b"x-content-type-options", b"nosniff"),
     (b"x-frame-options", b"DENY"),
-    (b"referrer-policy", b"same-origin"),
+    # OpenStreetMap dlaždice vyžadují hlavičku Referer (same-origin ji u cizích domén odřízne a způsobí HTTP 403)
+    (b"referrer-policy", b"strict-origin-when-cross-origin"),
 ]
 
 

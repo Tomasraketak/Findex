@@ -414,6 +414,7 @@ CREATE TABLE IF NOT EXISTS events (
     name TEXT NOT NULL,
     custom_name INTEGER NOT NULL DEFAULT 0,
     manual_merged INTEGER NOT NULL DEFAULT 0,
+    dismissed INTEGER NOT NULL DEFAULT 0,
     start_at TEXT,
     end_at TEXT,
     city TEXT,
@@ -430,6 +431,12 @@ CREATE TABLE IF NOT EXISTS event_media (
     event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_event_media_event ON event_media(event_id);
+CREATE TABLE IF NOT EXISTS event_dismissed_media (
+    media_id INTEGER PRIMARY KEY REFERENCES media_files(id) ON DELETE CASCADE,
+    event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
+    dismissed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_event_dismissed_event ON event_dismissed_media(event_id);
 
 -- Kolekce (oblíbené, B-roll knihovna…) — celé soubory nebo jen úsek videa
 CREATE TABLE IF NOT EXISTS collections (
@@ -709,7 +716,7 @@ class FindexDB:
                               ("audio_mode", "TEXT"), ("music_beats_json", "TEXT"),
                               ("settings_json", "TEXT"), ("overlays_json", "TEXT"), ("voiceovers_json", "TEXT")],
             "clip_items": [("effects_json", "TEXT")],
-            "events": [("manual_merged", "INTEGER NOT NULL DEFAULT 0")],
+            "events": [("manual_merged", "INTEGER NOT NULL DEFAULT 0"), ("dismissed", "INTEGER NOT NULL DEFAULT 0")],
         }
         for table, cols in added.items():
             have = self._columns(conn, table)
@@ -2158,6 +2165,8 @@ class FindexDB:
         conn.execute("UPDATE clip_projects SET updated_at = ? WHERE id = ?", (utc_now_iso(), int(project_id)))
 
     def _enrich_panels(self, conn: sqlite3.Connection, panels: List[Dict[str, Any]], slot_len: float) -> List[Dict[str, Any]]:
+        from findex.video_render import detect_face_crop_x
+
         enriched: List[Dict[str, Any]] = []
         for p in panels[:2]:
             mid = int(p["media_id"])
@@ -2188,10 +2197,12 @@ class FindexDB:
                     (mid, p_in + max(0.0, (float(p_out) - p_in) / 3.0)),
                 ).fetchone()
                 frame_thumb = fr["thumb_rel_path"] if fr else None
+            p_face_cx = detect_face_crop_x(self, int(m["id"]), p_in, float(p_out))
             enriched.append({
                 **p,
                 "in_sec": round(p_in, 3),
                 "out_sec": round(float(p_out), 3),
+                "face_crop_x": p_face_cx,
                 "source_id": int(m["source_id"] or 1),
                 "source_alias": self.source_aliases.get(int(m["source_id"] or 1), ""),
                 "rel_path": str(m["rel_path"]),
@@ -2209,6 +2220,7 @@ class FindexDB:
     def get_clip_project(self, project_id: int) -> Optional[Dict[str, Any]]:
         from findex.video_render import (
             clip_timeline_positions,
+            detect_face_crop_x,
             effective_clip_length,
             normalize_clip_effects,
             normalize_overlay,
@@ -2264,6 +2276,7 @@ class FindexDB:
                     (int(r["media_id"]), t_in + (t_out - t_in) / 3),
                 ).fetchone()
                 frame_thumb = fr["thumb_rel_path"] if fr else None
+            face_cx = detect_face_crop_x(self, int(r["media_id"]), t_in, t_out)
             items.append(
                 {
                     "id": int(r["id"]),
@@ -2274,6 +2287,7 @@ class FindexDB:
                     "position": int(r["position"]),
                     "note": str(r["note"] or ""),
                     "effects": effects,
+                    "face_crop_x": face_cx,
                     "source_id": int(r["source_id"] or 1),
                     "source_alias": self.source_aliases.get(int(r["source_id"] or 1), ""),
                     "rel_path": str(r["rel_path"]),
