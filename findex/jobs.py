@@ -72,6 +72,9 @@ class IndexJobManager:
         self._photos_started_at: Optional[float] = None
         self._photos_finished_at: Optional[float] = None
         self._videos_started_at: Optional[float] = None
+        self._named_assign_at = 0.0
+        self._named_assign_from = 0
+        self._named_assign_thread: Optional[threading.Thread] = None
 
     @staticmethod
     def _blank_state() -> Dict[str, Any]:
@@ -244,9 +247,44 @@ class IndexJobManager:
         with self._lock:
             self._state.update(kwargs)
 
+    def _assign_named_faces(self, force: bool = False) -> None:
+        """Během indexace průběžně přiřazuje nové obličeje k pojmenovaným osobám (jde hned hledat podle jména)."""
+        now = time.time()
+        if not force and now - self._named_assign_at < 90.0:
+            return
+        self._named_assign_at = now
+        if self._named_assign_thread is not None and self._named_assign_thread.is_alive():
+            if not force:
+                return
+            self._named_assign_thread.join(timeout=60)
+
+        def work() -> None:
+            # Vlastní vlákno = vlastní spojení s DB: callback průběhu může přijít uprostřed transakce indexeru
+            try:
+                from findex.faces import assign_new_faces_to_named
+
+                top = int(self.db._get_conn().execute("SELECT COALESCE(MAX(id), 0) FROM faces").fetchone()[0])
+                n = assign_new_faces_to_named(self.db, self.face_store, self.config, min_face_id=self._named_assign_from)
+                # Nepřiřazené obličeje příště znovu nezkoušet (dořeší je shlukování na konci)
+                self._named_assign_from = top
+                if n:
+                    logger.info("Během indexace přiřazeno %d obličejů k pojmenovaným osobám", n)
+            except Exception:  # noqa: BLE001
+                logger.debug("Průběžné přiřazení obličejů selhalo", exc_info=True)
+            finally:
+                self.db.close()
+
+        t = threading.Thread(target=work, name="findex-named-faces", daemon=True)
+        self._named_assign_thread = t
+        t.start()
+        if force:
+            t.join(timeout=120)
+
     def _on_progress(self, ev: Dict[str, Any]) -> None:
         now = time.time()
         stage = str(ev.get("stage") or "")
+        if stage in ("photos", "videos", "video_frames"):
+            self._assign_named_faces()
         upd: Dict[str, Any] = {}
         if ev.get("current"):
             upd["current"] = str(ev["current"])
@@ -294,6 +332,11 @@ class IndexJobManager:
     def _run(self, reindex_errors: bool, with_post: bool, source_ids: Optional[List[int]] = None) -> None:
         result: Dict[str, Any] = {}
         try:
+            self._named_assign_at = time.time()
+            try:
+                self._named_assign_from = int(self.db._get_conn().execute("SELECT COALESCE(MAX(id), 0) FROM faces").fetchone()[0])
+            except Exception:  # noqa: BLE001
+                self._named_assign_from = 0
             indexer = ArchiveIndexer(
                 self.config,
                 db=self.db,
@@ -314,6 +357,8 @@ class IndexJobManager:
                 install_signal_handlers=False,
             )
 
+            if not (with_post and not result.get("interrupted")):
+                self._assign_named_faces(force=True)  # i po zastavení: známí lidé na nových fotkách
             if with_post and not result.get("interrupted"):
                 self._update(stage="faces", stage_label=STAGE_LABELS["faces"], current="")
                 c_res = cluster_faces(self.db, self.face_store, self.config)

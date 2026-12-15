@@ -585,6 +585,9 @@
   function filterParams() {
     const params = new URLSearchParams();
     if (state.search.q) params.set("q", state.search.q);
+    // Hledání přirozenou větou: „Pepa u moře v létě 2023“ → osoba + místo + datum (jde vypnout „Hledat doslova“)
+    if (state.search.q && state.search.smart !== false && state.search.mode === "all") params.set("smart", "1");
+    if (state.search.best_of_series) params.set("best_of_series", "true");
     params.set("mode", state.search.mode);
     params.set("media_type", state.search.media_type);
     if (state.search.date_from) params.set("date_from", state.search.date_from);
@@ -718,6 +721,7 @@
         state.search.items = state.search.items.concat(data.items);
       }
       renderMediaGrid(reset);
+      if (reset) renderUnderstood(data.understood);
       const shown = state.search.items.length;
       const aiFlag = state.search.q && data.visual_active ? '<span class="ai-flag">SigLIP 2 aktivní</span>' : "";
       const unit = data.view === "shots" ? "záběrů" : "položek";
@@ -742,6 +746,33 @@
     } catch (e) {
       if (seq === searchSeq) showToast(`Chyba vyhledávání: ${e.message}`, "err");
     }
+  }
+
+  const UNDERSTOOD_ICONS = { person: "👤", place: "📍", date: "📅", time: "🕒", type: "🎞", format: "🖼" };
+
+  function renderUnderstood(u) {
+    const box = $("#understood-chips");
+    if (!box) return;
+    const literal = state.search.q && state.search.smart === false && state.search.mode === "all";
+    if (!(u && u.chips && u.chips.length) && !literal) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    if (literal) {
+      box.innerHTML = `<span class="muted-xs">Hledám doslova.</span> <button type="button" class="btn-link" data-smart="on">Rozpoznat osoby, místa a data</button>`;
+    } else {
+      const chips = u.chips
+        .map((c) => `<span class="understood-chip">${UNDERSTOOD_ICONS[c.kind] || "•"} ${escHtml(c.label)}</span>`)
+        .join("");
+      const rest = u.q ? ` <span class="muted-xs">+ obsah: „${escHtml(u.q)}“</span>` : "";
+      box.innerHTML = `<span class="muted-xs">Rozumím:</span> ${chips}${rest} <button type="button" class="btn-link" data-smart="off" title="Brát dotaz jako obyčejný text">Hledat doslova</button>`;
+    }
+    box.classList.remove("hidden");
+    box.querySelector("[data-smart]").onclick = (ev) => {
+      state.search.smart = ev.currentTarget.dataset.smart === "on";
+      runSearch(true);
+    };
   }
 
   // --- Hromadné označení: osoba na těchto fotkách/videích není ---
@@ -2710,7 +2741,21 @@
         el.style.cssText = boxStyle(f.bbox);
         el.dataset.ts = f.timestamp_sec ?? "";
         el.dataset.personId = f.person_id ?? "";
-        el.innerHTML = `<span class="ann-label">${escHtml(f.name)}</span>`;
+        el.innerHTML = `<span class="ann-label">${escHtml(f.name)}</span>` +
+          (f.face_id ? `<button type="button" class="ann-notface" title="Tohle není obličej — schovat a naučit se to" aria-label="Není obličej">✕</button>` : "");
+        const nf = el.querySelector(".ann-notface");
+        if (nf) {
+          nf.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            try {
+              await markNotFace([f.face_id]);
+              el.remove();
+              refreshLightboxAnnotations();
+            } catch (err) {
+              showToast(`Nepodařilo se uložit: ${err.message}`, "err");
+            }
+          });
+        }
         el.title = isFocusedTarget
           ? `${f.name} — klikněte mimo rámeček nebo stiskněte Esc pro oddálení`
           : (f.person_id ? `${f.name} — kliknutím zobrazíte všechny fotky této osoby` : f.name);
@@ -3170,6 +3215,95 @@
     }
   }
 
+  // --- „Tohle není obličej“: ruční opravy, ze kterých se Findex učí ---
+  async function markNotFace(faceIds) {
+    const res = await apiJson("/api/faces/not-face", { method: "POST", body: JSON.stringify({ face_ids: faceIds }) });
+    showToast(faceIds.length === 1 ? "Označeno — tohle není obličej. Podobné chyby se schovají samy." : `Označeno ${faceIds.length} výřezů jako ne-obličeje.`);
+    loadFaceSuspectsBadge();
+    return res;
+  }
+
+  async function loadFaceSuspectsBadge() {
+    const bar = $("#face-suspects-bar");
+    if (!bar) return;
+    try {
+      const d = await apiJson("/api/faces/suspects?limit=1");
+      const n = d.total || 0;
+      bar.classList.toggle("hidden", n === 0);
+      $("#face-suspects-count").textContent = n.toLocaleString("cs-CZ");
+      $("#face-learning-info").textContent = d.learning
+        ? `Naučeno z ${d.learning.user_not_face} oprav.`
+        : "";
+    } catch (_) {
+      bar.classList.add("hidden");
+    }
+  }
+
+  const suspectsUi = { items: [], offset: 0, total: 0 };
+
+  async function openFaceSuspects(reset = true) {
+    if (reset) {
+      suspectsUi.items = [];
+      suspectsUi.offset = 0;
+    }
+    $("#face-suspects-modal").classList.remove("hidden");
+    try {
+      const d = await apiJson(`/api/faces/suspects?limit=120&offset=${suspectsUi.offset}`);
+      suspectsUi.total = d.total;
+      suspectsUi.items = suspectsUi.items.concat(d.items || []);
+      suspectsUi.offset = suspectsUi.items.length;
+      renderFaceSuspects();
+    } catch (e) {
+      showToast(`Chyba: ${e.message}`, "err");
+    }
+  }
+
+  function renderFaceSuspects() {
+    const grid = $("#face-suspects-grid");
+    grid.innerHTML = "";
+    $("#face-suspects-summary").textContent = suspectsUi.total
+      ? `${suspectsUi.total.toLocaleString("cs-CZ")} výřezů vypadá jako chyba detektoru. Výchozí volba je „není obličej“ — opravte jen skutečné obličeje.`
+      : "Nic ke kontrole.";
+    suspectsUi.items.forEach((it) => {
+      const card = document.createElement("div");
+      card.className = "suspect-card";
+      card.innerHTML = `<img src="${faceUrl(it.crop_rel_path)}" alt="" loading="lazy" />
+        <div class="suspect-meta muted-xs" title="${escHtml(it.filename)}">${escHtml(it.reason || "")} · ${Math.round((it.prob || 0) * 100)} %</div>
+        <div class="suspect-actions">
+          <button type="button" class="btn-ghost btn-xs" data-act="face" title="Je to skutečný obličej — vrátit">Je obličej</button>
+          <button type="button" class="btn-ghost btn-xs" data-act="open" title="Otevřít fotku">Fotka</button>
+        </div>`;
+      card.querySelector('[data-act="face"]').onclick = async () => {
+        try {
+          await apiJson("/api/faces/is-face", { method: "POST", body: JSON.stringify({ face_ids: [it.face_id] }) });
+          suspectsUi.items = suspectsUi.items.filter((x) => x !== it);
+          suspectsUi.total -= 1;
+          renderFaceSuspects();
+          loadFaceSuspectsBadge();
+        } catch (e) {
+          showToast(`Chyba: ${e.message}`, "err");
+        }
+      };
+      card.querySelector('[data-act="open"]').onclick = () => {
+        $("#face-suspects-modal").classList.add("hidden");
+        openLightboxByMediaId(it.media_id, it.timestamp_sec || 0, [], false);
+      };
+      grid.appendChild(card);
+    });
+    $("#face-suspects-more").classList.toggle("hidden", suspectsUi.items.length >= suspectsUi.total);
+  }
+
+  async function confirmAllSuspects() {
+    const ids = suspectsUi.items.map((x) => x.face_id);
+    if (!ids.length) return;
+    try {
+      await markNotFace(ids);
+      openFaceSuspects(true);
+    } catch (e) {
+      showToast(`Chyba: ${e.message}`, "err");
+    }
+  }
+
   async function openPersonZoomModal(person) {
     personZoom.person = person;
     personZoom.faces = [];
@@ -3179,7 +3313,7 @@
     renderPersonZoomActive();
     $("#person-zoom-modal").classList.remove("hidden");
     try {
-      const data = await apiJson(`/api/persons/${person.id}/faces?limit=8`);
+      const data = await apiJson(`/api/persons/${person.id}/faces?limit=24`);
       if (!personZoom.person || personZoom.person.id !== person.id) return;
       personZoom.faces = data.faces || [];
       personZoom.activeIdx = 0;
@@ -3194,6 +3328,7 @@
       state.people.items = data.persons || [];
       renderPeopleGrid();
       loadPersonSuggestions();
+      loadFaceSuspectsBadge();
     } catch (e) {
       showToast(`Chyba načtení osob: ${e.message}`, "err");
     }
@@ -6036,6 +6171,7 @@
     $("#search-form").addEventListener("submit", (e) => {
       e.preventDefault();
       state.search.q = $("#search-input").value.trim();
+      state.search.smart = true;
       state.search.similar = null;
       runSearch(true);
     });
@@ -6288,6 +6424,41 @@
       closePersonZoomModal();
       openDirectMergeModal(p);
     });
+    $("#person-zoom-notface").addEventListener("click", async () => {
+      const face = personZoom.faces[personZoom.activeIdx];
+      if (!face) return;
+      try {
+        await markNotFace([face.face_id]);
+        personZoom.faces.splice(personZoom.activeIdx, 1);
+        personZoom.activeIdx = Math.min(personZoom.activeIdx, Math.max(0, personZoom.faces.length - 1));
+        renderPersonZoomActive();
+        loadPeople();
+      } catch (e) {
+        showToast(`Chyba: ${e.message}`, "err");
+      }
+    });
+    $("#person-zoom-allnotface").addEventListener("click", async () => {
+      const p = personZoom.person;
+      if (!p) return;
+      if (!confirm(`Opravdu „${p.name}“ nejsou obličeje? Všechny výřezy této osoby se schovají a Findex se z nich naučí poznávat podobné chyby.`)) return;
+      try {
+        const r = await apiJson(`/api/persons/${p.id}/not-faces`, { method: "POST" });
+        showToast(`Schováno ${r.faces} výřezů — Findex se z nich učí.`);
+        closePersonZoomModal();
+        loadPeople();
+        loadFaceSuspectsBadge();
+      } catch (e) {
+        showToast(`Chyba: ${e.message}`, "err");
+      }
+    });
+    $("#btn-face-suspects").addEventListener("click", () => openFaceSuspects(true));
+    $("#face-suspects-close").addEventListener("click", () => {
+      $("#face-suspects-modal").classList.add("hidden");
+      loadPeople();
+    });
+    $("#face-suspects-more").addEventListener("click", () => openFaceSuspects(false));
+    $("#face-suspects-confirm").addEventListener("click", confirmAllSuspects);
+
     $("#person-zoom-open-photo").addEventListener("click", () => {
       const face = personZoom.faces[personZoom.activeIdx];
       if (!face) return;

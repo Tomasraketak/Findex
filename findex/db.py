@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import datetime
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -23,6 +24,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = 1
+
+logger = logging.getLogger(__name__)
 
 # Shoda vlastního předmětu je „aktivní“ (hledatelná), když ji uživatel potvrdil,
 # nebo ji model našel s jistotou nad automatickým prahem a uživatel ji neodmítl.
@@ -477,6 +480,13 @@ def utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+STOPWORDS = frozenset(
+    "a i o u v ve na do z ze s se k ke po pod nad pro při pri za od je jsou byl byla to ten ta ty tu tam "
+    "kde jak co který která které ktery ktera ktere nebo ale než nez mezi před pred přes pres u "
+    "the of in on at and with a an to from by".split()
+)
+
+
 def build_safe_fts_query(raw_query: str, columns: Optional[Sequence[str]] = None, stem: bool = True) -> str:
     """
     Bezpečně převede uživatelský text na FTS5 dotaz s prefixovým vyhledáváním,
@@ -486,6 +496,10 @@ def build_safe_fts_query(raw_query: str, columns: Optional[Sequence[str]] = None
     tokens = [t.strip("_") for t in tokens if t.strip("_")]
     if not tokens:
         return ""
+    # „pes NA pláži“: předložky a spojky by jako povinná slova (AND) shodu jen kazily
+    content = [t for t in tokens if t.lower() not in STOPWORDS]
+    if content:
+        tokens = content
     # Prefix match (`token*`) u slov >= 2 znaky umožňuje hledat i začátky slov/skloňování
     expr_parts: List[str] = []
     for tok in tokens[:16]:
@@ -578,6 +592,7 @@ class FindexDB:
         self._write_lock = threading.RLock()
         # Aliasy zdrojů (z configu) — jdou do fulltextu, aby šlo hledat i podle názvu disku
         self.source_aliases: Dict[int, str] = {}
+        self.segment_fts = False
         self._init_schema()
 
     def _get_conn(self) -> sqlite3.Connection:
@@ -712,6 +727,19 @@ class FindexDB:
             conn.executescript(SCHEMA_SQL)
             conn.commit()
             self.rebuild_all_fts()
+        # „Tohle není obličej“ — sloupec a tabulky pro ruční opravy a učení (okamžité, bez přepisu tabulky)
+        from findex.face_quality import ensure_schema as _ensure_face_quality
+
+        _ensure_face_quality(self)
+        # Fulltext úseků videí (popisy scén, věty řeči) — naplní se z hotových dat, nic se nepřeindexovává
+        from findex.segments import ensure_segment_index
+
+        try:
+            self.segment_fts = ensure_segment_index(conn, self.get_meta, self.set_meta)
+        except sqlite3.Error:
+            logger.exception("Fulltext úseků videí nejde připravit")
+            conn.rollback()
+            self.segment_fts = False
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -1808,7 +1836,7 @@ class FindexDB:
                 MAX(f.crop_rel_path) AS crop_rel_path
             FROM faces f
             LEFT JOIN persons p ON p.id = f.person_id
-            WHERE f.media_id = ? AND (p.id IS NULL OR p.is_hidden = 0)
+            WHERE f.media_id = ? AND f.not_face = 0 AND (p.id IS NULL OR p.is_hidden = 0)
             GROUP BY p.id
             ORDER BY face_count DESC
             """,
@@ -1867,7 +1895,7 @@ class FindexDB:
                 SELECT f.frame_id, COALESCE(p.name, 'Obličej') AS pname
                 FROM faces f
                 LEFT JOIN persons p ON p.id = f.person_id
-                WHERE f.media_id = ? AND f.frame_id IS NOT NULL AND (p.id IS NULL OR p.is_hidden = 0)
+                WHERE f.media_id = ? AND f.frame_id IS NOT NULL AND f.not_face = 0 AND (p.id IS NULL OR p.is_hidden = 0)
                 """,
                 (media_id,),
             ).fetchall():
@@ -1932,7 +1960,7 @@ class FindexDB:
                 p.is_named
             FROM faces f
             LEFT JOIN persons p ON p.id = f.person_id
-            WHERE f.media_id = ? AND (p.id IS NULL OR p.is_hidden = 0)
+            WHERE f.media_id = ? AND f.not_face = 0 AND (p.id IS NULL OR p.is_hidden = 0)
             ORDER BY COALESCE(f.timestamp_sec, -1) ASC, f.det_score DESC
             """,
             (media_id,),

@@ -5311,3 +5311,75 @@ kbd {
   #btn-open-mcp { width: 36px; padding: 0; }
 }
 
+
+/* Hledání přirozenou větou — co Findex z dotazu pochopil */
+.understood-chips {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 13px;
+}
+.understood-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--accent-tint);
+  border: 1px solid rgba(245, 165, 28, 0.35);
+  color: var(--color-text);
+}
+
+/* „Tohle není obličej“ */
+.ann-box.face .ann-notface {
+  position: absolute;
+  top: -10px;
+  right: -10px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-bg-raised);
+  color: var(--color-danger);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.ann-box.face .ann-notface:hover { background: var(--danger-tint); }
+.btn-danger-text { color: var(--color-danger); }
+.face-suspects-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+}
+.face-suspects-bar.hidden { display: none; }
+.suspect-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 10px;
+  max-height: 60vh;
+  overflow: auto;
+  margin: 10px 0;
+}
+.suspect-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.suspect-card img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 6px; }
+.suspect-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.suspect-actions { display: flex; gap: 4px; justify-content: space-between; }

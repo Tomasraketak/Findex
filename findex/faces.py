@@ -401,6 +401,120 @@ def _chunked_cosine_dbscan(
     return rep_labels[assign]
 
 
+EXEMPLARS_PER_PERSON = 40
+EXEMPLAR_MARGIN = 0.07  # shoda s jedním vzorovým obličejem musí být o kus jistější než s průměrem
+
+
+class _PersonMatcher:
+    """Přiřazení obličeje k osobě: průměr všech jejích obličejů, u pojmenovaných i nejpodobnější vzorový obličej."""
+
+    def __init__(self) -> None:
+        self.pids: List[int] = []
+        self.named: np.ndarray = np.zeros(0, dtype=bool)
+        self.centroids: Optional[np.ndarray] = None
+        self.exemplars: Optional[np.ndarray] = None
+        self.ex_owner: np.ndarray = np.zeros(0, dtype=np.int64)  # sloupec osoby pro každý vzorový obličej
+
+    @property
+    def ready(self) -> bool:
+        return self.centroids is not None and len(self.pids) > 0
+
+    @classmethod
+    def build(cls, conn: Any, face_store: VectorStore, named_only: bool = False) -> "_PersonMatcher":
+        m = cls()
+        sql = "SELECT id, is_named FROM persons WHERE is_hidden = 0" + (" AND is_named = 1" if named_only else "")
+        cents, named, ex_parts, ex_owner = [], [], [], []
+        for pr in conn.execute(sql).fetchall():
+            pid = int(pr["id"])
+            f_rows = conn.execute(
+                "SELECT embedding_idx FROM faces WHERE person_id = ? AND not_face = 0 ORDER BY det_score DESC", (pid,)
+            ).fetchall()
+            if not f_rows:
+                continue
+            vecs = face_store.get_vectors([int(r["embedding_idx"]) for r in f_rows])
+            if vecs.shape[0] == 0:
+                continue
+            col = len(m.pids)
+            m.pids.append(pid)
+            named.append(bool(pr["is_named"]))
+            cents.append(l2_normalize(vecs.mean(axis=0)))
+            if pr["is_named"]:
+                ex = vecs[:EXEMPLARS_PER_PERSON]
+                ex_parts.append(ex)
+                ex_owner.extend([col] * ex.shape[0])
+        if cents:
+            m.centroids = np.vstack(cents).astype(np.float32)
+            m.named = np.array(named, dtype=bool)
+            if ex_parts:
+                m.exemplars = np.vstack(ex_parts).astype(np.float32)
+                m.ex_owner = np.array(ex_owner, dtype=np.int64)
+        return m
+
+    def scores(self, vecs: np.ndarray) -> np.ndarray:
+        assert self.centroids is not None
+        sims = vecs @ self.centroids.T  # (N, P)
+        if self.exemplars is not None and self.exemplars.shape[0]:
+            ex = vecs @ self.exemplars.T  # (N, E)
+            # Vzorové obličeje jsou seřazené po osobách → maximum každého úseku = nejlepší vzor dané osoby
+            starts = np.flatnonzero(np.r_[True, self.ex_owner[1:] != self.ex_owner[:-1]])
+            best = np.maximum.reduceat(ex, starts, axis=1)  # (N, osoby se vzory)
+            cols = self.ex_owner[starts]
+            sims[:, cols] = np.maximum(sims[:, cols], best - EXEMPLAR_MARGIN)
+        return sims
+
+    def choose(self, vecs: np.ndarray, rejected: Sequence[Optional[set]], thresh: float) -> List[Optional[int]]:
+        sims = self.scores(vecs)
+        out: List[Optional[int]] = []
+        for i in range(sims.shape[0]):
+            row = sims[i]
+            rej = rejected[i] or set()
+            ok = np.nonzero(row >= thresh)[0]
+            pick: Optional[int] = None
+            if ok.size:
+                # Pojmenovaná osoba má přednost před „Osoba #N“, jinak nejvyšší podobnost
+                for col in sorted(ok.tolist(), key=lambda c: (not self.named[c], -float(row[c]))):
+                    if self.pids[col] not in rej:
+                        pick = self.pids[col]
+                        break
+            out.append(pick)
+        return out
+
+
+def assign_new_faces_to_named(db: FindexDB, face_store: VectorStore, config: FindexConfig, min_face_id: int = 0) -> int:
+    """
+    Rychlé přiřazení právě zaindexovaných obličejů k POJMENOVANÝM osobám (běží i během indexace),
+    takže nové fotky známých lidí jdou hledat hned — bez čekání na celé shlukování na konci.
+    """
+    conn = db._get_conn()
+    matcher = _PersonMatcher.build(conn, face_store, named_only=True)
+    if not matcher.ready:
+        return 0
+    rows = conn.execute(
+        "SELECT id, media_id, embedding_idx FROM faces WHERE person_id IS NULL AND not_face = 0 AND id > ? ORDER BY id",
+        (int(min_face_id),),
+    ).fetchall()
+    if not rows:
+        return 0
+    rejected: Dict[int, set] = {}
+    for r_fid, r_pid in conn.execute("SELECT face_id, person_id FROM face_rejections").fetchall():
+        rejected.setdefault(int(r_fid), set()).add(int(r_pid))
+    updates: List[Tuple[int, int]] = []
+    media: set = set()
+    thresh = float(config.face_assign_named_threshold)
+    for start in range(0, len(rows), 4096):
+        sub = rows[start : start + 4096]
+        vecs = face_store.get_vectors([int(r["embedding_idx"]) for r in sub])
+        for r, pid in zip(sub, matcher.choose(vecs, [rejected.get(int(r["id"])) for r in sub], thresh)):
+            if pid is not None:
+                updates.append((pid, int(r["id"])))
+                media.add(int(r["media_id"]))
+    if updates:
+        with db.transaction() as tx:
+            tx.executemany("UPDATE faces SET person_id = ? WHERE id = ? AND person_id IS NULL", updates)
+            db.sync_fts_for_media_ids(media, conn=tx)
+    return len(updates)
+
+
 def cluster_faces(
     db: FindexDB,
     face_store: VectorStore,
@@ -416,6 +530,14 @@ def cluster_faces(
     - Nové neshluknuté obličeje rozdělí paměťově úsporným kosinovým DBSCANem.
     - Po skončení automaticky aktualizuje SQLite FTS5 index pro dotčená média.
     """
+    # Nejdřív schovat podezřelé „obličeje“ (naučeno z ručních oprav), ať se nepřidají k osobám
+    try:
+        from findex import face_quality
+
+        face_quality.retrain_and_flag(db, face_store)
+    except Exception:  # noqa: BLE001
+        logger.debug("Učení „není obličej“ před shlukováním selhalo", exc_info=True)
+
     eps_val = float(eps if eps is not None else config.face_cluster_eps)
     min_samp = max(1, int(min_samples if min_samples is not None else config.face_cluster_min_samples))
     assign_thresh = float(config.face_assign_named_threshold)
@@ -441,33 +563,16 @@ def cluster_faces(
                 conn.execute(f"UPDATE faces SET person_id = NULL WHERE person_id IN ({ph})", tuple(chunk))
                 conn.execute(f"DELETE FROM persons WHERE id IN ({ph})", tuple(chunk))
 
-        # 1. Spočítat centroidy existujících osob (primárně pojmenovaných, případně všech ne-skrytých)
-        existing_persons = conn.execute(
-            "SELECT id, is_named FROM persons WHERE is_hidden = 0"
-        ).fetchall()
-        centroid_ids: List[int] = []
-        centroid_vecs: List[np.ndarray] = []
-        for pr in existing_persons:
-            pid = int(pr["id"])
-            f_rows = conn.execute(
-                "SELECT embedding_idx FROM faces WHERE person_id = ?", (pid,)
-            ).fetchall()
-            if not f_rows:
-                continue
-            emb_indices = [int(r["embedding_idx"]) for r in f_rows]
-            vecs = face_store.get_vectors(emb_indices)
-            if vecs.shape[0] == 0:
-                continue
-            centroid = l2_normalize(vecs.mean(axis=0))
-            centroid_ids.append(pid)
-            centroid_vecs.append(centroid)
+        # 1. Centroidy existujících osob + u pojmenovaných i vzorové obličeje (jeden člověk s brýlemi / bez,
+        #    dítě / dospělý — samotný průměr by ho někdy minul)
+        matcher = _PersonMatcher.build(conn, face_store)
 
         # Načíst všechny nepřiřazené obličeje
         unassigned_rows = conn.execute(
             """
             SELECT id, media_id, det_score, embedding_idx
             FROM faces
-            WHERE person_id IS NULL
+            WHERE person_id IS NULL AND not_face = 0
             ORDER BY id ASC
             """
         ).fetchall()
@@ -496,39 +601,16 @@ def cluster_faces(
         except Exception:
             pass
 
-        # Fáze A: Přiřazení k již existujícím osobám (po blocích 4096 řádků kvůli nízké RAM)
-        if centroid_vecs and unassigned_vecs.shape[0] > 0:
-            centroid_mat = np.vstack(centroid_vecs).astype(np.float32)  # (P, D)
+        # Fáze A: Přiřazení k již existujícím osobám (pojmenované mají přednost, ruční zamítnutí platí)
+        if matcher.ready and unassigned_vecs.shape[0] > 0:
             updates: List[Tuple[int, int]] = []
-            u_total = unassigned_vecs.shape[0]
-            for start in range(0, u_total, 4096):
-                end = min(start + 4096, u_total)
-                sub_vecs = unassigned_vecs[start:end]
-                sims = sub_vecs @ centroid_mat.T  # (<=4096, P)
-                best_p_idx = np.argmax(sims, axis=1)
-                best_sims = sims[np.arange(sims.shape[0]), best_p_idx]
-                for off, (p_idx, sim_val) in enumerate(zip(best_p_idx, best_sims)):
-                    row = unassigned_rows[start + off]
-                    fid = int(row["id"])
-                    rej = rejected_by_face.get(fid)
-                    chosen_pid: Optional[int] = None
-                    if float(sim_val) >= assign_thresh:
-                        cand_pid = centroid_ids[int(p_idx)]
-                        if not rej or cand_pid not in rej:
-                            chosen_pid = cand_pid
-                        else:
-                            # Zkusit další nejlepší nezamítnutou osobu nad prahem
-                            row_sims = sims[off]
-                            order = np.argsort(-row_sims)
-                            for alt_idx in order:
-                                if float(row_sims[alt_idx]) < assign_thresh:
-                                    break
-                                alt_pid = centroid_ids[int(alt_idx)]
-                                if alt_pid not in rej:
-                                    chosen_pid = alt_pid
-                                    break
-                    if chosen_pid is not None:
-                        updates.append((chosen_pid, fid))
+            for start in range(0, unassigned_vecs.shape[0], 4096):
+                sub_vecs = unassigned_vecs[start : start + 4096]
+                sub_rows = unassigned_rows[start : start + 4096]
+                chosen = matcher.choose(sub_vecs, [rejected_by_face.get(int(r["id"])) for r in sub_rows], assign_thresh)
+                for off, (row, pid) in enumerate(zip(sub_rows, chosen)):
+                    if pid is not None:
+                        updates.append((pid, int(row["id"])))
                         affected_media_ids.add(int(row["media_id"]))
                         assigned_to_existing += 1
                     else:
