@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Dict
 
 import av
+import pytest
 import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw, ImageFont
@@ -208,6 +209,8 @@ def _build_synthetic_archive(archive_dir: Path) -> None:
 
 def test_findex_end_to_end_smoke():
     """Kompletní průchod: prostředí -> indexace -> 1FPS video -> osoby -> duplicity -> hledání -> FastAPI -> offline režim."""
+    # Průchod ověřuje i skutečné OCR — RapidOCR zatím nemá balíček pro Python 3.13+ (OCR se tam vypne)
+    pytest.importorskip("rapidocr_onnxruntime", reason="RapidOCR není nainstalované (Python 3.13+)")
     env = check_environment()
     assert env["sqlite_fts5"] is True, "SQLite FTS5 musí být dostupné"
     assert env["ffmpeg_exe"] or env["pyav_ok"], "Musí být dostupný ffmpeg nebo PyAV"

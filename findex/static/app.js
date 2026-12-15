@@ -135,6 +135,16 @@
     }
   }
 
+  // Obrázky, které se nepodaří načíst, skrýt (místo inline onerror="…", který zakazuje Content-Security-Policy)
+  document.addEventListener(
+    "error",
+    (ev) => {
+      const el = ev.target;
+      if (el instanceof HTMLImageElement && el.dataset.hideOnError) el.style.display = "none";
+    },
+    true
+  );
+
   function thumbUrl(rel) {
     return rel ? `/thumbs/${encodeURI(rel)}` : "";
   }
@@ -4563,7 +4573,7 @@
   }
 
   function openPinPopup(p, latLng) {
-    const html = `${p[5] ? `<img src="${thumbUrl(p[5])}" alt="" data-open="${p[0]}" title="Otevřít" onerror="this.style.display='none'" />` : ""}
+    const html = `${p[5] ? `<img src="${thumbUrl(p[5])}" alt="" data-open="${p[0]}" title="Otevřít" data-hide-on-error="1" />` : ""}
       <div class="fx-popup-meta">${p[3] === "v" ? "Video" : "Fotka"}${p[4] ? ` · ${escHtml(p[4])}` : ""}${p[6] ? ` · odhad ${fmtAccuracy(p[6])}` : ""} · <button type="button" class="btn-link" data-open="${p[0]}">Otevřít</button></div>`;
     L.popup({ className: "fx-popup", closeButton: false, minWidth: 180 })
       .setLatLng(latLng)
@@ -4589,7 +4599,7 @@
     showClusterInPanel(pts);
     const first = pts[0];
     if (first) {
-      const html = `${first[5] ? `<img src="${thumbUrl(first[5])}" alt="" data-open="${first[0]}" title="Otevřít první fotku" onerror="this.style.display='none'" />` : ""}
+      const html = `${first[5] ? `<img src="${thumbUrl(first[5])}" alt="" data-open="${first[0]}" title="Otevřít první fotku" data-hide-on-error="1" />` : ""}
         <div class="fx-popup-meta">${countFiles(pts.length)} na tomto místě · zobrazeno v panelu vpravo · <button type="button" class="btn-link" data-open="${first[0]}">Otevřít první</button></div>`;
       L.popup({ className: "fx-popup", closeButton: true, minWidth: 200 })
         .setLatLng([cell.sumLat / cell.count, cell.sumLon / cell.count])
@@ -5158,7 +5168,7 @@
       try {
         const [idxSt, custSt, aiSt, anSt] = await Promise.all([
           apiJson("/api/index/status").catch(() => null),
-          apiJson("/api/custom-objects/job").catch(() => null),
+          apiJson("/api/custom-objects/status").catch(() => null),
           apiJson("/api/ai-text/status").catch(() => null),
           apiJson("/api/analysis/status").catch(() => null),
         ]);

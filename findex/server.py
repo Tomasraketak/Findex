@@ -22,6 +22,7 @@ from contextlib import asynccontextmanager
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -423,6 +424,30 @@ class DuplicateScanRequest(BaseModel):
     verify_hash: bool = True
 
 
+AUDIO_UPLOAD_EXTS = {
+    ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".wma", ".aif", ".aiff",
+    ".mp4", ".m4v", ".mov", ".webm", ".mkv",
+}
+
+
+def _audio_upload_ext(filename: str, default: str) -> str:
+    """Přípona nahraného zvuku — jen zvukové/video formáty (žádné .html apod. servírované zpět prohlížeči)."""
+    ext = Path(filename or "").suffix.lower()
+    if not ext:
+        return default
+    if ext not in AUDIO_UPLOAD_EXTS:
+        raise HTTPException(status_code=400, detail=f"Nepodporovaný formát zvuku ({ext}). Použijte MP3, WAV, M4A, FLAC, OGG…")
+    return ext
+
+
+def _media_file_response(path: str, default_mime: str) -> FileResponse:
+    """Zvuk z libovolné cesty na disku — vždy jako audio/video, nikdy jako HTML/skript."""
+    mime, _ = mimetypes.guess_type(path)
+    if not mime or not mime.startswith(("audio/", "video/")):
+        mime = default_mime if default_mime.startswith(("audio/", "video/")) else "application/octet-stream"
+    return FileResponse(path, media_type=mime)
+
+
 def _safe_subpath(base_dir: Path, rel_path: str) -> Path:
     base_resolved = base_dir.resolve()
     clean = (rel_path or "").replace("\\", "/").lstrip("/")
@@ -717,6 +742,10 @@ def create_app(
         version=__version__,
         description="100% lokální offline AI vyhledávač archivu (přísně read-only vůči externímu HDD).",
     )
+    # Ochrana proti CSRF a DNS rebindingu (cizí webová stránka v prohlížeči nesmí ovládat Findex)
+    from findex.security import LocalOnlyMiddleware
+
+    app.add_middleware(LocalOnlyMiddleware, config_host=str(getattr(cfg, "host", "") or ""))
     app.state.config = cfg
     app.state.db = db
     app.state.visual_store = visual_store
@@ -1457,7 +1486,7 @@ def create_app(
         _project_or_404(project_id)
         orig_name = file.filename or "dabing.wav"
         stem = safe_filename(Path(orig_name).stem, 60)
-        ext = Path(orig_name).suffix.lower() or ".wav"
+        ext = _audio_upload_ext(orig_name, ".wav")
         dest = _voiceover_dir() / f"{project_id:03d}_vo_{int(time.time())}_{stem}{ext}"
         with dest.open("wb") as fh:
             while True:
@@ -1501,8 +1530,7 @@ def create_app(
         hit = next((v for v in (proj.get("voiceovers") or []) if str(v.get("id")) == str(vo_id)), None)
         if not hit or not Path(str(hit.get("path") or "")).is_file():
             raise HTTPException(status_code=404, detail="Soubor s dabingem nebyl nalezen.")
-        mime, _ = mimetypes.guess_type(hit["path"])
-        return FileResponse(hit["path"], media_type=mime or "audio/wav")
+        return _media_file_response(hit["path"], "audio/wav")
 
     @app.get("/api/projects/{project_id}/export.xml")
     def api_project_xml(project_id: int) -> Response:
@@ -1841,7 +1869,7 @@ def create_app(
     async def api_project_music_upload(project_id: int, file: UploadFile = File(...)) -> Dict[str, Any]:
         """Nahraje hudbu z prohlížeče (uloží se do data/music) a najde v ní beaty."""
         _project_or_404(project_id)
-        name = safe_filename(Path(file.filename or "hudba").stem, 60) + (Path(file.filename or "").suffix.lower() or ".mp3")
+        name = safe_filename(Path(file.filename or "hudba").stem, 60) + _audio_upload_ext(file.filename or "", ".mp3")
         dest = _music_dir() / f"{project_id:03d}_{name}"
         with dest.open("wb") as fh:
             while True:
@@ -1866,8 +1894,7 @@ def create_app(
         mus = _project_or_404(project_id).get("music")
         if not mus or not Path(mus["path"]).is_file():
             raise HTTPException(status_code=404, detail="Hudba nebyla nalezena.")
-        mime, _ = mimetypes.guess_type(mus["path"])
-        return FileResponse(mus["path"], media_type=mime or "audio/mpeg")
+        return _media_file_response(mus["path"], "audio/mpeg")
 
     @app.post("/api/projects/{project_id}/fit-to-beats")
     def api_project_fit_beats(project_id: int, payload: FitBeatsRequest) -> Dict[str, Any]:

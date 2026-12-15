@@ -12,8 +12,9 @@ import json
 import logging
 import re
 import threading
-from collections import defaultdict
-from dataclasses import dataclass, field
+import time
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -210,6 +211,11 @@ class SearchEngine:
         self._vision: Optional[VisionPipeline] = None
         self._vision_lock = threading.Lock()
         self._text_cache: Dict[str, np.ndarray] = {}
+        # Seřazené výsledky posledních dotazů pro další stránky (nekonečné posouvání galerie, hromadný export):
+        # bez ní se při každé stránce znovu počítal celý fulltext, AI popisy, přepisy i vektory všech snímků.
+        # První stránka (offset 0) se počítá vždy znovu, takže nové hledání vidí vždy aktuální data.
+        self._rank_cache: "OrderedDict[str, Tuple[float, Tuple[Any, ...]]]" = OrderedDict()
+        self._rank_lock = threading.Lock()
         # Hledání podle zvuku (CLAP) — nastaví server, když je k dispozici analýza záběrů
         self.sound_search: Optional[Any] = None
 
@@ -785,6 +791,13 @@ class SearchEngine:
         if not query_text and not sound_text and view == "files":
             return self._fast_filtered_search(conn, sq, mode)
 
+        rank_key = self._rank_key(sq)
+        if sq.offset > 0:
+            cached = self._rank_cache_get(rank_key)
+            if cached is not None:
+                scores_c, reasons_c, hits_c, mode_c, query_c, visual_c = cached
+                return self._build_results(sq, conn, scores_c, reasons_c, hits_c, mode_c, query_c, visual_c)
+
         candidate_ids, filter_video_hits = self._filter_candidate_media_ids(sq)
         if not candidate_ids:
             return {
@@ -1058,7 +1071,37 @@ class SearchEngine:
                 "view": sq.view,
                 "items": [],
             }
+        self._rank_cache_put(rank_key, (scores, match_reasons, video_hits, mode, query_text, visual_active))
         return self._build_results(sq, conn, scores, match_reasons, video_hits, mode, query_text, visual_active)
+
+    RANK_CACHE_TTL_SEC = 180.0
+    RANK_CACHE_MAX = 8
+
+    def _rank_key(self, sq: SearchQuery) -> str:
+        # Stránka (limit/offset) do klíče nepatří; počet vektorů ano — po indexaci se počítá znovu
+        return repr((replace(sq, limit=0, offset=0), self.visual_store.count))
+
+    def _rank_cache_get(self, key: str) -> Optional[Tuple[Any, ...]]:
+        with self._rank_lock:
+            hit = self._rank_cache.get(key)
+            if hit is None:
+                return None
+            if time.monotonic() - hit[0] > self.RANK_CACHE_TTL_SEC:
+                self._rank_cache.pop(key, None)
+                return None
+            self._rank_cache.move_to_end(key)
+            return hit[1]
+
+    def _rank_cache_put(self, key: str, value: Tuple[Any, ...]) -> None:
+        with self._rank_lock:
+            self._rank_cache[key] = (time.monotonic(), value)
+            self._rank_cache.move_to_end(key)
+            while len(self._rank_cache) > self.RANK_CACHE_MAX:
+                self._rank_cache.popitem(last=False)
+
+    def clear_rank_cache(self) -> None:
+        with self._rank_lock:
+            self._rank_cache.clear()
 
     @staticmethod
     def _nearest_thumb(conn: Any, media_id: int, t: float) -> Optional[str]:

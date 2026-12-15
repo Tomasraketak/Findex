@@ -56,6 +56,50 @@ def _run_hidden(cmd: list[str], cwd: str, timeout: int = 20) -> subprocess.Compl
 _DEPS_REINSTALLED = False
 
 
+def _dirty_flag(app_dir: str) -> str:
+    return os.path.join(app_dir, ".deps_pending")
+
+
+def _install_requirements(app_dir: str, req_path: str) -> bool:
+    """
+    Doinstaluje závislosti do .venv. Nový kód už je stažený, takže se to musí povést i při pomalém
+    internetu (dřív limit 5 minut: vypršel, výjimka se tvářila jako „offline“ a nová verze pak spadla
+    na chybějícím balíčku). Nepovedená instalace se zopakuje při příštím spuštění.
+    """
+    global _DEPS_REINSTALLED
+    pip_exe = (
+        os.path.join(app_dir, ".venv", "Scripts", "pip.exe")
+        if os.name == "nt"
+        else os.path.join(app_dir, ".venv", "bin", "pip")
+    )
+    if not os.path.isfile(pip_exe):
+        return False
+    # pip mohl vrátit CPU onnxruntime (závislost RapidOCR) nebo CPU torch z PyPI → po instalaci ověřit GPU
+    _DEPS_REINSTALLED = True
+    try:
+        res = _run_hidden([pip_exe, "install", "-r", req_path], cwd=app_dir, timeout=3600)
+        if res.returncode == 0:
+            _run_hidden([pip_exe, "install", "--no-deps", "-e", "."], cwd=app_dir, timeout=300)
+            try:
+                os.remove(_dirty_flag(app_dir))
+            except OSError:
+                pass
+            return True
+        _log(f"pip install selhal: {res.stderr.strip()[-400:]}")
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        _log(f"pip install nedoběhl ({exc}) — zkusí se znovu při příštím spuštění")
+    _mark_requirements_dirty(app_dir)
+    return False
+
+
+def _mark_requirements_dirty(app_dir: str) -> None:
+    try:
+        with open(_dirty_flag(app_dir), "w", encoding="utf-8") as f:
+            f.write(datetime.datetime.now().isoformat())
+    except OSError:
+        pass
+
+
 def _venv_python(app_dir: str = APP_DIR) -> str:
     if os.name == "nt":
         venv_py = os.path.join(app_dir, ".venv", "Scripts", "python.exe")
@@ -103,7 +147,6 @@ def _force_sync(git_exe: str, app_dir: str, branch: str) -> bool:
 
 
 def check_and_apply_git_update(app_dir: str = APP_DIR, branch: str = "main") -> Tuple[bool, str]:
-    global _DEPS_REINSTALLED
     if not os.path.isdir(os.path.join(app_dir, ".git")):
         return False, "Lokální instalace bez .git."
     git_exe = shutil.which("git")
@@ -112,6 +155,10 @@ def check_and_apply_git_update(app_dir: str = APP_DIR, branch: str = "main") -> 
 
     req_path = os.path.join(app_dir, "requirements.txt")
     req_before = _file_sha256(req_path)
+    if os.path.isfile(_dirty_flag(app_dir)):
+        # Minule se závislosti nedoinstalovaly (vypršel čas, chyba sítě) → zkusit znovu hned teď,
+        # i když na GitHubu nic nového není.
+        _install_requirements(app_dir, req_path)
 
     try:
         fetch_res = _run_hidden([git_exe, "fetch", "origin", branch], cwd=app_dir, timeout=8)
@@ -137,16 +184,7 @@ def check_and_apply_git_update(app_dir: str = APP_DIR, branch: str = "main") -> 
 
         req_after = _file_sha256(req_path)
         if req_after and req_after != req_before:
-            pip_exe = (
-                os.path.join(app_dir, ".venv", "Scripts", "pip.exe")
-                if os.name == "nt"
-                else os.path.join(app_dir, ".venv", "bin", "pip")
-            )
-            if os.path.isfile(pip_exe):
-                _run_hidden([pip_exe, "install", "-r", req_path], cwd=app_dir, timeout=300)
-                _run_hidden([pip_exe, "install", "--no-deps", "-e", "."], cwd=app_dir, timeout=60)
-                # pip mohl vrátit CPU onnxruntime (závislost RapidOCR) nebo CPU torch z PyPI
-                _DEPS_REINSTALLED = True
+            _install_requirements(app_dir, req_path)
 
         icon_path = os.path.join(app_dir, "app_icon.ico")
         if not os.path.isfile(icon_path):
