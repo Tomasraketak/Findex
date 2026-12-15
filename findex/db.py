@@ -300,7 +300,7 @@ CREATE TABLE IF NOT EXISTS frame_captions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_fcap_media ON frame_captions(media_id, timestamp_sec);
-CREATE INDEX IF NOT EXISTS idx_media_gps ON media_files(gps_lat, gps_lon);
+CREATE INDEX IF NOT EXISTS idx_media_latlon ON media_files(gps_lat, gps_lon);
 
 -- Projekty střihu: vybrané záběry (video + in/out) v pořadí, export do střihového programu
 CREATE TABLE IF NOT EXISTS clip_projects (
@@ -669,10 +669,16 @@ class FindexDB:
             self._rebuild_media_files_with_source(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_media_source ON media_files(source_id, folder)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_media_status_taken ON media_files(status, taken_at DESC, id DESC)")
+        # Starší databáze měly pod stejným jménem obyčejný index (gps_lat, gps_lon) — CREATE … IF NOT EXISTS
+        # by ho nechal a částečný index pro mapu (jen fotky s polohou, řazené podle data) by nikdy nevznikl.
+        gps_idx = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_media_gps'").fetchone()
+        if gps_idx is not None and "WHERE" not in str(gps_idx[0] or "").upper():
+            conn.execute("DROP INDEX idx_media_gps")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_media_gps ON media_files(status, taken_at DESC) "
             "WHERE gps_lat IS NOT NULL AND gps_lon IS NOT NULL"
         )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_media_latlon ON media_files(gps_lat, gps_lon)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_person_media ON faces(person_id, media_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_media_person ON faces(media_id, person_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_det_label_en_nc_media ON detections(label_en COLLATE NOCASE, media_id)")

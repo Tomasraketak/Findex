@@ -4,7 +4,7 @@
 
 Veškerá indexovaná data (SQLite + FTS5 databáze, normalizované `float16` embeddingy, offline WebP náhledy a výřezy obličejů) jsou uložena na **interním SSD**, takže plné vyhledávání, filtrování podle osob a předmětů i prohlížení duplicit funguje **okamžitě i při odpojeném externím disku**.
 
-> **🔒 Přísně READ-ONLY vůči externímu HDD:** Findex nikdy nic na externím disku nemaže, nepřesouvá ani neupravuje. Neobsahuje žádnou mazací funkci.
+> **🔒 Přísně READ-ONLY vůči externímu HDD:** Findex nikdy nic na externím disku nemaže, nepřesouvá ani neupravuje. Jediná mazací akce je volitelné odstranění **nových kopií** z importu z telefonu, které jsou obsahem shodné s už existujícím souborem (jen na výslovné potvrzení, do Koše, viz Import z telefonu).
 
 ---
 
@@ -354,6 +354,18 @@ python app.py
 ```
 
 ---
+
+## 🛡️ Bezpečnost lokálního serveru
+
+Findex poslouchá jen na `127.0.0.1` a nemá přihlašování. Proti cizím webovým stránkám otevřeným ve stejném
+prohlížeči (CSRF, DNS rebinding) server odmítá:
+
+- požadavky na `/api/…`, náhledy a výřezy obličejů z jiné stránky (hlavičky `Origin` / `Sec-Fetch-Site`),
+- adresy (`Host`) jiné než `localhost` nebo IP adresa. Další jméno (např. název počítače v síti) povolíte
+  proměnnou prostředí `FINDEX_ALLOWED_HOSTS=pocitac.local` nebo nastavením `host` v `config.json`.
+
+Klienti mimo prohlížeč (MCP server pro AI agenty, `findex` v příkazové řádce) fungují beze změny.
+Podrobný audit a doporučení dalšího vývoje: [`docs/AUDIT.md`](docs/AUDIT.md).
 
 ## 🗂️ Struktura projektu
 

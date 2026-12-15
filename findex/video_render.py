@@ -1035,6 +1035,7 @@ def _ass_ts(sec: float) -> str:
 
 
 def _esc_ass(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
 
 
