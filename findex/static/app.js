@@ -450,6 +450,14 @@
         runSearch(true);
       });
     }
+    if (state.search.best_of_series) {
+      addChip("Ze sérií jen nejlepší", () => {
+        state.search.best_of_series = false;
+        $("#qf-best-series").checked = false;
+        syncQualityFilterCount();
+        runSearch(true);
+      });
+    }
     if (state.search.usable_only) {
       addChip("Jen použitelné", () => {
         state.search.usable_only = false;
@@ -585,6 +593,9 @@
   function filterParams() {
     const params = new URLSearchParams();
     if (state.search.q) params.set("q", state.search.q);
+    // Hledání přirozenou větou: „Pepa u moře v létě 2023“ → osoba + místo + datum (jde vypnout „Hledat doslova“)
+    if (state.search.q && state.search.smart !== false && state.search.mode === "all") params.set("smart", "1");
+    if (state.search.best_of_series) params.set("best_of_series", "true");
     params.set("mode", state.search.mode);
     params.set("media_type", state.search.media_type);
     if (state.search.date_from) params.set("date_from", state.search.date_from);
@@ -718,6 +729,7 @@
         state.search.items = state.search.items.concat(data.items);
       }
       renderMediaGrid(reset);
+      if (reset) renderUnderstood(data.understood);
       const shown = state.search.items.length;
       const aiFlag = state.search.q && data.visual_active ? '<span class="ai-flag">SigLIP 2 aktivní</span>' : "";
       const unit = data.view === "shots" ? "záběrů" : "položek";
@@ -742,6 +754,33 @@
     } catch (e) {
       if (seq === searchSeq) showToast(`Chyba vyhledávání: ${e.message}`, "err");
     }
+  }
+
+  const UNDERSTOOD_ICONS = { person: "👤", place: "📍", date: "📅", time: "🕒", type: "🎞", format: "🖼" };
+
+  function renderUnderstood(u) {
+    const box = $("#understood-chips");
+    if (!box) return;
+    const literal = state.search.q && state.search.smart === false && state.search.mode === "all";
+    if (!(u && u.chips && u.chips.length) && !literal) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    if (literal) {
+      box.innerHTML = `<span class="muted-xs">Hledám doslova.</span> <button type="button" class="btn-link" data-smart="on">Rozpoznat osoby, místa a data</button>`;
+    } else {
+      const chips = u.chips
+        .map((c) => `<span class="understood-chip">${UNDERSTOOD_ICONS[c.kind] || "•"} ${escHtml(c.label)}</span>`)
+        .join("");
+      const rest = u.q ? ` <span class="muted-xs">+ obsah: „${escHtml(u.q)}“</span>` : "";
+      box.innerHTML = `<span class="muted-xs">Rozumím:</span> ${chips}${rest} <button type="button" class="btn-link" data-smart="off" title="Brát dotaz jako obyčejný text">Hledat doslova</button>`;
+    }
+    box.classList.remove("hidden");
+    box.querySelector("[data-smart]").onclick = (ev) => {
+      state.search.smart = ev.currentTarget.dataset.smart === "on";
+      runSearch(true);
+    };
   }
 
   // --- Hromadné označení: osoba na těchto fotkách/videích není ---
@@ -883,8 +922,82 @@
     });
   }
 
+  // --- Kopie vyfiltrovaných souborů do složky / ZIP (originály se jen čtou) ---
+  let fileExportTimer = null;
+
+  async function copySearchResults(mode) {
+    if (!state.search.total) {
+      showToast("Žádné vyfiltrované položky ke zkopírování.");
+      return;
+    }
+    let dest = "";
+    try {
+      const picked = await apiJson("/api/config/pick-folder", { method: "POST", body: JSON.stringify({ initial_dir: "" }) });
+      if (!picked.selected) return;
+      dest = picked.path || picked.root || "";
+    } catch (_) {
+      dest = prompt(mode === "zip" ? "Do které složky uložit ZIP?" : "Do které složky zkopírovat soubory?", "") || "";
+      if (!dest) return;
+    }
+    const keepFolders = confirm("Zachovat složky jako v archivu?\n\nOK = ano (zdroj/rok/akce/…)\nZrušit = všechny soubory do jedné složky");
+    const params = filterParams();
+    if (state.search.bbox) params.set("bbox", state.search.bbox.join(","));
+    params.set("sort", state.search.sort);
+    params.set("view", state.search.view);
+    const sim = state.search.similar;
+    if (sim) {
+      params.set("similar_media_id", String(sim.media_id));
+      if (sim.t != null) params.set("similar_t", String(sim.t));
+    }
+    params.set("fmt", "ids");
+    try {
+      const { ids } = await apiJson(`/api/search/export?${params.toString()}`);
+      const st = await apiJson("/api/export/files", {
+        method: "POST",
+        body: JSON.stringify({ media_ids: ids, dest_dir: dest, mode, layout: keepFolders ? "folders" : "flat" }),
+      });
+      showToast(`Kopíruji ${st.total.toLocaleString("cs-CZ")} souborů (${st.bytes_total_human})…`);
+      pollFileExport();
+    } catch (e) {
+      showToast(`Export souborů: ${e.message}`, "err");
+    }
+  }
+
+  async function pollFileExport() {
+    clearTimeout(fileExportTimer);
+    let st;
+    try {
+      st = await apiJson("/api/export/files/status");
+    } catch (_) {
+      return;
+    }
+    const cnt = $("#results-count");
+    if (st.running) {
+      if (cnt && !cnt.querySelector(".export-progress")) cnt.insertAdjacentHTML("beforeend", ' <span class="export-progress muted-xs"></span>');
+      const el = cnt && cnt.querySelector(".export-progress");
+      if (el) el.textContent = `· kopíruji ${st.done}/${st.total} (${st.bytes_done_human} / ${st.bytes_total_human})`;
+      fileExportTimer = setTimeout(pollFileExport, 1000);
+      return;
+    }
+    const el = cnt && cnt.querySelector(".export-progress");
+    if (el) el.remove();
+    if (st.stage === "done") {
+      const miss = st.missing ? ` · ${st.missing} chybí (odpojený disk?)` : "";
+      showToast(`Hotovo: zkopírováno ${st.copied} souborů${miss}. Otevírám cíl…`);
+      apiJson("/api/export/files/open", { method: "POST" }).catch(() => {});
+    } else if (st.stage === "error") {
+      showToast(`Export souborů selhal: ${st.error || ""}`, "err");
+    } else if (st.stage === "stopped") {
+      showToast("Export souborů zastaven.");
+    }
+  }
+
   function exportSearchResults(fmt) {
     if (!fmt) return;
+    if (fmt === "copy-folder" || fmt === "copy-zip") {
+      copySearchResults(fmt === "copy-zip" ? "zip" : "folder");
+      return;
+    }
     if (!state.search.total) {
       showToast("Žádné vyfiltrované položky k exportu.");
       return;
@@ -2710,7 +2823,21 @@
         el.style.cssText = boxStyle(f.bbox);
         el.dataset.ts = f.timestamp_sec ?? "";
         el.dataset.personId = f.person_id ?? "";
-        el.innerHTML = `<span class="ann-label">${escHtml(f.name)}</span>`;
+        el.innerHTML = `<span class="ann-label">${escHtml(f.name)}</span>` +
+          (f.face_id ? `<button type="button" class="ann-notface" title="Tohle není obličej — schovat a naučit se to" aria-label="Není obličej">✕</button>` : "");
+        const nf = el.querySelector(".ann-notface");
+        if (nf) {
+          nf.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            try {
+              await markNotFace([f.face_id]);
+              el.remove();
+              refreshLightboxAnnotations();
+            } catch (err) {
+              showToast(`Nepodařilo se uložit: ${err.message}`, "err");
+            }
+          });
+        }
         el.title = isFocusedTarget
           ? `${f.name} — klikněte mimo rámeček nebo stiskněte Esc pro oddálení`
           : (f.person_id ? `${f.name} — kliknutím zobrazíte všechny fotky této osoby` : f.name);
@@ -3170,6 +3297,95 @@
     }
   }
 
+  // --- „Tohle není obličej“: ruční opravy, ze kterých se Findex učí ---
+  async function markNotFace(faceIds) {
+    const res = await apiJson("/api/faces/not-face", { method: "POST", body: JSON.stringify({ face_ids: faceIds }) });
+    showToast(faceIds.length === 1 ? "Označeno — tohle není obličej. Podobné chyby se schovají samy." : `Označeno ${faceIds.length} výřezů jako ne-obličeje.`);
+    loadFaceSuspectsBadge();
+    return res;
+  }
+
+  async function loadFaceSuspectsBadge() {
+    const bar = $("#face-suspects-bar");
+    if (!bar) return;
+    try {
+      const d = await apiJson("/api/faces/suspects?limit=1");
+      const n = d.total || 0;
+      bar.classList.toggle("hidden", n === 0);
+      $("#face-suspects-count").textContent = n.toLocaleString("cs-CZ");
+      $("#face-learning-info").textContent = d.learning
+        ? `Naučeno z ${d.learning.user_not_face} oprav.`
+        : "";
+    } catch (_) {
+      bar.classList.add("hidden");
+    }
+  }
+
+  const suspectsUi = { items: [], offset: 0, total: 0 };
+
+  async function openFaceSuspects(reset = true) {
+    if (reset) {
+      suspectsUi.items = [];
+      suspectsUi.offset = 0;
+    }
+    $("#face-suspects-modal").classList.remove("hidden");
+    try {
+      const d = await apiJson(`/api/faces/suspects?limit=120&offset=${suspectsUi.offset}`);
+      suspectsUi.total = d.total;
+      suspectsUi.items = suspectsUi.items.concat(d.items || []);
+      suspectsUi.offset = suspectsUi.items.length;
+      renderFaceSuspects();
+    } catch (e) {
+      showToast(`Chyba: ${e.message}`, "err");
+    }
+  }
+
+  function renderFaceSuspects() {
+    const grid = $("#face-suspects-grid");
+    grid.innerHTML = "";
+    $("#face-suspects-summary").textContent = suspectsUi.total
+      ? `${suspectsUi.total.toLocaleString("cs-CZ")} výřezů vypadá jako chyba detektoru. Výchozí volba je „není obličej“ — opravte jen skutečné obličeje.`
+      : "Nic ke kontrole.";
+    suspectsUi.items.forEach((it) => {
+      const card = document.createElement("div");
+      card.className = "suspect-card";
+      card.innerHTML = `<img src="${faceUrl(it.crop_rel_path)}" alt="" loading="lazy" />
+        <div class="suspect-meta muted-xs" title="${escHtml(it.filename)}">${escHtml(it.reason || "")} · ${Math.round((it.prob || 0) * 100)} %</div>
+        <div class="suspect-actions">
+          <button type="button" class="btn-ghost btn-xs" data-act="face" title="Je to skutečný obličej — vrátit">Je obličej</button>
+          <button type="button" class="btn-ghost btn-xs" data-act="open" title="Otevřít fotku">Fotka</button>
+        </div>`;
+      card.querySelector('[data-act="face"]').onclick = async () => {
+        try {
+          await apiJson("/api/faces/is-face", { method: "POST", body: JSON.stringify({ face_ids: [it.face_id] }) });
+          suspectsUi.items = suspectsUi.items.filter((x) => x !== it);
+          suspectsUi.total -= 1;
+          renderFaceSuspects();
+          loadFaceSuspectsBadge();
+        } catch (e) {
+          showToast(`Chyba: ${e.message}`, "err");
+        }
+      };
+      card.querySelector('[data-act="open"]').onclick = () => {
+        $("#face-suspects-modal").classList.add("hidden");
+        openLightboxByMediaId(it.media_id, it.timestamp_sec || 0, [], false);
+      };
+      grid.appendChild(card);
+    });
+    $("#face-suspects-more").classList.toggle("hidden", suspectsUi.items.length >= suspectsUi.total);
+  }
+
+  async function confirmAllSuspects() {
+    const ids = suspectsUi.items.map((x) => x.face_id);
+    if (!ids.length) return;
+    try {
+      await markNotFace(ids);
+      openFaceSuspects(true);
+    } catch (e) {
+      showToast(`Chyba: ${e.message}`, "err");
+    }
+  }
+
   async function openPersonZoomModal(person) {
     personZoom.person = person;
     personZoom.faces = [];
@@ -3179,7 +3395,7 @@
     renderPersonZoomActive();
     $("#person-zoom-modal").classList.remove("hidden");
     try {
-      const data = await apiJson(`/api/persons/${person.id}/faces?limit=8`);
+      const data = await apiJson(`/api/persons/${person.id}/faces?limit=24`);
       if (!personZoom.person || personZoom.person.id !== person.id) return;
       personZoom.faces = data.faces || [];
       personZoom.activeIdx = 0;
@@ -3194,6 +3410,7 @@
       state.people.items = data.persons || [];
       renderPeopleGrid();
       loadPersonSuggestions();
+      loadFaceSuspectsBadge();
     } catch (e) {
       showToast(`Chyba načtení osob: ${e.message}`, "err");
     }
@@ -3306,6 +3523,7 @@
           <button type="button" class="btn-card-sm act-rename">Přejmenovat</button>
           <button type="button" class="btn-card-sm act-merge" title="Sloučit tuto osobu s jinou">Sloučit</button>
           <button type="button" class="btn-card-sm act-hide">${p.is_hidden ? "Obnovit" : "Skrýt šum"}</button>
+          ${p.is_named ? "" : '<button type="button" class="btn-card-sm act-notface" title="Tahle „osoba“ jsou samé předměty, vzory nebo sochy — schovat a naučit se to">Nejsou obličeje</button>'}
         </div>
       `;
 
@@ -3329,6 +3547,20 @@
         };
       }
 
+      const notFaceBtn = card.querySelector(".act-notface");
+      if (notFaceBtn) {
+        notFaceBtn.onclick = async () => {
+          if (!confirm(`Opravdu „${p.name}“ nejsou obličeje? Výřezy se schovají a Findex se z nich naučí poznávat podobné chyby.`)) return;
+          try {
+            const r = await apiJson(`/api/persons/${p.id}/not-faces`, { method: "POST" });
+            showToast(`Schováno ${r.faces} výřezů — Findex se z nich učí.`);
+            loadPeople();
+            loadFacets();
+          } catch (e) {
+            showToast(`Chyba: ${e.message}`, "err");
+          }
+        };
+      }
       card.querySelector(".act-gallery").onclick = () => filterByPerson(p.id);
       card.querySelector(".act-rename").onclick = () => openRenameModal(p);
       card.querySelector(".act-merge").onclick = () => openDirectMergeModal(p);
@@ -3528,7 +3760,98 @@
 
   // --- Záložka Duplicity (přísně READ-ONLY) ---
 
+  // --- Série a téměř stejné fotky ---
+  const seriesUi = { mode: "dups", offset: 0, groups: [], total: 0 };
+
+  function setDupMode(mode) {
+    seriesUi.mode = mode;
+    $$("#dup-mode-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+    const series = mode === "series";
+    $("#series-section").classList.toggle("hidden", !series);
+    ["#dup-list", "#dup-kpis", "#dup-level-filter", "#btn-export-dup-csv", "#btn-export-dup-txt", "#btn-scan-dups"].forEach(
+      (sel) => $(sel) && $(sel).classList.toggle("hidden", series)
+    );
+    if (series) {
+      $("#dup-empty").classList.add("hidden");
+      loadSeries(true);
+    } else {
+      loadDuplicates();
+    }
+  }
+
+  async function loadSeries(reset = true) {
+    if (reset) {
+      seriesUi.offset = 0;
+      seriesUi.groups = [];
+    }
+    const kind = $("#series-kind").value;
+    try {
+      const d = await apiJson(`/api/series?limit=30&offset=${seriesUi.offset}${kind ? `&kind=${kind}` : ""}`);
+      seriesUi.total = d.total;
+      seriesUi.groups = seriesUi.groups.concat(d.groups || []);
+      seriesUi.offset = seriesUi.groups.length;
+      const s = d.summary;
+      $("#series-summary").textContent = s.series
+        ? `Skupin: ${s.series.toLocaleString("cs-CZ")} (série ${s.bursts}, téměř stejné ${s.similar}) · ${s.photos.toLocaleString("cs-CZ")} fotek · bez nejlepších ${s.hidden_by_best.toLocaleString("cs-CZ")} fotek navíc (${s.extra_human}).`
+        : "Žádné série ani téměř stejné fotky zatím nejsou. Klikněte na „Znovu najít série“.";
+      renderSeries();
+    } catch (e) {
+      showToast(`Chyba načtení sérií: ${e.message}`, "err");
+    }
+  }
+
+  function renderSeries() {
+    const list = $("#series-list");
+    list.innerHTML = "";
+    for (const g of seriesUi.groups) {
+      const card = document.createElement("section");
+      card.className = "dup-group-card";
+      const when = g.taken_from ? g.taken_from.slice(0, 16) : "bez data";
+      card.innerHTML = `
+        <div class="dup-group-head">
+          <div class="dup-group-title">
+            <span class="dup-level-badge ${g.kind === "burst" ? "exact" : "meta"}">${g.kind === "burst" ? "Série" : "Téměř stejné"}</span>
+            <strong>${g.item_count}× fotka</strong>
+            <span class="muted-xs">${escHtml(when)}</span>
+          </div>
+        </div>
+        <div class="dup-items-grid"></div>`;
+      const grid = card.querySelector(".dup-items-grid");
+      for (const it of g.items) {
+        const box = document.createElement("div");
+        box.className = `dup-item${it.is_best ? " series-best" : ""}`;
+        box.innerHTML = `
+          ${it.thumb_rel_path ? `<img class="dup-item-thumb" src="${thumbUrl(it.thumb_rel_path)}" alt="${escHtml(it.filename)}" loading="lazy" />` : `<div class="dup-item-thumb"></div>`}
+          <div class="dup-item-info">
+            <div class="dup-path">${it.is_best ? "⭐ " : ""}${escHtml(it.filename)}</div>
+            <div class="dup-meta">${it.width && it.height ? `${it.width}×${it.height} · ` : ""}${escHtml(it.file_size_human)}${it.score != null ? ` · kvalita ${Math.round(it.score * 100)} %` : ""}</div>
+            <div class="dup-item-actions">${it.is_best ? '<span class="muted-xs">Nejlepší</span>' : '<button type="button" class="btn-card-sm" data-best>Zvolit jako nejlepší</button>'}</div>
+          </div>`;
+        box.querySelector(".dup-item-thumb").onclick = () => openLightboxByMediaId(it.id, 0, [], false);
+        const bb = box.querySelector("[data-best]");
+        if (bb) {
+          bb.onclick = async () => {
+            try {
+              await apiJson(`/api/series/best/${it.id}`, { method: "POST" });
+              g.items.forEach((x) => (x.is_best = x.id === it.id));
+              renderSeries();
+            } catch (e) {
+              showToast(`Chyba: ${e.message}`, "err");
+            }
+          };
+        }
+        grid.appendChild(box);
+      }
+      list.appendChild(card);
+    }
+    $("#series-more").classList.toggle("hidden", seriesUi.groups.length >= seriesUi.total);
+  }
+
   async function loadDuplicates() {
+    if (seriesUi.mode === "series") {
+      loadSeries(true);
+      return;
+    }
     const level = $("#dup-level-filter").value;
     const qs = level ? `?match_level=${encodeURIComponent(level)}` : "";
     try {
@@ -6036,6 +6359,7 @@
     $("#search-form").addEventListener("submit", (e) => {
       e.preventDefault();
       state.search.q = $("#search-input").value.trim();
+      state.search.smart = true;
       state.search.similar = null;
       runSearch(true);
     });
@@ -6188,8 +6512,9 @@
       state.search.vf = { duration: "", orientation: "", resolution: "", fps: "" };
       ["#vf-duration", "#vf-orientation", "#vf-resolution", "#vf-fps"].forEach((sel) => ($(sel).value = ""));
       syncVideoFilterCount();
-      Object.assign(state.search, { usable_only: false, sound: "", shot_type: "", event_id: null, collection_id: null });
+      Object.assign(state.search, { usable_only: false, best_of_series: false, sound: "", shot_type: "", event_id: null, collection_id: null });
       $("#qf-usable").checked = false;
+      $("#qf-best-series").checked = false;
       $("#qf-sound").value = "";
       $("#qf-shot-type").value = "";
       $("#filter-event").value = "";
@@ -6288,6 +6613,41 @@
       closePersonZoomModal();
       openDirectMergeModal(p);
     });
+    $("#person-zoom-notface").addEventListener("click", async () => {
+      const face = personZoom.faces[personZoom.activeIdx];
+      if (!face) return;
+      try {
+        await markNotFace([face.face_id]);
+        personZoom.faces.splice(personZoom.activeIdx, 1);
+        personZoom.activeIdx = Math.min(personZoom.activeIdx, Math.max(0, personZoom.faces.length - 1));
+        renderPersonZoomActive();
+        loadPeople();
+      } catch (e) {
+        showToast(`Chyba: ${e.message}`, "err");
+      }
+    });
+    $("#person-zoom-allnotface").addEventListener("click", async () => {
+      const p = personZoom.person;
+      if (!p) return;
+      if (!confirm(`Opravdu „${p.name}“ nejsou obličeje? Všechny výřezy této osoby se schovají a Findex se z nich naučí poznávat podobné chyby.`)) return;
+      try {
+        const r = await apiJson(`/api/persons/${p.id}/not-faces`, { method: "POST" });
+        showToast(`Schováno ${r.faces} výřezů — Findex se z nich učí.`);
+        closePersonZoomModal();
+        loadPeople();
+        loadFaceSuspectsBadge();
+      } catch (e) {
+        showToast(`Chyba: ${e.message}`, "err");
+      }
+    });
+    $("#btn-face-suspects").addEventListener("click", () => openFaceSuspects(true));
+    $("#face-suspects-close").addEventListener("click", () => {
+      $("#face-suspects-modal").classList.add("hidden");
+      loadPeople();
+    });
+    $("#face-suspects-more").addEventListener("click", () => openFaceSuspects(false));
+    $("#face-suspects-confirm").addEventListener("click", confirmAllSuspects);
+
     $("#person-zoom-open-photo").addEventListener("click", () => {
       const face = personZoom.faces[personZoom.activeIdx];
       if (!face) return;
@@ -6554,7 +6914,7 @@
   }
 
   function syncQualityFilterCount() {
-    const n = [state.search.usable_only, state.search.sound, state.search.shot_type].filter(Boolean).length;
+    const n = [state.search.usable_only, state.search.best_of_series, state.search.sound, state.search.shot_type].filter(Boolean).length;
     $("#quality-filters-count").textContent = n ? `(${n})` : "";
     if (n) $("#quality-filters").open = true;
   }
@@ -6937,6 +7297,7 @@
     $("#vf-resolution").value = s.vf.resolution || "";
     $("#vf-fps").value = s.vf.fps || "";
     $("#qf-usable").checked = s.usable_only;
+    $("#qf-best-series").checked = Boolean(s.best_of_series);
     $("#qf-sound").value = s.sound;
     $("#qf-shot-type").value = s.shot_type;
     $("#filter-event").value = s.event_id ? String(s.event_id) : "";
@@ -7151,6 +7512,34 @@
     // Filtry kvality / zvuku / typu záběru
     $("#qf-usable").addEventListener("change", (e) => {
       state.search.usable_only = e.target.checked;
+      syncQualityFilterCount();
+      runSearch(true);
+    });
+    $$("#dup-mode-seg .seg-btn").forEach((b) => b.addEventListener("click", () => setDupMode(b.dataset.mode)));
+    $("#series-kind").addEventListener("change", () => loadSeries(true));
+    $("#series-more").addEventListener("click", () => loadSeries(false));
+    $("#btn-series-scan").addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        await apiJson("/api/series/scan", { method: "POST" });
+        showToast("Série a podobné fotky přepočítány.");
+        loadSeries(true);
+      } catch (e) {
+        showToast(`Chyba: ${e.message}`, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    $("#btn-series-gallery").addEventListener("click", () => {
+      state.search.best_of_series = true;
+      $("#qf-best-series").checked = true;
+      syncQualityFilterCount();
+      switchTab("gallery");
+      runSearch(true);
+    });
+    $("#qf-best-series").addEventListener("change", (e) => {
+      state.search.best_of_series = e.target.checked;
       syncQualityFilterCount();
       runSearch(true);
     });

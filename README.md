@@ -310,6 +310,31 @@ si natrénuje vlastní klasifikátor, který se naučí, čím se předmět liš
 jak dobře zatím rozlišuje (ukazuje to v procentech). Tlačítko **Rychlá kontrola** ukazuje jen místa, kde si není jistý —
 odpovídejte klávesami **A** (ano) / **N** (ne) / **mezerník** (nevím) / **Z** (zpět). Po každých 5 odpovědích hledá znovu.
 
+## 🔎 Hledání přirozenou větou, série fotek a export souborů
+
+- **Hledání větou:** „Pepa se psem u moře v létě 2023“, „fotky z Prahy loni večer“, „videa s Markem minulý týden“,
+  „západ slunce na výšku 4K“. Findex z dotazu pozná pojmenované osoby (i „s Pepou“), místa z archivu („v Brně“,
+  „v Chorvatsku“), data (rok, měsíc, roční období, „loni“, „posledních 30 dní“, 15. 8. 2023), denní dobu, typ
+  a orientaci — pod hledáním ukáže, co pochopil. Zbytek dotazu hledá AI v obraze, popisech a řeči.
+  **Hledat doslova** to vypne.
+- **Řeč a popisy scén** se hledají přes vlastní fulltext s časem ve videu (i bez diakritiky a v jiném pádu).
+- **Série a podobné fotky** (záložka Duplicity → *Série a podobné fotky*): snímky pořízené rychle za sebou
+  a téměř stejné fotky ze stejného dne, s vybraným **nejlepším snímkem** (ostrost, expozice, rozlišení —
+  jde změnit ručně). Filtr galerie *Ze sérií jen nejlepší fotku* skryje ostatní. Počítá se z hotového indexu.
+- **Kopie výsledků do složky nebo ZIP** (menu *Exportovat vše…*): vyfiltrované fotky a videa se zkopírují
+  (volitelně se složkami jako v archivu). Originály se jen čtou, do archivu se nikdy nezapisuje.
+
+## 🙂 Lidé: opravy „tohle není obličej“
+
+Detektor občas považuje za obličej vzor na tričku, sochu nebo kolo. V detailu osoby jsou tlačítka
+**Tohle není obličej** (jeden výřez) a **Nejsou to obličeje** (celá „osoba“ ze samých nesmyslů), v detailu fotky
+křížek u rámečku obličeje. Findex se z oprav učí: podobné chyby sám schová a nabídne je ke kontrole
+(*Možná nejsou obličeje* v záložce Lidé). Obličeje pojmenovaných osob nikdy neschová sám. Nové obličeje se
+k pojmenovaným osobám přiřazují už **během indexace**.
+
+> Přechod na tuto verzi nic nepřeindexovává: fulltext řeči, série fotek i učení obličejů se spočítají
+> z existujících dat (u 35 tis. souborů v řádu sekund).
+
 ## 📝 Popisy, přepis řeči a mapa
 
 - **Popisy:** po indexaci Findex na pozadí popíše každou fotku a video (nejnovější první). V detailu fotky je nahoře
@@ -365,6 +390,17 @@ prohlížeči (CSRF, DNS rebinding) server odmítá:
   proměnnou prostředí `FINDEX_ALLOWED_HOSTS=pocitac.local` nebo nastavením `host` v `config.json`.
 
 Klienti mimo prohlížeč (MCP server pro AI agenty, `findex` v příkazové řádce) fungují beze změny.
+
+### Podepsané aktualizace
+
+Auto-update umí instalovat **jen vydání podepsaná vaším klíčem** — i kdyby někdo získal přístup ke GitHub
+účtu, cizí kód se u uživatelů nespustí.
+
+1. Jednou na počítači, odkud vydáváte verze: **`nastavit_podpis.bat`** (vytvoří SSH klíč a přidá ho do
+   `security/allowed_signers`), pak `git add security/allowed_signers && git commit -m "Podpisový klíč" && git push`.
+2. Každé vydání: sloučit změny do `main` a spustit **`vydat_verzi.bat`** (podepsaný tag `vRRRR.MM.DD`).
+
+Dokud klíč nastavený není, aktualizace fungují postaru (`main`). Podrobnosti: `security/README.md`.
 Podrobný audit a doporučení dalšího vývoje: [`docs/AUDIT.md`](docs/AUDIT.md).
 
 ## 🗂️ Struktura projektu

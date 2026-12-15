@@ -194,6 +194,8 @@
           <summary class="filter-label">Kvalita, zvuk a typ záběru <span class="muted-xs" id="quality-filters-count"></span></summary>
           <label class="checkbox-label qf-usable"><input type="checkbox" id="qf-usable" />
             <span>Jen použitelné záběry <span class="muted-xs">(skryje rozmazané a roztřesené)</span></span></label>
+          <label class="checkbox-label qf-usable"><input type="checkbox" id="qf-best-series" />
+            <span>Ze sérií jen nejlepší fotku <span class="muted-xs">(skryje téměř stejné snímky)</span></span></label>
           <div class="vf-grid">
             <label class="vf-field"><span class="muted-xs">Typ záběru</span>
               <select id="qf-shot-type" class="select-xs">
@@ -336,6 +338,7 @@
               <span id="results-count">Načítám…</span>
               <div class="active-chips" id="active-filter-chips"></div>
             </div>
+            <div class="understood-chips hidden" id="understood-chips" aria-live="polite"></div>
             <div class="segmented view-seg" id="view-seg" role="group" aria-label="Zobrazení výsledků">
               <button class="seg-btn active" data-view="files" title="Celé fotky a videa">Soubory</button>
               <button class="seg-btn" data-view="shots" title="Jednotlivé záběry z videí — přesně ty sekundy, které odpovídají hledání">Záběry z videí</button>
@@ -355,6 +358,8 @@
                 <option value="csv">CSV tabulka (Excel)</option>
                 <option value="txt">TXT přehled</option>
                 <option value="json">JSON (všechna data)</option>
+                <option value="copy-folder">Kopírovat soubory do složky…</option>
+                <option value="copy-zip">Zabalit soubory do ZIP…</option>
               </select>
             </div>
             <div class="sort-wrap">
@@ -520,6 +525,14 @@
           <button class="btn-primary" id="btn-run-cluster">Spustit shlukování</button>
         </div>
       </div>
+
+      <section class="face-suspects-bar hidden" id="face-suspects-bar" aria-live="polite">
+        <div>
+          <strong>Možná nejsou obličeje: <span id="face-suspects-count">0</span></strong>
+          <span class="muted-xs">Findex je schoval podle vašich oprav (předměty, vzory, sochy…). <span id="face-learning-info"></span></span>
+        </div>
+        <button type="button" class="btn-secondary btn-xs" id="btn-face-suspects">Zkontrolovat</button>
+      </section>
 
       <section class="people-suggestions hidden" id="people-suggestions" aria-live="polite">
         <div class="people-suggestions-head">
@@ -1038,6 +1051,10 @@
           <p class="subtitle">Detekce na základě stejné velikosti, klíčových EXIF metadat a částečného BLAKE2b hashe. Funguje plně i při odpojeném HDD.</p>
         </div>
         <div class="page-actions">
+          <div class="segmented" id="dup-mode-seg" role="group" aria-label="Druh shody">
+            <button type="button" class="seg-btn active" data-mode="dups">Duplicitní soubory</button>
+            <button type="button" class="seg-btn" data-mode="series">Série a podobné fotky</button>
+          </div>
           <select id="dup-level-filter" class="select-sm">
             <option value="">Všechny shody</option>
             <option value="exact_binary">100% binární kopie (hash)</option>
@@ -1069,6 +1086,23 @@
       </div>
 
       <div class="dup-list" id="dup-list"></div>
+
+      <section class="hidden" id="series-section">
+        <div class="series-head">
+          <p class="muted-sm" id="series-summary">Načítám…</p>
+          <div class="page-actions">
+            <select id="series-kind" class="select-sm">
+              <option value="">Série i podobné</option>
+              <option value="burst">Série (rychle za sebou)</option>
+              <option value="similar">Téměř stejné fotky</option>
+            </select>
+            <button type="button" class="btn-secondary" id="btn-series-gallery">Galerie bez podobných</button>
+            <button type="button" class="btn-primary" id="btn-series-scan">Znovu najít série</button>
+          </div>
+        </div>
+        <div class="dup-list" id="series-list"></div>
+        <button type="button" class="btn-ghost hidden" id="series-more">Načíst další</button>
+      </section>
 
       <div class="empty-state hidden" id="dup-empty">
         <div class="empty-icon"><svg class="icon"><use href="#i-check"/></svg></div>
@@ -1690,10 +1724,33 @@
             <button type="button" class="btn-ghost" id="person-zoom-rename">Přejmenovat</button>
             <button type="button" class="btn-ghost" id="person-zoom-merge">Sloučit</button>
             <button type="button" class="btn-secondary hidden" id="person-zoom-open-photo">Otevřít fotku</button>
+            <button type="button" class="btn-ghost" id="person-zoom-notface" title="Tento výřez není obličej (např. vzor, socha, předmět) — schovat a naučit se to">Tohle není obličej</button>
+            <button type="button" class="btn-ghost btn-danger-text" id="person-zoom-allnotface" title="Celá tahle „osoba“ jsou nesmysly — schovat všechno a naučit se to">Nejsou to obličeje</button>
           </div>
           <div class="person-zoom-actions-right">
             <button type="button" class="btn-primary" id="person-zoom-gallery">Zobrazit všechny fotky</button>
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: MOŽNÁ NEJSOU OBLIČEJE -->
+  <div class="modal-backdrop hidden" id="face-suspects-modal" role="dialog" aria-modal="true" aria-labelledby="face-suspects-title">
+    <div class="dialog-card dialog-wide">
+      <div class="dialog-header">
+        <div>
+          <span class="kicker">Učení z oprav</span>
+          <h3 id="face-suspects-title">Možná nejsou obličeje</h3>
+        </div>
+        <button type="button" class="icon-btn" id="face-suspects-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="dialog-body">
+        <p class="muted-sm" id="face-suspects-summary"></p>
+        <div class="suspect-grid" id="face-suspects-grid"></div>
+        <div class="person-zoom-actions">
+          <button type="button" class="btn-ghost hidden" id="face-suspects-more">Načíst další</button>
+          <button type="button" class="btn-primary" id="face-suspects-confirm" title="Potvrdit zobrazené jako ne-obličeje (zpřesní učení)">Zobrazené opravdu nejsou obličeje</button>
         </div>
       </div>
     </div>

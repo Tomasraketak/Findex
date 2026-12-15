@@ -68,6 +68,7 @@ from findex import phone_import as phone_mod
 from findex import mcp_setup as mcp_setup_mod
 from findex import video_render
 from findex.search import SearchEngine, SearchQuery
+from findex.nl_query import QueryParser
 from findex.vectors import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -414,6 +415,17 @@ class PersonRemoveMediaRequest(BaseModel):
     media_ids: List[int] = Field(..., min_length=1)
 
 
+class FaceIdsRequest(BaseModel):
+    face_ids: List[int] = Field(..., min_length=1, max_length=5000)
+
+
+class FileExportRequest(BaseModel):
+    media_ids: List[int] = Field(..., min_length=1, max_length=100000)
+    dest_dir: str = ""
+    mode: str = "folder"     # folder | zip
+    layout: str = "flat"     # flat | folders (zachovat složky jako v archivu)
+
+
 class ClusterFacesRequest(BaseModel):
     eps: Optional[float] = None
     min_samples: Optional[int] = None
@@ -502,6 +514,35 @@ def create_app(
     visual_store = VectorStore(cfg.visual_vectors_path)
     face_store = VectorStore(cfg.face_vectors_path, expected_dim=512, model_name=cfg.face_model)
     search_engine = SearchEngine(cfg, db, visual_store, mock_ai=mock_ai)
+    nl_parser = QueryParser(db)
+
+    def _apply_smart(sq: SearchQuery, smart: bool) -> Optional[Dict[str, Any]]:
+        """Hledání přirozenou větou: z dotazu vytáhne osoby, místa, data… Filtry zadané v panelu mají přednost."""
+        if not smart or not (sq.q or "").strip():
+            return None
+        u = nl_parser.parse(sq.q)
+        if not u.changed:
+            return None
+        sq.q = u.q
+        if u.person_ids:
+            sq.person_ids = sorted(set(sq.person_ids) | set(u.person_ids))
+        if u.location and not sq.location:
+            sq.location = u.location
+        if (u.date_from or u.date_to) and not (sq.date_from or sq.date_to):
+            sq.date_from, sq.date_to = u.date_from, u.date_to
+        if u.months and not sq.months:
+            sq.months = list(u.months)
+        if u.time_from and not (sq.time_from or sq.time_to):
+            sq.time_from, sq.time_to = u.time_from, u.time_to
+        if u.media_type and sq.media_type in ("", "all"):
+            sq.media_type = u.media_type
+        if u.orientation and not sq.orientation:
+            sq.orientation = u.orientation
+        if u.min_resolution and not sq.min_resolution:
+            sq.min_resolution = u.min_resolution
+        if u.min_fps and not sq.min_fps:
+            sq.min_fps = u.min_fps
+        return u.to_dict()
 
     custom_engine = CustomObjectEngine(cfg, db, visual_store, mock_ai=mock_ai)
     custom_jobs: CustomObjectJobManager
@@ -591,6 +632,9 @@ def create_app(
     geo_jobs = geo_mod.GeoJobManager(cfg, db, get_vectors=visual_store.get_vectors,
                                      on_finished=lambda _res: _rebuild_events())
     cut_job = ClipExportJob(cfg)
+    from findex.file_export import ExportError, FileExportJob
+
+    file_export_job = FileExportJob(cfg, db)
     preview_job = video_render.RenderJob(cfg, db, default_quality="preview")
     render_job = video_render.RenderJob(cfg, db, default_quality="final")
 
@@ -695,6 +739,18 @@ def create_app(
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Předehřátí enkodéru selhalo: %s", exc)
         threading.Thread(target=_warm_vectors, name="findex-warm-vectors", daemon=True).start()
+        if db.get_meta("series_built", "0") != "1" and visual_store.count > 0:
+            # Série fotek k už zaindexovanému archivu — z hotových vektorů, bez nové indexace
+            def _build_series() -> None:
+                try:
+                    from findex.series import find_series
+
+                    find_series(db, visual_store)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Hledání sérií fotek selhalo")
+                finally:
+                    db.close()
+            threading.Thread(target=_build_series, name="findex-series", daemon=True).start()
         if db.get_meta("events_built", "0") != "2":
             threading.Thread(target=lambda: (_rebuild_events(), db.set_meta("events_built", "2")), daemon=True).start()
         if db.get_meta("transcripts_cleaned", "0") != "1":
@@ -725,6 +781,7 @@ def create_app(
         await run_in_threadpool(analysis_jobs.shutdown)
         await run_in_threadpool(ai_jobs.shutdown)
         await run_in_threadpool(cut_job.shutdown)
+        await run_in_threadpool(file_export_job.shutdown)
         await run_in_threadpool(custom_jobs.shutdown)
         await run_in_threadpool(index_jobs.shutdown)
         await run_in_threadpool(search_engine.release_vram)
@@ -2289,6 +2346,9 @@ def create_app(
         shot_type: Optional[str] = Query(default=None, description="detail | blízký záběr | polocelek | celek | letecký (dron)"),
         event_id: Optional[int] = Query(default=None),
         collection_id: Optional[int] = Query(default=None),
+        smart: bool = Query(default=False, description="Hledání přirozenou větou (osoby, místa, data v dotazu)"),
+        months: Optional[str] = Query(default=None, description="Čárkou oddělené měsíce 1–12"),
+        best_of_series: bool = Query(default=False, description="Ze série podobných fotek jen nejlepší"),
     ) -> Dict[str, Any]:
         obj_list = [o.strip() for o in (objects or "").split(",") if o.strip()]
         pid_list: List[int] = []
@@ -2328,8 +2388,14 @@ def create_app(
             shot_type=shot_type or None,
             event_id=event_id,
             collection_id=collection_id,
+            months=_ids(months),
+            best_of_series=best_of_series,
         )
-        return search_engine.search(sq)
+        understood = _apply_smart(sq, smart)
+        res = search_engine.search(sq)
+        if understood is not None:
+            res["understood"] = understood
+        return res
 
     @app.get("/api/search/export")
     def api_search_export(
@@ -2363,6 +2429,9 @@ def create_app(
         collection_id: Optional[int] = Query(default=None),
         similar_media_id: Optional[int] = Query(default=None),
         similar_t: Optional[float] = Query(default=None, ge=0),
+        smart: bool = Query(default=False, description="Hledání přirozenou větou (osoby, místa, data v dotazu)"),
+        months: Optional[str] = Query(default=None, description="Čárkou oddělené měsíce 1–12"),
+        best_of_series: bool = Query(default=False, description="Ze série podobných fotek jen nejlepší"),
     ) -> Response:
         """Hromadný export všech vyfiltrovaných výsledků (CSV / TXT / JSON) včetně cest, osob, AI popisů a hodnocení."""
         import datetime as _dt
@@ -2373,7 +2442,7 @@ def create_app(
         co_list = [int(x) for x in (custom_object_ids or "").split(",") if x.strip().isdigit()]
 
         def _make_sq(offset: int, limit: int) -> SearchQuery:
-            return SearchQuery(
+            sq_page = SearchQuery(
                 q=q,
                 custom_object_ids=co_list,
                 source_ids=_ids(source_ids),
@@ -2403,7 +2472,11 @@ def create_app(
                 shot_type=shot_type or None,
                 event_id=event_id,
                 collection_id=collection_id,
+                months=_ids(months),
+                best_of_series=best_of_series,
             )
+            _apply_smart(sq_page, smart)
+            return sq_page
 
         all_items: List[Dict[str, Any]] = []
         page_size = 500
@@ -2445,6 +2518,11 @@ def create_app(
         if similar_media_id is not None:
             note_parts.append(f"podobné k #{similar_media_id}")
 
+        if fmt == "ids":  # jen čísla médií (pro kopírování souborů do složky / ZIP)
+            return Response(
+                content=json.dumps({"ids": list(dict.fromkeys(int(it["id"]) for it in all_items))}),
+                media_type="application/json",
+            )
         rows = enrich_export_rows(db, cfg, all_items)
         payload, media_type_hdr, ext = format_search_export(rows, fmt=fmt, query_note=" · ".join(note_parts))
         stamp = _dt.datetime.now().strftime("%Y-%m-%d")
@@ -2503,6 +2581,9 @@ def create_app(
         usable_only: bool = Query(default=False),
         event_id: Optional[int] = Query(default=None),
         collection_id: Optional[int] = Query(default=None),
+        smart: bool = Query(default=False, description="Hledání přirozenou větou (osoby, místa, data v dotazu)"),
+        months: Optional[str] = Query(default=None, description="Čárkou oddělené měsíce 1–12"),
+        best_of_series: bool = Query(default=False, description="Ze série podobných fotek jen nejlepší"),
     ) -> Response:
         """Všechna místa, kde vznikly fotky/videa odpovídající filtrům galerie (kompaktní gzip JSON)."""
         sq = SearchQuery(
@@ -2523,7 +2604,10 @@ def create_app(
             usable_only=usable_only,
             event_id=event_id,
             collection_id=collection_id,
+            months=_ids(months),
+            best_of_series=best_of_series,
         )
+        _apply_smart(sq, smart)
         data = search_engine.map_points(sq)
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(raw) >= 4096 and "gzip" in (request.headers.get("accept-encoding") or "").lower():
@@ -2769,6 +2853,52 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    # --- „Tohle není obličej“ (opravy falešných detekcí + učení) ---
+
+    def _face_learning_kick() -> None:
+        from findex import face_quality
+
+        face_quality.retrain_in_background(db, face_store)
+
+    @app.post("/api/faces/not-face")
+    def api_faces_not_face(payload: FaceIdsRequest) -> Dict[str, Any]:
+        """Označené výřezy nejsou obličeje — schovat je z osob a naučit se poznávat podobné chyby."""
+        from findex import face_quality
+
+        res = face_quality.mark_not_face(db, payload.face_ids)
+        _face_learning_kick()
+        return {"ok": True, **res, "learning": face_quality.stats(db)}
+
+    @app.post("/api/faces/is-face")
+    def api_faces_is_face(payload: FaceIdsRequest) -> Dict[str, Any]:
+        """Automaticky schovaný výřez JE obličej — vrátit ho (a pamatovat si to pro učení)."""
+        from findex import face_quality
+
+        res = face_quality.mark_is_face(db, payload.face_ids)
+        _face_learning_kick()
+        return {"ok": True, **res, "learning": face_quality.stats(db)}
+
+    @app.post("/api/persons/{person_id}/not-faces")
+    def api_person_not_faces(person_id: int) -> Dict[str, Any]:
+        """Celá „osoba“ jsou samé nesmysly (kola, sochy, vzory) — všechno jsou příklady chyb."""
+        from findex import face_quality
+
+        try:
+            res = face_quality.mark_person_not_faces(db, person_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Osoba nebyla nalezena nebo nemá žádné obličeje.")
+        _face_learning_kick()
+        return {"ok": True, **res, "learning": face_quality.stats(db)}
+
+    @app.get("/api/faces/suspects")
+    def api_faces_suspects(
+        limit: int = Query(default=60, ge=1, le=300), offset: int = Query(default=0, ge=0)
+    ) -> Dict[str, Any]:
+        """Výřezy, které Findex sám schoval jako pravděpodobně ne-obličeje (ke kontrole)."""
+        from findex import face_quality
+
+        return {**face_quality.list_suspects(db, limit=limit, offset=offset), "learning": face_quality.stats(db)}
+
     @app.post("/api/persons/cluster")
     def api_cluster_faces(payload: ClusterFacesRequest) -> Dict[str, Any]:
         _ensure_no_job()
@@ -2798,6 +2928,36 @@ def create_app(
         summary = find_duplicates(db, cfg, verify_hash=payload.verify_hash)
         return {"ok": True, "summary": summary}
 
+    # --- Série a téměř stejné fotky (nejlepší snímek) ---
+
+    @app.get("/api/series")
+    def api_series(
+        kind: Optional[str] = Query(default=None, description="burst | similar"),
+        limit: int = Query(default=40, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> Dict[str, Any]:
+        from findex import series as series_mod
+
+        return series_mod.list_series(db, kind=kind, limit=limit, offset=offset)
+
+    @app.post("/api/series/scan")
+    def api_series_scan() -> Dict[str, Any]:
+        from findex import series as series_mod
+
+        _ensure_no_job()
+        res = series_mod.find_series(db, visual_store)
+        search_engine.clear_rank_cache()
+        return {"ok": True, "summary": res}
+
+    @app.post("/api/series/best/{media_id}")
+    def api_series_best(media_id: int) -> Dict[str, Any]:
+        from findex import series as series_mod
+
+        if not series_mod.set_best(db, media_id):
+            raise HTTPException(status_code=404, detail="Fotka není v žádné sérii.")
+        search_engine.clear_rank_cache()
+        return {"ok": True}
+
     @app.get("/api/duplicates/export")
     def api_export_duplicates(fmt: str = Query(default="csv")) -> Response:
         fmt_clean = "txt" if fmt.lower().strip() == "txt" else "csv"
@@ -2808,6 +2968,37 @@ def create_app(
             media_type=media_type,
             headers={"Content-Disposition": f'attachment; filename="findex_duplicity.{fmt_clean}"'},
         )
+
+    # --- Export výběru jako kopie souborů (složka / ZIP) ---
+
+    @app.post("/api/export/files")
+    def api_export_files(payload: FileExportRequest) -> Dict[str, Any]:
+        try:
+            return file_export_job.start(payload.media_ids, payload.dest_dir, mode=payload.mode, layout=payload.layout)
+        except ExportError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.get("/api/export/files/status")
+    def api_export_files_status() -> Dict[str, Any]:
+        return file_export_job.status()
+
+    @app.post("/api/export/files/stop")
+    def api_export_files_stop() -> Dict[str, Any]:
+        return file_export_job.stop()
+
+    @app.post("/api/export/files/open")
+    def api_export_files_open() -> Dict[str, Any]:
+        out = file_export_job.status().get("out_path")
+        if not out or not Path(out).exists():
+            raise HTTPException(status_code=404, detail="Export zatím nic nevytvořil.")
+        try:
+            if Path(out).is_file():
+                _reveal_file_in_os(Path(out))
+            else:
+                _open_file_in_os(Path(out))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"Složku nelze otevřít: {exc}")
+        return {"ok": True, "path": out}
 
     @app.get("/api/export/catalog")
     def api_export_catalog(fmt: str = Query(default="txt")) -> PlainTextResponse:

@@ -75,6 +75,8 @@ class SearchQuery:
     shot_type: Optional[str] = None        # detail | blízký záběr | polocelek | celek | letecký (dron)
     event_id: Optional[int] = None         # jen z jedné akce (výlet, oslava…)
     collection_id: Optional[int] = None    # jen z jedné kolekce (oblíbené, B-roll…)
+    months: List[int] = field(default_factory=list)  # jen tyto měsíce (léto = 6, 7, 8) v libovolném roce
+    best_of_series: bool = False           # ze série podobných fotek jen nejlepší snímek
 
 
 # Kolik přidat před a za nalezený úsek (1FPS vzorky → skutečný záběr je o kousek delší)
@@ -275,6 +277,11 @@ class SearchEngine:
             clauses.append("substr(m.taken_at, 1, 10) <= ?")
             params.append(sq.date_to.strip()[:10])
 
+        clean_months = sorted({int(m) for m in sq.months if 1 <= int(m) <= 12})
+        if clean_months:
+            clauses.append(f"CAST(substr(m.taken_at, 6, 2) AS INTEGER) IN ({','.join('?' for _ in clean_months)})")
+            params.extend(clean_months)
+
         t_from = _normalize_hhmm(sq.time_from)
         t_to = _normalize_hhmm(sq.time_to)
         if t_from and t_to:
@@ -399,6 +406,8 @@ class SearchEngine:
             )
             params.append(coid)
 
+        if sq.best_of_series:
+            clauses.append("m.id NOT IN (SELECT media_id FROM photo_series_items WHERE is_best = 0)")
         if sq.usable_only:
             clauses.append(f"NOT {UNUSABLE_SQL}")
         if sq.shot_type:
@@ -601,6 +610,8 @@ class SearchEngine:
             or sq.shot_type
             or sq.event_id is not None
             or sq.collection_id is not None
+            or sq.months
+            or sq.best_of_series
         )
 
     def map_points(self, sq: SearchQuery, max_points: int = 100000) -> Dict[str, Any]:
@@ -735,6 +746,10 @@ class SearchEngine:
         except Exception as exc:
             logger.debug("FTS ai_text (%s)", exc)
 
+        if getattr(self.db, "segment_fts", False):
+            self._segment_hits(conn, query_text, cand_set, scores, match_reasons, video_hits)
+            return
+
         def hit(text: str) -> bool:
             f = _fold(text)
             return all(t in f for t in tokens)
@@ -774,6 +789,58 @@ class SearchEngine:
                         )
         except Exception as exc:
             logger.debug("AI text hits (%s)", exc)
+
+    def _segment_hits(
+        self,
+        conn: Any,
+        query_text: str,
+        cand_set: set,
+        scores: Dict[int, float],
+        match_reasons: Dict[int, set],
+        video_hits: Dict[int, List[Dict[str, Any]]],
+    ) -> None:
+        """Popisy scén a věty řeči přes FTS5 (``segment_fts``) — s časem ve videu, bez procházení všech přepisů."""
+        fts_q = build_safe_fts_query(query_text, columns=["text"])
+        if not fts_q:
+            return
+        try:
+            rows = conn.execute(
+                """
+                SELECT s.rowid AS rid, s.media_id, s.kind, s.start_sec, bm25(segment_fts) AS rank_val
+                FROM segment_fts s
+                WHERE segment_fts MATCH ?
+                ORDER BY rank_val
+                LIMIT 50000
+                """,
+                (fts_q,),
+            ).fetchall()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("FTS úseků (%s)", exc)
+            return
+        frame_ids = [int(r["rid"]) for r in rows if r["kind"] == "c" and int(r["media_id"]) in cand_set]
+        thumbs: Dict[int, Optional[str]] = {}
+        for i in range(0, len(frame_ids), 900):
+            sub = frame_ids[i : i + 900]
+            ph = ",".join("?" for _ in sub)
+            for fr in conn.execute(f"SELECT id, thumb_rel_path FROM video_frames WHERE id IN ({ph})", tuple(sub)):
+                thumbs[int(fr["id"])] = fr["thumb_rel_path"]
+        for r in rows:
+            mid = int(r["media_id"])
+            if mid not in cand_set:
+                continue
+            bm = abs(float(r["rank_val"] or 0.0))
+            bonus = 0.04 / (1.0 + bm * 0.25)  # lepší shoda (víc slov, vzácná slova) o kousek výš
+            if r["kind"] == "c":
+                sc = 0.8 + bonus
+                reason = "AI popis"
+                thumb = thumbs.get(int(r["rid"]))
+            else:
+                sc = 0.86 + bonus
+                reason = "Řeč ve videu"
+                thumb = None
+            scores[mid] = max(scores.get(mid, 0.0), sc)
+            match_reasons[mid].add(reason)
+            video_hits[mid].append({"timestamp_sec": float(r["start_sec"] or 0.0), "thumb_rel_path": thumb, "score": sc})
 
     def search(self, sq: SearchQuery) -> Dict[str, Any]:
         """Provede hybridní, vizuální nebo OCR vyhledávání a vrátí stránkované výsledky pro UI/CLI."""
