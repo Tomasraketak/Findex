@@ -415,6 +415,15 @@ class PersonRemoveMediaRequest(BaseModel):
     media_ids: List[int] = Field(..., min_length=1)
 
 
+class PersonDissolveRequest(BaseModel):
+    person_ids: List[int] = Field(default_factory=list, max_length=5000)
+    name: Optional[str] = Field(default=None, max_length=200)
+
+
+class DiagnosticsExportRequest(BaseModel):
+    client: Optional[Dict[str, Any]] = None
+
+
 class FaceIdsRequest(BaseModel):
     face_ids: List[int] = Field(..., min_length=1, max_length=5000)
 
@@ -508,6 +517,9 @@ def create_app(
     """Vytvoří a nakonfiguruje instanci FastAPI serveru Findex."""
     cfg = config or FindexConfig.load()
     cfg.ensure_ssd_dirs()
+    from findex import diagnostics as diag_mod
+
+    diag_mod.install_logging(cfg.data_dir)
 
     db = FindexDB(cfg.db_path)
     db.set_source_aliases(cfg.get_sources())
@@ -803,6 +815,8 @@ def create_app(
     from findex.security import LocalOnlyMiddleware
 
     app.add_middleware(LocalOnlyMiddleware, config_host=str(getattr(cfg, "host", "") or ""))
+    # Měření požadavků + čitelná chyba (s ID) místo holého „HTTP 500“; uvnitř ochrany LocalOnly
+    app.add_middleware(diag_mod.DiagnosticsMiddleware)
     app.state.config = cfg
     app.state.db = db
     app.state.visual_store = visual_store
@@ -2239,7 +2253,7 @@ def create_app(
 
     @app.get("/api/custom-objects/status")
     def api_custom_status() -> Dict[str, Any]:
-        return custom_jobs.status()
+        return {**custom_jobs.status(), "learning": custom_engine.learning_status()}
 
     @app.post("/api/custom-objects/examples")
     def api_custom_add_example(payload: CustomExampleRequest) -> Dict[str, Any]:
@@ -2878,7 +2892,8 @@ def create_app(
     def _face_learning_kick() -> None:
         from findex import face_quality
 
-        face_quality.retrain_in_background(db, face_store)
+        # Víc oprav rychle za sebou = jedno přeučení po krátké pauze (žádná ztracená ani souběžná učení)
+        face_quality.schedule_retrain(db, face_store)
 
     @app.post("/api/faces/not-face")
     def api_faces_not_face(payload: FaceIdsRequest) -> Dict[str, Any]:
@@ -2910,6 +2925,18 @@ def create_app(
         _face_learning_kick()
         return {"ok": True, **res, "learning": face_quality.stats(db)}
 
+    @app.post("/api/persons/dissolve")
+    def api_dissolve_persons(payload: PersonDissolveRequest) -> Dict[str, Any]:
+        """Rozpustí osobu (nebo všechny osoby daného jména): obličeje zůstanou, jen bez přiřazení."""
+        ids = list(payload.person_ids or [])
+        if payload.name and payload.name.strip():
+            ids += [p["id"] for p in db.find_persons_by_name(payload.name)]
+        if not ids:
+            raise HTTPException(status_code=404, detail="Žádná taková osoba nebyla nalezena.")
+        res = db.dissolve_persons(ids)
+        search_engine.clear_rank_cache()
+        return {"ok": True, **res}
+
     @app.get("/api/faces/suspects")
     def api_faces_suspects(
         limit: int = Query(default=60, ge=1, le=300), offset: int = Query(default=0, ge=0)
@@ -2931,6 +2958,36 @@ def create_app(
             reset_unnamed=payload.reset_unnamed,
         )
         return {"ok": True, **res}
+
+    # --- Diagnostika (export pro hlášení chyb) ---
+
+    @app.post("/api/diagnostics/export")
+    def api_diagnostics_export(payload: DiagnosticsExportRequest) -> Response:
+        from findex import face_quality
+
+        report = diag_mod.build_report(
+            version=__version__,
+            build=boot_build,
+            db=db,
+            config=cfg,
+            jobs={
+                "index": index_jobs.status,
+                "custom_objects": custom_jobs.status,
+                "ai_text": ai_jobs.status,
+                "analysis": analysis_jobs.status,
+            },
+            extra={
+                "custom_learning": custom_engine.learning_status,
+                "face_learning": lambda: {**face_quality.stats(db), **face_quality.retrain_status()},
+            },
+            client=payload.client or {},
+        )
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        return Response(
+            content=json.dumps(report, ensure_ascii=False, indent=2, default=str),
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="findex-diagnostika-{stamp}.json"'},
+        )
 
     # --- Duplicity (přísně jen ke čtení — ŽÁDNÉ mazání!) ---
 

@@ -42,7 +42,7 @@
     people: {
       items: [],
       suggestions: [],
-      dismissedPairs: new Set(),
+      dismissedPairs: new Set(JSON.parse(localStorage.getItem("findex.dismissedPairs") || "[]")),
       mergeMode: false,
       mergeSelection: [],
       directMerge: {
@@ -78,25 +78,148 @@
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
     el.textContent = msg;
+    if (kind === "err") {
+      clientDiag.log("toast", String(msg));
+      // U chyby nabídnout export diagnostiky (soubor zůstává v počítači)
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "toast-diag";
+      b.textContent = "Export diagnostiky";
+      b.onclick = () => exportDiagnostics();
+      el.appendChild(b);
+    }
     box.appendChild(el);
-    setTimeout(() => el.remove(), 3400);
+    setTimeout(() => el.remove(), kind === "err" ? 7000 : 3400);
+  }
+
+  /** Chyby v prohlížeči pro export diagnostiky (posledních 200). */
+  const clientDiag = {
+    items: [],
+    requests: { ok: 0, failed: 0, network: 0, inFlight: 0, maxInFlight: 0 },
+    log(kind, message, extra = {}) {
+      this.items.push({ time: new Date().toISOString(), kind, message: String(message).slice(0, 1500), ...extra });
+      if (this.items.length > 200) this.items.splice(0, this.items.length - 200);
+    },
+  };
+  window.addEventListener("error", (e) => clientDiag.log("js-error", e.message, { source: `${e.filename}:${e.lineno}:${e.colno}`, stack: e.error && e.error.stack ? String(e.error.stack).slice(0, 2000) : "" }));
+  window.addEventListener("unhandledrejection", (e) => clientDiag.log("promise", e.reason && e.reason.message ? e.reason.message : String(e.reason), { stack: e.reason && e.reason.stack ? String(e.reason.stack).slice(0, 2000) : "" }));
+
+  async function exportDiagnostics() {
+    try {
+      const res = await fetch("/api/diagnostics/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client: {
+            user_agent: navigator.userAgent,
+            url: location.href,
+            tab: state.tab,
+            screen: `${window.innerWidth}×${window.innerHeight}`,
+            requests: clientDiag.requests,
+            pending_queue: apiQueue.pending,
+            errors: clientDiag.items,
+          },
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const cd = res.headers.get("Content-Disposition") || "";
+      const m = cd.match(/filename="([^"]+)"/);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = m ? m[1] : "findex-diagnostika.json";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+      showToast("Diagnostika uložena do Stažených souborů — pošlete ji při hlášení chyby.");
+    } catch (e) {
+      // Server neběží — aspoň chyby z prohlížeče
+      const blob = new Blob([JSON.stringify({ server_unreachable: String(e.message || e), client: clientDiag }, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "findex-diagnostika-prohlizec.json";
+      a.click();
+      showToast("Server neodpovídá — uložena jen diagnostika z prohlížeče.", "warn");
+    }
   }
 
   async function apiJson(url, options = {}) {
-    const res = await fetch(url, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-      ...options,
-    });
+    let res;
+    clientDiag.requests.inFlight += 1;
+    clientDiag.requests.maxInFlight = Math.max(clientDiag.requests.maxInFlight, clientDiag.requests.inFlight);
+    const t0 = performance.now();
+    try {
+      res = await fetch(url, {
+        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+        ...options,
+      });
+    } catch (e) {
+      // „Failed to fetch“ = spojení se serverem se nepovedlo (server spadl, restartuje se, nebo je přetížený)
+      clientDiag.requests.network += 1;
+      clientDiag.log("network", e.message, { url, method: options.method || "GET", ms: Math.round(performance.now() - t0) });
+      const err = new Error("Findex neodpovídá (spojení se serverem selhalo). Zkuste to za chvíli znovu.");
+      err.network = true;
+      throw err;
+    } finally {
+      clientDiag.requests.inFlight -= 1;
+    }
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {
         const errBody = await res.json();
         detail = errBody.detail || detail;
+        if (typeof detail !== "string") detail = JSON.stringify(detail);
       } catch (_) {}
-      throw new Error(detail);
+      clientDiag.requests.failed += 1;
+      clientDiag.log("http", detail, { url, method: options.method || "GET", status: res.status, ms: Math.round(performance.now() - t0) });
+      const err = new Error(detail);
+      err.status = res.status;
+      throw err;
     }
+    clientDiag.requests.ok += 1;
     return res.json();
   }
+
+  /**
+   * Fronta pro rychlé klikání (Ano/Ne, slučování, „není obličej“): požadavky jdou na server postupně
+   * a při výpadku spojení se samy zopakují. UI se mění hned, server dohání na pozadí.
+   */
+  const apiQueue = {
+    chain: Promise.resolve(),
+    pending: 0,
+    listeners: new Set(),
+    notify() {
+      this.listeners.forEach((fn) => {
+        try { fn(this.pending); } catch (_) {}
+      });
+    },
+    push(url, options = {}, { retries = 3 } = {}) {
+      this.pending += 1;
+      this.notify();
+      const run = async () => {
+        let attempt = 0;
+        for (;;) {
+          try {
+            return await apiJson(url, options);
+          } catch (e) {
+            const retryable = e.network || e.status === 503 || e.status === 502;
+            if (!retryable || attempt >= retries) throw e;
+            attempt += 1;
+            await new Promise((r) => setTimeout(r, 600 * attempt));
+          }
+        }
+      };
+      const p = this.chain.then(run, run);
+      this.chain = p.catch(() => {}).finally(() => {
+        this.pending -= 1;
+        this.notify();
+      });
+      return p;
+    },
+    idle() {
+      return this.chain;
+    },
+  };
 
   async function copyText(text, label = "Cesta zkopírována do schránky") {
     try {
@@ -2266,7 +2389,11 @@
 
   function scheduleRescore(objectId) {
     clearTimeout(co.rescoreTimer);
-    co.rescoreTimer = setTimeout(() => startCoScan({ object_ids: [objectId], rescore_only: true }), 2500);
+    co.rescoreTimer = setTimeout(() => {
+      // Dokud se ukládají odpovědi, s přepočtem počkat (jinak by se hledání spouštělo pořád dokola)
+      if (apiQueue.pending > 0) return scheduleRescore(objectId);
+      startCoScan({ object_ids: [objectId], rescore_only: true });
+    }, 2500);
   }
 
   // --- Záložka Moje předměty ---
@@ -2510,21 +2637,22 @@
   async function answerQuick(decision) {
     const m = quick.items[quick.idx];
     if (!m || quick.busy) return;
-    quick.busy = true;
     const card = $(".co-quick-card");
     card.classList.add(decision === "confirmed" ? "flash-yes" : "flash-no");
     setTimeout(() => card.classList.remove("flash-yes", "flash-no"), 220);
-    try {
-      await apiJson(`/api/custom-objects/matches/${m.id}/decision`, { method: "POST", body: JSON.stringify({ decision }) });
-      quick.history.push(m);
-      quick.answered += 1;
-      quick.sinceScan += 1;
-      quick.idx += 1;
-    } catch (e) {
-      showToast(e.message, "err");
-    }
-    quick.busy = false;
-    if (quick.sinceScan >= 5 || quick.idx >= quick.items.length) await relearnQuick();
+    // Hned na další kartu — odpověď se uloží na pozadí (fronta, při výpadku se zopakuje)
+    quick.history.push(m);
+    quick.answered += 1;
+    quick.sinceScan += 1;
+    quick.idx += 1;
+    apiQueue
+      .push(`/api/custom-objects/matches/${m.id}/decision`, { method: "POST", body: JSON.stringify({ decision }) })
+      .catch((e) => {
+        showToast(`${m.filename}: odpověď se neuložila — ${e.message}`, "err");
+        quick.history = quick.history.filter((x) => x !== m);
+        quick.answered = Math.max(0, quick.answered - 1);
+      });
+    if (quick.sinceScan >= 10 || quick.idx >= quick.items.length) await relearnQuick();
     else renderQuick();
   }
 
@@ -2532,6 +2660,8 @@
     if (!quick.sinceScan) return renderQuick();
     quick.busy = true;
     renderQuick();
+    quickState(`<strong>Ukládám odpovědi…</strong><span class="muted-sm">Čeká ${apiQueue.pending}.</span>`);
+    await apiQueue.idle();
     quickState(`<strong>Učím se z vašich odpovědí…</strong><span class="muted-sm">Přepočítávám „${escHtml(quick.name)}“ v celém archivu.</span>`);
     try {
       await apiJson("/api/custom-objects/scan", { method: "POST", body: JSON.stringify({ object_ids: [quick.objectId] }) });
@@ -2551,10 +2681,11 @@
   }
 
   async function undoQuick() {
+    if (quick.busy) return;
     const m = quick.history.pop();
-    if (!m || quick.busy) return;
+    if (!m) return;
     try {
-      await apiJson(`/api/custom-objects/matches/${m.id}/decision`, { method: "POST", body: JSON.stringify({ decision: "clear" }) });
+      await apiQueue.push(`/api/custom-objects/matches/${m.id}/decision`, { method: "POST", body: JSON.stringify({ decision: "clear" }) });
       quick.answered = Math.max(0, quick.answered - 1);
       quick.sinceScan = Math.max(1, quick.sinceScan);
       quick.items.splice(quick.idx, 0, m);
@@ -2634,32 +2765,40 @@
     card.querySelector(".co-match-thumb").addEventListener("click", () =>
       openLightboxByMediaId(m.media_id, m.timestamp_sec || 0, m.timestamp_sec != null ? [{ start_sec: m.timestamp_sec, end_sec: m.end_timestamp_sec ?? m.timestamp_sec }] : [])
     );
-    const decide = async (decision, btn) => {
+    const paint = () => {
+      card.classList.toggle("decided", co.status !== "found" && m.decision !== null);
+      card.querySelector(".btn-yes").classList.toggle("active", m.decision === "confirmed");
+      card.querySelector(".btn-no").classList.toggle("active", m.decision === "rejected");
+    };
+    const decide = (decision) => {
+      const prev = m.decision;
       const next = m.decision === decision ? "clear" : decision;
-      await withBusy(btn, async () => {
-        try {
-          const obj = await apiJson(`/api/custom-objects/matches/${m.id}/decision`, {
-            method: "POST",
-            body: JSON.stringify({ decision: next }),
-          });
-          m.decision = next === "clear" ? null : next;
-          card.classList.toggle("decided", co.status !== "found" && m.decision !== null);
-          card.querySelector(".btn-yes").classList.toggle("active", m.decision === "confirmed");
-          card.querySelector(".btn-no").classList.toggle("active", m.decision === "rejected");
+      // Okamžitě v UI; na server postupně přes frontu (rychlé klikání nic nezahltí)
+      m.decision = next === "clear" ? null : next;
+      paint();
+      card.classList.add("saving");
+      apiQueue
+        .push(`/api/custom-objects/matches/${m.id}/decision`, { method: "POST", body: JSON.stringify({ decision: next }) })
+        .then((obj) => {
           const idx = co.objects.findIndex((x) => x.id === obj.id);
           if (idx >= 0) co.objects[idx] = obj;
-          co.current = obj;
-          $("#co-count-review").textContent = obj.review;
-          $("#co-count-found").textContent = obj.confirmed + obj.auto;
-          $("#co-count-rejected").textContent = obj.rejected;
+          if (co.current && co.current.id === obj.id) {
+            co.current = obj;
+            $("#co-count-review").textContent = obj.review;
+            $("#co-count-found").textContent = obj.confirmed + obj.auto;
+            $("#co-count-rejected").textContent = obj.rejected;
+          }
           scheduleRescore(obj.id);
-        } catch (e) {
-          showToast(e.message, "err");
-        }
-      });
+        })
+        .catch((e) => {
+          m.decision = prev;
+          paint();
+          showToast(`${m.filename}: ${e.message}`, "err");
+        })
+        .finally(() => card.classList.remove("saving"));
     };
-    card.querySelector(".btn-yes").addEventListener("click", (e) => decide("confirmed", e.currentTarget));
-    card.querySelector(".btn-no").addEventListener("click", (e) => decide("rejected", e.currentTarget));
+    card.querySelector(".btn-yes").addEventListener("click", () => decide("confirmed"));
+    card.querySelector(".btn-no").addEventListener("click", () => decide("rejected"));
     return card;
   }
 
@@ -3322,7 +3461,7 @@
 
   // --- „Tohle není obličej“: ruční opravy, ze kterých se Findex učí ---
   async function markNotFace(faceIds) {
-    const res = await apiJson("/api/faces/not-face", { method: "POST", body: JSON.stringify({ face_ids: faceIds }) });
+    const res = await apiQueue.push("/api/faces/not-face", { method: "POST", body: JSON.stringify({ face_ids: faceIds }) });
     showToast(faceIds.length === 1 ? "Označeno — tohle není obličej. Podobné chyby se schovají samy." : `Označeno ${faceIds.length} výřezů jako ne-obličeje.`);
     loadFaceSuspectsBadge();
     return res;
@@ -3380,7 +3519,7 @@
         </div>`;
       card.querySelector('[data-act="face"]').onclick = async () => {
         try {
-          await apiJson("/api/faces/is-face", { method: "POST", body: JSON.stringify({ face_ids: [it.face_id] }) });
+          await apiQueue.push("/api/faces/is-face", { method: "POST", body: JSON.stringify({ face_ids: [it.face_id] }) });
           suspectsUi.items = suspectsUi.items.filter((x) => x !== it);
           suspectsUi.total -= 1;
           renderFaceSuspects();
@@ -3490,23 +3629,70 @@
       card.querySelector('[data-side="source"]').addEventListener("click", () => openPersonZoomModal(pair.source));
       card.querySelector(".act-dismiss").addEventListener("click", () => {
         state.people.dismissedPairs.add(key);
+        try {
+          localStorage.setItem("findex.dismissedPairs", JSON.stringify([...state.people.dismissedPairs].slice(-3000)));
+        } catch (_) {}
         renderPersonSuggestions();
       });
-      card.querySelector(".act-merge-pair").addEventListener("click", (ev) =>
-        withBusy(ev.currentTarget, async () => {
-          try {
-            const res = await apiJson("/api/persons/merge", {
-              method: "POST",
-              body: JSON.stringify({ target_id: pair.target.id, source_ids: [pair.source.id] }),
-            });
-            showToast(`Sloučeno do osoby „${res.target_name}“`);
-            await Promise.all([loadPeople(), loadFacets(), loadStatus()]);
-          } catch (e) {
-            showToast(e.message, "err");
-          }
-        })
-      );
+      card.querySelector(".act-merge-pair").addEventListener("click", () => queuePairMerge(pair));
       listEl.appendChild(card);
+    }
+  }
+
+  /**
+   * Sloučení z návrhů: karta zmizí hned, požadavky jdou na server po jednom a seznam se obnoví
+   * až po posledním kliknutí. Další návrhy se stejnou osobou se přesměrují na cílovou osobu.
+   */
+  let peopleReloadTimer = null;
+  function schedulePeopleReload() {
+    clearTimeout(peopleReloadTimer);
+    peopleReloadTimer = setTimeout(async () => {
+      if (apiQueue.pending > 0) return schedulePeopleReload();
+      await Promise.all([loadPeople(), loadFacets(), loadStatus()]);
+    }, 1200);
+  }
+
+  function queuePairMerge(pair) {
+    const targetId = pair.target.id;
+    const sourceId = pair.source.id;
+    const targetName = pair.target.name;
+    // Zbylé návrhy: kdo ukazoval na sloučenou osobu, teď ukazuje na cíl (a dvojice cíl–cíl zmizí)
+    state.people.suggestions = (state.people.suggestions || [])
+      .map((p) => ({
+        ...p,
+        target: p.target.id === sourceId ? pair.target : p.target,
+        source: p.source.id === sourceId ? pair.target : p.source,
+      }))
+      .filter((p) => p.target.id !== p.source.id);
+    state.people.items = (state.people.items || []).filter((p) => p.id !== sourceId);
+    renderPersonSuggestions();
+    apiQueue
+      .push("/api/persons/merge", { method: "POST", body: JSON.stringify({ target_id: targetId, source_ids: [sourceId] }) })
+      .then(() => showToast(`Sloučeno do osoby „${targetName}“`))
+      .catch((e) => showToast(`Sloučení se nepovedlo: ${e.message}`, "err"))
+      .finally(schedulePeopleReload);
+  }
+
+  async function dissolvePerson(p) {
+    const norm = (t) => String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim().replace(/\s+/g, " ");
+    const same = (state.people.items || []).filter((x) => norm(x.name) === norm(p.name));
+    let body;
+    if (p.is_named && same.length > 1) {
+      const all = confirm(
+        `Osob se jménem „${p.name}“ je ${same.length}.\n\nOK = rozpustit VŠECHNY (${same.length})\nZrušit = jen tuto jednu`
+      );
+      body = all ? { name: p.name } : { person_ids: [p.id] };
+    } else {
+      body = { person_ids: [p.id] };
+    }
+    const label = body.name ? `všechny osoby „${p.name}“` : `osobu „${p.name}“`;
+    if (!confirm(`Rozpustit ${label}?\n\nFotky ani obličeje se nesmažou — jen se zruší přiřazení. Při příštím seskupení osob se obličeje rozdělí znovu (k jiným pojmenovaným osobám nebo do nových skupin).`)) return;
+    try {
+      const r = await apiQueue.push("/api/persons/dissolve", { method: "POST", body: JSON.stringify(body) });
+      showToast(`Rozpuštěno ${r.dissolved} ${r.dissolved === 1 ? "osoba" : "osob"} — uvolněno ${r.faces_released.toLocaleString("cs-CZ")} obličejů.`);
+      await Promise.all([loadPeople(), loadFacets(), loadStatus()]);
+    } catch (e) {
+      showToast(`Rozpuštění se nepovedlo: ${e.message}`, "err");
     }
   }
 
@@ -3546,6 +3732,7 @@
           <button type="button" class="btn-card-sm act-rename">Přejmenovat</button>
           <button type="button" class="btn-card-sm act-merge" title="Sloučit tuto osobu s jinou">Sloučit</button>
           <button type="button" class="btn-card-sm act-hide">${p.is_hidden ? "Obnovit" : "Skrýt šum"}</button>
+          <button type="button" class="btn-card-sm act-dissolve" title="Zrušit tuto osobu — obličeje zůstanou, jen bez přiřazení (při příštím seskupení se rozdělí znovu)">Rozpustit</button>
           ${p.is_named ? "" : '<button type="button" class="btn-card-sm act-notface" title="Tahle „osoba“ jsou samé předměty, vzory nebo sochy — schovat a naučit se to">Nejsou obličeje</button>'}
         </div>
       `;
@@ -3574,17 +3761,20 @@
       if (notFaceBtn) {
         notFaceBtn.onclick = async () => {
           if (!confirm(`Opravdu „${p.name}“ nejsou obličeje? Výřezy se schovají a Findex se z nich naučí poznávat podobné chyby.`)) return;
+          card.classList.add("saving");
+          state.people.items = state.people.items.filter((x) => x.id !== p.id);
+          card.remove();
           try {
-            const r = await apiJson(`/api/persons/${p.id}/not-faces`, { method: "POST" });
+            const r = await apiQueue.push(`/api/persons/${p.id}/not-faces`, { method: "POST" });
             showToast(`Schováno ${r.faces} výřezů — Findex se z nich učí.`);
-            loadPeople();
-            loadFacets();
           } catch (e) {
             showToast(`Chyba: ${e.message}`, "err");
           }
+          schedulePeopleReload();
         };
       }
       card.querySelector(".act-gallery").onclick = () => filterByPerson(p.id);
+      card.querySelector(".act-dissolve").onclick = () => dissolvePerson(p);
       card.querySelector(".act-rename").onclick = () => openRenameModal(p);
       card.querySelector(".act-merge").onclick = () => openDirectMergeModal(p);
       card.querySelector(".act-hide").onclick = async () => {
@@ -8348,6 +8538,7 @@
 
     // Duplicity
     $("#dup-level-filter").addEventListener("change", loadDuplicates);
+    $("#btn-export-diag").addEventListener("click", (ev) => withBusy(ev.currentTarget, exportDiagnostics));
     $("#btn-hl-check").addEventListener("click", (ev) => runHardlinkCheck(ev.currentTarget));
     $("#btn-export-dup-csv").addEventListener("click", () => {
       window.location.href = "/api/duplicates/export?fmt=csv";
