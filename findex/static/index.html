@@ -572,18 +572,28 @@
         <div id="map-canvas" aria-label="Mapa míst, kde vznikly fotky a videa"></div>
         <div class="map-toolbar">
           <div class="segmented" id="map-layer-seg" role="group" aria-label="Zobrazení">
-            <button type="button" class="seg-btn active" data-layer="dots">Tečky</button>
-            <button type="button" class="seg-btn" data-layer="heat">Heatmapa</button>
+            <button type="button" class="seg-btn active" data-layer="heat">Heatmapa</button>
             <button type="button" class="seg-btn" data-layer="both">Obojí</button>
+            <button type="button" class="seg-btn" data-layer="dots">Tečky</button>
           </div>
           <select id="map-base" class="select-sm" aria-label="Podklad mapy">
-            <option value="dark">Tmavá mapa</option>
+            <option value="dark">Tmavá (přehledná)</option>
+            <option value="dark-osm">Tmavá (ulice OSM)</option>
             <option value="streets">Ulice (OSM)</option>
             <option value="sat">Satelit</option>
           </select>
           <button type="button" class="btn-secondary btn-xs" id="map-fit" title="Ukázat všechna místa">Celý archiv</button>
         </div>
         <div class="map-offline hidden" id="map-offline">Podklad mapy se nenačetl — chce to připojení k internetu. Místa fotek fungují i tak.</div>
+        <div class="map-legend hidden" id="map-legend" aria-label="Legenda koncentrace fotek">
+          <div class="map-legend-title">Koncentrace fotek</div>
+          <div class="map-legend-bar" aria-hidden="true"></div>
+          <div class="map-legend-ticks">
+            <span>1</span>
+            <span>střední</span>
+            <span id="map-legend-max">nejvyšší</span>
+          </div>
+        </div>
         <div class="map-empty hidden" id="map-empty">
           <svg class="icon"><use href="#i-pin"/></svg>
           <strong>Žádná fotka s polohou</strong>
@@ -680,13 +690,25 @@
 
         <div class="edit-player-wrap">
           <div class="edit-stage" id="edit-stage">
-            <video id="edit-player" controls preload="metadata" playsinline></video>
-            <img id="edit-player-still" class="hidden" alt="" />
-            <div class="edit-split-stage hidden" id="edit-split-stage"></div>
-            <div class="edit-live-overlay hidden" id="edit-live-overlay"></div>
+            <canvas id="edit-live-canvas" class="edit-live-canvas" aria-label="Živý náhled sestřihu"></canvas>
+            <div class="edit-live-badge hidden" id="edit-live-badge"></div>
+            <div class="edit-media-pool" id="edit-media-pool" aria-hidden="true"></div>
+          </div>
+          <div class="edit-scrubber-row">
+            <span class="edit-live-tc" id="edit-live-tc">0:00.0 / 0:00.0</span>
+            <input type="range" id="edit-scrubber" class="edit-scrubber" min="0" max="1000" step="1" value="0" aria-label="Pozice v sestřihu" />
           </div>
           <div class="edit-player-bar">
-            <button type="button" class="btn-primary" id="edit-play-all"><svg class="icon"><use href="#i-play"/></svg>Přehrát celý sestřih</button>
+            <button type="button" class="btn-primary" id="edit-play-all"><svg class="icon"><use href="#i-play"/></svg>Přehrát</button>
+            <button type="button" class="btn-ghost btn-xs" id="edit-loop-clip" title="Přehrávat vybraný záběr dokola (ideální pro ladění efektů a Ken Burns)" aria-pressed="false"><svg class="icon"><use href="#i-refresh"/></svg>Smyčka klipu</button>
+            <label class="edit-res-pick" title="Rozlišení živého náhledu v reálném čase (nemá vliv na finální MP4 render)">
+              <span class="muted-xs">Náhled</span>
+              <select id="edit-preview-res" class="select-xs" aria-label="Rozlišení živého náhledu">
+                <option value="360">360p (nejrychlejší)</option>
+                <option value="480" selected>480p (vyvážené)</option>
+                <option value="720">720p (ostřejší)</option>
+              </select>
+            </label>
             <span class="muted-xs" id="edit-now-playing">Vyberte záběr, nebo přehrajte celý sestřih za sebou.</span>
           </div>
         </div>
@@ -758,9 +780,9 @@
             <label class="ef-field"><span>Výřez X (<span id="insp-cropx-val">auto</span>)</span>
               <input type="range" id="insp-cropx" min="0" max="1" step="0.02" value="0.5" />
             </label>
-            <label class="ef-field"><span>Ken Burns (fotky)</span>
+            <label class="ef-field"><span>Pohyb záběru (Ken Burns)</span>
               <select id="insp-kb" class="select-xs">
-                <option value="none">Statická fotka</option>
+                <option value="none">Bez pohybu</option>
                 <option value="zoom_in">Pomalé přiblížení</option>
                 <option value="zoom_out">Pomalé oddálení</option>
                 <option value="pan_left">Posun doleva</option>
@@ -1036,6 +1058,11 @@
       </div>
       <div class="event-grid" id="event-grid"></div>
       <p class="muted-sm hidden" id="events-empty">Zatím žádné akce — vzniknou z fotek a videí s datem pořízení (aspoň 3 v jednom dni a místě).</p>
+      <details class="dismissed-events-box hidden" id="events-dismissed-box">
+        <summary id="events-dismissed-summary">Zrušené akce (0)</summary>
+        <p class="muted-xs dismissed-events-note">Tyto skupiny jste označili jako „není akce“ — při dalším přepočtu ani indexaci se znovu nevytvoří. Fotky a videa zůstávají v archivu; akci můžete kdykoliv obnovit.</p>
+        <div class="dismissed-events-list" id="events-dismissed-list"></div>
+      </details>
     </div>
   </main>
 

@@ -544,3 +544,55 @@ def test_events_merge_and_survives_rebuild(tmp_path):
     assert evs_after[0]["media_count"] == 6
 
 
+def test_events_dismiss_survives_rebuild_and_restore(tmp_path):
+    from findex.config import FindexConfig
+    from findex.server import create_app
+
+    cfg = FindexConfig(data_dir=str(tmp_path / "data"), cpu_workers=1, enable_ocr=False)
+    app = create_app(cfg, mock_ai=True)
+    db = app.state.db
+    ids_a = []
+    for i in range(3):
+        ids_a.append(db.upsert_media({
+            "rel_path": f"a_{i}.jpg", "filename": f"a_{i}.jpg", "folder": "nahodne",
+            "media_type": "photo", "file_size": 100, "mtime": 1.0, "status": "ok",
+            "taken_at": f"2025-07-01 1{i}:00:00", "city": "Praha", "country": "Česko", "country_code": "CZ",
+        }))
+    for i in range(3):
+        db.upsert_media({
+            "rel_path": f"b_{i}.jpg", "filename": f"b_{i}.jpg", "folder": "vylet",
+            "media_type": "photo", "file_size": 100, "mtime": 1.0, "status": "ok",
+            "taken_at": f"2025-07-12 1{i}:00:00", "city": "Brno", "country": "Česko", "country_code": "CZ",
+        })
+
+    c = TestClient(app)
+    evs = c.post("/api/events/rebuild").json()["events"]
+    assert len(evs) == 2
+    target_ev = next(e for e in evs if e["city"] == "Praha")
+    eid = target_ev["id"]
+
+    # Zrušit akci -> zmizí ze seznamu akcí, média zůstanou v archivu bez vazby na akci
+    res = c.delete(f"/api/events/{eid}")
+    assert res.status_code == 200
+    body = res.json()
+    assert len(body["events"]) == 1
+    assert len(body["dismissed"]) == 1 and body["dismissed"][0]["id"] == eid
+    assert c.get(f"/api/events/{eid}").status_code == 404
+    assert c.get("/api/events/dismissed").json()["events"][0]["id"] == eid
+    assert db._get_conn().execute("SELECT COUNT(*) FROM media_files").fetchone()[0] == 6
+    assert db._get_conn().execute("SELECT COUNT(*) FROM event_media WHERE event_id = ?", (eid,)).fetchone()[0] == 0
+    assert c.get(f"/api/media/{ids_a[0]}").json()["event"] is None
+
+    # Přepočet akcí nesmí zrušenou akci znovu vytvořit
+    rebuilt = c.post("/api/events/rebuild").json()
+    assert len(rebuilt["events"]) == 1
+    assert len(c.get("/api/events/dismissed").json()["events"]) == 1
+
+    # Obnovení zrušené akce ji vrátí zpět i pro další přepočty
+    restored = c.post(f"/api/events/{eid}/restore")
+    assert restored.status_code == 200
+    assert len(restored.json()["events"]) == 2
+    assert len(restored.json()["dismissed"]) == 0
+    assert c.get(f"/api/media/{ids_a[0]}").json()["event"]["id"] == eid
+    rebuilt2 = c.post("/api/events/rebuild").json()
+    assert len(rebuilt2["events"]) == 2

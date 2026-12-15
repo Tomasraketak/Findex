@@ -297,6 +297,7 @@ def rebuild_events(
     trip_max_gap_days: float = 10.0,
 ) -> Dict[str, Any]:
     conn = db._get_conn()
+    dismissed_media = {int(r[0]) for r in conn.execute("SELECT media_id FROM event_dismissed_media")}
     raw = conn.execute(
         """
         SELECT m.id, m.taken_at, m.gps_lat, m.gps_lon, m.city, m.country, m.country_code, m.folder, m.media_type,
@@ -307,11 +308,14 @@ def rebuild_events(
     ).fetchall()
     rows = []
     for r in raw:
+        mid = int(r["id"])
+        if mid in dismissed_media:
+            continue
         t = _parse(r["taken_at"])
         if t is None:
             continue
         rows.append({
-            "id": int(r["id"]),
+            "id": mid,
             "t": t,
             "lat": r["gps_lat"],
             "lon": r["gps_lon"],
@@ -339,7 +343,7 @@ def rebuild_events(
     ]
 
     old_of: Dict[int, int] = {int(r["media_id"]): int(r["event_id"]) for r in conn.execute("SELECT media_id, event_id FROM event_media")}
-    old_events = {int(r["id"]): r for r in conn.execute("SELECT * FROM events")}
+    old_events = {int(r["id"]): r for r in conn.execute("SELECT * FROM events WHERE COALESCE(dismissed, 0) = 0")}
 
     # Ručně sloučené akce si svoje spojení uchovají i po budoucí indexaci / přepočtu
     locked_eids = {eid for eid, r in old_events.items() if "manual_merged" in r.keys() and r["manual_merged"]}
@@ -416,15 +420,19 @@ def rebuild_events(
         for i in range(0, len(stale), 500):
             chunk = stale[i : i + 500]
             tx.execute(f"DELETE FROM events WHERE id IN ({','.join('?' for _ in chunk)})", chunk)
+        tx.execute(
+            "DELETE FROM events WHERE COALESCE(dismissed, 0) = 1 "
+            "AND id NOT IN (SELECT DISTINCT event_id FROM event_dismissed_media WHERE event_id IS NOT NULL)"
+        )
     return {"events": len(clusters), "kept_custom_names": kept_custom, "media_in_events": sum(len(c) for c in clusters)}
 
 
-def list_events(db: FindexDB, q: str = "", limit: int = 500) -> List[Dict[str, Any]]:
+def list_events(db: FindexDB, q: str = "", limit: int = 500, *, dismissed: bool = False) -> List[Dict[str, Any]]:
     conn = db._get_conn()
-    params: List[Any] = []
-    where = ""
+    params: List[Any] = [1 if dismissed else 0]
+    where = "WHERE COALESCE(e.dismissed, 0) = ?"
     if q.strip():
-        where = "WHERE LOWER(e.name) LIKE LOWER(?) OR LOWER(COALESCE(e.city, '')) LIKE LOWER(?)"
+        where += " AND (LOWER(e.name) LIKE LOWER(?) OR LOWER(COALESCE(e.city, '')) LIKE LOWER(?))"
         params += [f"%{q.strip()}%", f"%{q.strip()}%"]
     rows = conn.execute(
         f"""
@@ -439,18 +447,20 @@ def list_events(db: FindexDB, q: str = "", limit: int = 500) -> List[Dict[str, A
 
 def event_dict(r: Any) -> Dict[str, Any]:
     a, b = _parse(r["start_at"]), _parse(r["end_at"])
+    keys = r.keys()
     return {
         "date_range": date_range_cz(a, b) if a and b else "",
         "id": int(r["id"]),
         "name": str(r["name"]),
         "custom_name": bool(r["custom_name"]),
-        "manual_merged": bool(r["manual_merged"]) if "manual_merged" in r.keys() else False,
+        "manual_merged": bool(r["manual_merged"]) if "manual_merged" in keys else False,
+        "dismissed": bool(r["dismissed"]) if "dismissed" in keys else False,
         "start_at": r["start_at"],
         "end_at": r["end_at"],
         "city": r["city"],
         "country": r["country"],
         "cover_media_id": r["cover_media_id"],
-        "cover_thumb": r["cover_thumb"] if "cover_thumb" in r.keys() else None,
+        "cover_thumb": r["cover_thumb"] if "cover_thumb" in keys else None,
         "media_count": int(r["media_count"] or 0),
         "photo_count": int(r["photo_count"] or 0),
         "video_count": int(r["video_count"] or 0),
@@ -458,9 +468,11 @@ def event_dict(r: Any) -> Dict[str, Any]:
     }
 
 
-def get_event(db: FindexDB, event_id: int) -> Optional[Dict[str, Any]]:
+def get_event(db: FindexDB, event_id: int, *, include_dismissed: bool = False) -> Optional[Dict[str, Any]]:
+    extra = "" if include_dismissed else " AND COALESCE(e.dismissed, 0) = 0"
     r = db._get_conn().execute(
-        "SELECT e.*, m.thumb_rel_path AS cover_thumb FROM events e LEFT JOIN media_files m ON m.id = e.cover_media_id WHERE e.id = ?",
+        f"SELECT e.*, m.thumb_rel_path AS cover_thumb FROM events e "
+        f"LEFT JOIN media_files m ON m.id = e.cover_media_id WHERE e.id = ?{extra}",
         (int(event_id),),
     ).fetchone()
     return event_dict(r) if r else None
@@ -468,7 +480,99 @@ def get_event(db: FindexDB, event_id: int) -> Optional[Dict[str, Any]]:
 
 def rename_event(db: FindexDB, event_id: int, name: str) -> bool:
     with db.transaction() as tx:
-        return tx.execute("UPDATE events SET name = ?, custom_name = 1 WHERE id = ?", (name.strip(), int(event_id))).rowcount > 0
+        return (
+            tx.execute(
+                "UPDATE events SET name = ?, custom_name = 1 WHERE id = ? AND COALESCE(dismissed, 0) = 0",
+                (name.strip(), int(event_id)),
+            ).rowcount
+            > 0
+        )
+
+
+def dismiss_event(db: FindexDB, event_id: int) -> Optional[Dict[str, Any]]:
+    """Odebere skupině status akce a uloží její média, aby se po přepočtu znovu nevrátila."""
+    eid = int(event_id)
+    row = db._get_conn().execute("SELECT id FROM events WHERE id = ? AND COALESCE(dismissed, 0) = 0", (eid,)).fetchone()
+    if not row:
+        return None
+    now = utc_now_iso()
+    with db.transaction() as tx:
+        media_ids = [int(r[0]) for r in tx.execute("SELECT media_id FROM event_media WHERE event_id = ?", (eid,)).fetchall()]
+        if media_ids:
+            tx.executemany(
+                "INSERT OR REPLACE INTO event_dismissed_media(media_id, event_id, dismissed_at) VALUES (?, ?, ?)",
+                [(mid, eid, now) for mid in media_ids],
+            )
+        tx.execute("DELETE FROM event_media WHERE event_id = ?", (eid,))
+        tx.execute("UPDATE events SET dismissed = 1, manual_merged = 0, updated_at = ? WHERE id = ?", (now, eid))
+    return {"event": get_event(db, eid, include_dismissed=True), "removed_media": len(media_ids)}
+
+
+def restore_event(db: FindexDB, event_id: int) -> Optional[Dict[str, Any]]:
+    """Obnoví zrušenou akci zpět mezi aktivní akce a vrátí jí její média."""
+    eid = int(event_id)
+    ev = db._get_conn().execute("SELECT * FROM events WHERE id = ? AND COALESCE(dismissed, 0) = 1", (eid,)).fetchone()
+    if not ev:
+        return None
+    now = utc_now_iso()
+    with db.transaction() as tx:
+        rows = tx.execute(
+            """
+            SELECT m.id, m.taken_at, m.city, m.country, m.media_type,
+                   COALESCE(m.duration_sec, 0) AS dur, a.quality
+            FROM event_dismissed_media dm
+            JOIN media_files m ON m.id = dm.media_id
+            LEFT JOIN media_analysis a ON a.media_id = m.id
+            WHERE dm.event_id = ? AND m.status = 'ok'
+            """,
+            (eid,),
+        ).fetchall()
+        tx.execute("DELETE FROM event_dismissed_media WHERE event_id = ?", (eid,))
+        if not rows:
+            tx.execute("DELETE FROM events WHERE id = ?", (eid,))
+            return None
+        cl: List[Dict[str, Any]] = []
+        for r in rows:
+            t = _parse(r["taken_at"]) or dt.datetime(1970, 1, 1)
+            cl.append({
+                "id": int(r["id"]),
+                "t": t,
+                "city": r["city"],
+                "country": r["country"],
+                "type": r["media_type"],
+                "dur": float(r["dur"] or 0),
+                "quality": r["quality"],
+            })
+        cl.sort(key=lambda r: (r["t"], r["id"]))
+        videos = [r for r in cl if r["type"] == "video"]
+        cover_pool = videos or cl
+        cover = max(cover_pool, key=lambda r: (r["quality"] or 0.0, r["dur"]))["id"]
+        start_at = cl[0]["t"].isoformat(sep=" ")
+        end_at = cl[-1]["t"].isoformat(sep=" ")
+        tx.executemany(
+            "INSERT OR REPLACE INTO event_media(media_id, event_id) VALUES (?, ?)",
+            [(r["id"], eid) for r in cl],
+        )
+        tx.execute(
+            """
+            UPDATE events
+            SET dismissed = 0, cover_media_id = ?, media_count = ?, photo_count = ?,
+                video_count = ?, video_sec = ?, start_at = ?, end_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                cover,
+                len(cl),
+                len(cl) - len(videos),
+                len(videos),
+                round(sum(r["dur"] for r in videos), 1),
+                start_at,
+                end_at,
+                now,
+                eid,
+            ),
+        )
+    return {"event": get_event(db, eid)}
 
 
 def merge_events(
@@ -485,7 +589,10 @@ def merge_events(
     all_ids = [tid] + src_ids
     ph = ",".join("?" for _ in all_ids)
     conn = db._get_conn()
-    ev_rows = {int(r["id"]): r for r in conn.execute(f"SELECT * FROM events WHERE id IN ({ph})", all_ids).fetchall()}
+    ev_rows = {
+        int(r["id"]): r
+        for r in conn.execute(f"SELECT * FROM events WHERE id IN ({ph}) AND COALESCE(dismissed, 0) = 0", all_ids).fetchall()
+    }
     if tid not in ev_rows:
         return None
     present_src = [sid for sid in src_ids if sid in ev_rows]
@@ -574,4 +681,5 @@ def merge_events(
         )
         tx.execute(f"DELETE FROM events WHERE id IN ({src_ph})", present_src)
     return {"event": get_event(db, tid), "merged_count": len(present_src)}
+
 
