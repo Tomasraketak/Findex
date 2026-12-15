@@ -41,6 +41,7 @@ Veškerá indexovaná data (SQLite + FTS5 databáze, normalizované `float16` em
 7. **Přepis mluveného slova:** `openai/whisper-large-v3-turbo` s časy jednotlivých vět (filtr halucinací na tichu a hudbě). Hledání v řeči skočí přímo na správné místo videa.
 8. **Vlastní předměty:** SigLIP 2 + `facebook/dinov2-base` (rozezná konkrétní kus, ne jen druh věci) a klasifikátor, který se učí z každého Ano/Ne.
 9. **Read-only detekce duplicitních fotek:** Identická velikost + klíčová EXIF metadata (`DateTimeOriginal`, rozlišení, fotoaparát) + volitelný částečný BLAKE2b hash (první + poslední 64 KB) s jasným rozlišením *„100% binární kopie (velikost + metadata + hash)“* vs. *„Shoda velikosti a metadat“* a exportem do `.csv` / `.txt`.
+   **Úspora pevnými odkazy (jen kontrola):** v záložce Duplicity tlačítko *Zkontrolovat úsporu* (nebo `findex hardlink-check`) zjistí formát disku (NTFS / APFS / ext4 pevné odkazy umí, FAT32 / exFAT ne), které kopie už jsou propojené pevným odkazem (sdílí data, místo navíc nezabírají) a kolik místa by se uvolnilo, kdyby každá 100% kopie na stejném disku byla jeden soubor viditelný ve více složkách. Čte jen metadata souborů — nic nepropojuje ani nemění.
 
 ---
 
@@ -144,6 +145,9 @@ Tlačítko **Z telefonu** v horní liště (nebo *Importovat z telefonu…* v ok
   Na kartě ve výsledcích stačí kliknout na **+**.
 - **Záložka Střih:** záběry seřazené za sebou (přetažením nebo šipkami), úprava časů, poznámky a přehrání
   celého sestřihu jako hrubého střihu. Projektů může být víc.
+- **Přehrávací hlava na časové ose:** svislá čára ukazuje, kde v sestřihu právě jste. Tažením po pravítku s časy
+  nebo posuvníkem pod náhledem se plynule posouváte po celém sestřihu. Mezerník přehraje / zastaví, šipky ←/→
+  posunou o 0,1 s (se Shiftem o 1 s).
 - **Export:** *Premiere Pro / DaVinci Resolve (XML)* — časová osa se záběry za sebou, odkazuje přímo na
   originály (Premiere: Soubor → Importovat, DaVinci: File → Import → Timeline). Dále *seznam záběrů (CSV)*
   a *Vyřezat záběry do složky* (ffmpeg; rychle bez ztráty kvality, nebo přesně na snímek). Do složek
@@ -366,6 +370,7 @@ Při přerušení (`Ctrl+C`) se bezpečně uloží rozpracovaná dávka a pří�
 ```bash
 findex cluster-faces                     # Shlukování obličejů do osob (zachovává pojmenované)
 findex find-duplicates                   # Read-only detekce duplicitních fotek
+findex hardlink-check                    # Kolik by ušetřily pevné odkazy (jen kontrola)
 findex serve                             # Spuštění webového UI na http://127.0.0.1:8765
 findex export-txt -o archiv.txt          # Export čitelného textového rejstříku archivu
 findex export-txt -f csv -o archiv.csv   # Export CSV rejstříku celého archivu
@@ -425,6 +430,7 @@ Findex/
 │   ├── vision.py            # SigLIP 2 (BF16/FP16), YOLO11m, VRAM rozpočet, 1FPS FFmpeg/PyAV dekodér
 │   ├── faces.py             # InsightFace (buffalo_l, onnxruntime-gpu) + chunked kosinový DBSCAN
 │   ├── duplicates.py        # Read-only detekce duplicitních fotek + export CSV/TXT
+│   ├── hardlink_check.py    # Kontrola úspory pevnými odkazy (formát disku, už propojené kopie)
 │   ├── indexer.py           # HDD-friendly producer-consumer indexer s tqdm progress barem
 │   ├── object_learning.py   # Učení vlastních předmětů: augmentace, klasifikátor, křížová validace, prahy
 │   ├── hf_models.py         # DINOv2, Qwen3-VL (popisy), Whisper (přepis řeči)

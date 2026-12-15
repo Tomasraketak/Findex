@@ -2948,6 +2948,13 @@ def create_app(
         summary = find_duplicates(db, cfg, verify_hash=payload.verify_hash)
         return {"ok": True, "summary": summary}
 
+    @app.get("/api/duplicates/hardlink-check")
+    def api_duplicates_hardlink_check() -> Dict[str, Any]:
+        """Kolik by ušetřilo propojení duplicit pevnými odkazy — jen čte metadata souborů, nic nemění."""
+        from findex.hardlink_check import analyze_hardlink_savings
+
+        return analyze_hardlink_savings(db, cfg)
+
     # --- Série a téměř stejné fotky (nejlepší snímek) ---
 
     @app.get("/api/series")
