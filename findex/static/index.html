@@ -194,6 +194,8 @@
           <summary class="filter-label">Kvalita, zvuk a typ záběru <span class="muted-xs" id="quality-filters-count"></span></summary>
           <label class="checkbox-label qf-usable"><input type="checkbox" id="qf-usable" />
             <span>Jen použitelné záběry <span class="muted-xs">(skryje rozmazané a roztřesené)</span></span></label>
+          <label class="checkbox-label qf-usable"><input type="checkbox" id="qf-best-series" />
+            <span>Ze sérií jen nejlepší fotku <span class="muted-xs">(skryje téměř stejné snímky)</span></span></label>
           <div class="vf-grid">
             <label class="vf-field"><span class="muted-xs">Typ záběru</span>
               <select id="qf-shot-type" class="select-xs">
@@ -356,6 +358,8 @@
                 <option value="csv">CSV tabulka (Excel)</option>
                 <option value="txt">TXT přehled</option>
                 <option value="json">JSON (všechna data)</option>
+                <option value="copy-folder">Kopírovat soubory do složky…</option>
+                <option value="copy-zip">Zabalit soubory do ZIP…</option>
               </select>
             </div>
             <div class="sort-wrap">
@@ -1047,6 +1051,10 @@
           <p class="subtitle">Detekce na základě stejné velikosti, klíčových EXIF metadat a částečného BLAKE2b hashe. Funguje plně i při odpojeném HDD.</p>
         </div>
         <div class="page-actions">
+          <div class="segmented" id="dup-mode-seg" role="group" aria-label="Druh shody">
+            <button type="button" class="seg-btn active" data-mode="dups">Duplicitní soubory</button>
+            <button type="button" class="seg-btn" data-mode="series">Série a podobné fotky</button>
+          </div>
           <select id="dup-level-filter" class="select-sm">
             <option value="">Všechny shody</option>
             <option value="exact_binary">100% binární kopie (hash)</option>
@@ -1078,6 +1086,23 @@
       </div>
 
       <div class="dup-list" id="dup-list"></div>
+
+      <section class="hidden" id="series-section">
+        <div class="series-head">
+          <p class="muted-sm" id="series-summary">Načítám…</p>
+          <div class="page-actions">
+            <select id="series-kind" class="select-sm">
+              <option value="">Série i podobné</option>
+              <option value="burst">Série (rychle za sebou)</option>
+              <option value="similar">Téměř stejné fotky</option>
+            </select>
+            <button type="button" class="btn-secondary" id="btn-series-gallery">Galerie bez podobných</button>
+            <button type="button" class="btn-primary" id="btn-series-scan">Znovu najít série</button>
+          </div>
+        </div>
+        <div class="dup-list" id="series-list"></div>
+        <button type="button" class="btn-ghost hidden" id="series-more">Načíst další</button>
+      </section>
 
       <div class="empty-state hidden" id="dup-empty">
         <div class="empty-icon"><svg class="icon"><use href="#i-check"/></svg></div>

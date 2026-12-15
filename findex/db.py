@@ -731,6 +731,10 @@ class FindexDB:
         from findex.face_quality import ensure_schema as _ensure_face_quality
 
         _ensure_face_quality(self)
+        # Série a téměř stejné fotky (počítají se z hotových vektorů)
+        from findex.series import ensure_schema as _ensure_series
+
+        _ensure_series(conn)
         # Fulltext úseků videí (popisy scén, věty řeči) — naplní se z hotových dat, nic se nepřeindexovává
         from findex.segments import ensure_segment_index
 

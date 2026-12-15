@@ -406,6 +406,8 @@ class SearchEngine:
             )
             params.append(coid)
 
+        if sq.best_of_series:
+            clauses.append("m.id NOT IN (SELECT media_id FROM photo_series_items WHERE is_best = 0)")
         if sq.usable_only:
             clauses.append(f"NOT {UNUSABLE_SQL}")
         if sq.shot_type:

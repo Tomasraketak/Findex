@@ -242,12 +242,105 @@ def test_face_api_endpoints():
         cfg.save(tmp / "config.json")
         db.close()
         c = TestClient(create_app(cfg, mock_ai=True))
-        r = c.post("/api/faces/not-face", json={"face_ids": ids["kolo"][:3]})
-        assert r.status_code == 200 and r.json()["learning"]["user_not_face"] == 3
         r = c.post(f"/api/persons/{junk}/not-faces")
-        assert r.status_code == 200
+        assert r.status_code == 200 and r.json()["learning"]["user_not_face"] == len(ids["kolo"])
+        r = c.post("/api/faces/not-face", json={"face_ids": ids["nove_kolo"][:2]})
+        assert r.status_code == 200 and r.json()["learning"]["user_not_face"] == len(ids["kolo"]) + 2
         assert c.post("/api/persons/999999/not-faces").status_code == 404
         detail = c.get(f"/api/media/{1}").json()
         shown = {f["face_id"] for f in detail["face_boxes"]}
         assert not shown & set(ids["kolo"])
         assert c.get("/api/faces/suspects").status_code == 200
+
+
+def test_photo_series_best_pick_and_gallery_filter():
+    from findex import series
+
+    with tempfile.TemporaryDirectory() as t:
+        cfg = _cfg(Path(t))
+        db = FindexDB(cfg.db_path)
+        vs = VectorStore(cfg.visual_vectors_path)
+        rng = np.random.default_rng(3)
+        base = rng.normal(size=64)
+        other = rng.normal(size=64)
+        vec = lambda b, s: b / np.linalg.norm(b) + rng.normal(size=64) * s / 8  # noqa: E731
+        idx = vs.append(np.stack([vec(base, 0.05), vec(base, 0.05), vec(base, 0.05), vec(other, 0.05), vec(base, 0.05)]))
+        with db.transaction() as conn:
+            ids = []
+            for i, (ts, cam) in enumerate([("2024-05-01 10:00:00", "X"), ("2024-05-01 10:00:02", "X"),
+                                            ("2024-05-01 10:00:05", "X"), ("2024-05-01 10:00:07", "X"),
+                                            ("2024-05-01 18:00:00", "Y")]):
+                ids.append(_media(db, conn, f"s/{i}.jpg", taken_at=ts, camera_model=cam, embedding_idx=idx[i],
+                                  width=4000, height=3000))
+            # Druhá fotka série je nejostřejší
+            for mid, q in zip(ids, (0.4, 0.9, 0.5, 0.8, 0.3)):
+                conn.execute("INSERT INTO media_analysis(media_id, quality) VALUES (?, ?)", (mid, q))
+        res = series.find_series(db, vs)
+        assert res["series"] == 1 and res["photos"] == 4  # 3 snímky série + stejný záběr večer (téměř stejný)
+        lst = series.list_series(db)
+        best = [it for it in lst["groups"][0]["items"] if it["is_best"]]
+        assert [b["id"] for b in best] == [ids[1]]
+
+        eng = SearchEngine(cfg, db, vs, mock_ai=True)
+        shown = {it["id"] for it in eng.search(SearchQuery(best_of_series=True, limit=50))["items"]}
+        assert shown == {ids[1], ids[3]}
+
+        # Ruční volba nejlepší fotky přežije nové hledání sérií
+        assert series.set_best(db, ids[0])
+        series.find_series(db, vs)
+        best = [it["id"] for it in series.list_series(db)["groups"][0]["items"] if it["is_best"]]
+        assert best == [ids[0]]
+        db.close()
+
+
+def test_copy_selected_files_to_folder_and_zip():
+    import time
+    import zipfile
+
+    from fastapi.testclient import TestClient
+    from PIL import Image
+
+    from findex.server import create_app
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        arch = tmp / "archiv"
+        (arch / "2024" / "a").mkdir(parents=True)
+        (arch / "2024" / "b").mkdir(parents=True)
+        Image.new("RGB", (64, 48), (200, 10, 10)).save(arch / "2024" / "a" / "IMG_1.jpg")
+        Image.new("RGB", (64, 48), (10, 200, 10)).save(arch / "2024" / "b" / "IMG_1.jpg")  # stejné jméno!
+        cfg = FindexConfig(archive_root=str(arch), data_dir=str(tmp / "data"), cpu_workers=1, enable_ocr=False)
+        cfg.save(tmp / "config.json")
+        c = TestClient(create_app(cfg, mock_ai=True))
+        c.post("/api/index/start", json={"with_post": False})
+        t0 = time.time()
+        while c.get("/api/index/status").json()["running"] and time.time() - t0 < 60:
+            time.sleep(0.1)
+        ids = c.get("/api/search/export", params={"fmt": "ids"}).json()["ids"]
+        assert len(ids) == 2
+
+        def wait():
+            for _ in range(200):
+                st = c.get("/api/export/files/status").json()
+                if not st["running"]:
+                    return st
+                time.sleep(0.05)
+            raise AssertionError("export nedoběhl")
+
+        out = tmp / "ven"
+        assert c.post("/api/export/files", json={"media_ids": ids, "dest_dir": str(out)}).status_code == 200
+        st = wait()
+        assert st["stage"] == "done" and st["copied"] == 2
+        assert sorted(p.name for p in out.iterdir()) == ["IMG_1 (2).jpg", "IMG_1.jpg"]  # nic se nepřepsalo
+
+        r = c.post("/api/export/files", json={"media_ids": ids, "dest_dir": str(out), "mode": "zip", "layout": "folders"})
+        assert r.status_code == 200
+        st = wait()
+        with zipfile.ZipFile(st["out_path"]) as zf:
+            names = sorted(zf.namelist())
+        assert names == ["archiv/2024/a/IMG_1.jpg", "archiv/2024/b/IMG_1.jpg"]
+
+        # Do archivu se nikdy nezapisuje
+        bad = c.post("/api/export/files", json={"media_ids": ids, "dest_dir": str(arch / "kopie")})
+        assert bad.status_code == 409
+        assert not (arch / "kopie").exists()

@@ -419,6 +419,13 @@ class FaceIdsRequest(BaseModel):
     face_ids: List[int] = Field(..., min_length=1, max_length=5000)
 
 
+class FileExportRequest(BaseModel):
+    media_ids: List[int] = Field(..., min_length=1, max_length=100000)
+    dest_dir: str = ""
+    mode: str = "folder"     # folder | zip
+    layout: str = "flat"     # flat | folders (zachovat složky jako v archivu)
+
+
 class ClusterFacesRequest(BaseModel):
     eps: Optional[float] = None
     min_samples: Optional[int] = None
@@ -625,6 +632,9 @@ def create_app(
     geo_jobs = geo_mod.GeoJobManager(cfg, db, get_vectors=visual_store.get_vectors,
                                      on_finished=lambda _res: _rebuild_events())
     cut_job = ClipExportJob(cfg)
+    from findex.file_export import ExportError, FileExportJob
+
+    file_export_job = FileExportJob(cfg, db)
     preview_job = video_render.RenderJob(cfg, db, default_quality="preview")
     render_job = video_render.RenderJob(cfg, db, default_quality="final")
 
@@ -729,6 +739,18 @@ def create_app(
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Předehřátí enkodéru selhalo: %s", exc)
         threading.Thread(target=_warm_vectors, name="findex-warm-vectors", daemon=True).start()
+        if db.get_meta("series_built", "0") != "1" and visual_store.count > 0:
+            # Série fotek k už zaindexovanému archivu — z hotových vektorů, bez nové indexace
+            def _build_series() -> None:
+                try:
+                    from findex.series import find_series
+
+                    find_series(db, visual_store)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Hledání sérií fotek selhalo")
+                finally:
+                    db.close()
+            threading.Thread(target=_build_series, name="findex-series", daemon=True).start()
         if db.get_meta("events_built", "0") != "2":
             threading.Thread(target=lambda: (_rebuild_events(), db.set_meta("events_built", "2")), daemon=True).start()
         if db.get_meta("transcripts_cleaned", "0") != "1":
@@ -759,6 +781,7 @@ def create_app(
         await run_in_threadpool(analysis_jobs.shutdown)
         await run_in_threadpool(ai_jobs.shutdown)
         await run_in_threadpool(cut_job.shutdown)
+        await run_in_threadpool(file_export_job.shutdown)
         await run_in_threadpool(custom_jobs.shutdown)
         await run_in_threadpool(index_jobs.shutdown)
         await run_in_threadpool(search_engine.release_vram)
@@ -2495,6 +2518,11 @@ def create_app(
         if similar_media_id is not None:
             note_parts.append(f"podobné k #{similar_media_id}")
 
+        if fmt == "ids":  # jen čísla médií (pro kopírování souborů do složky / ZIP)
+            return Response(
+                content=json.dumps({"ids": list(dict.fromkeys(int(it["id"]) for it in all_items))}),
+                media_type="application/json",
+            )
         rows = enrich_export_rows(db, cfg, all_items)
         payload, media_type_hdr, ext = format_search_export(rows, fmt=fmt, query_note=" · ".join(note_parts))
         stamp = _dt.datetime.now().strftime("%Y-%m-%d")
@@ -2900,6 +2928,36 @@ def create_app(
         summary = find_duplicates(db, cfg, verify_hash=payload.verify_hash)
         return {"ok": True, "summary": summary}
 
+    # --- Série a téměř stejné fotky (nejlepší snímek) ---
+
+    @app.get("/api/series")
+    def api_series(
+        kind: Optional[str] = Query(default=None, description="burst | similar"),
+        limit: int = Query(default=40, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> Dict[str, Any]:
+        from findex import series as series_mod
+
+        return series_mod.list_series(db, kind=kind, limit=limit, offset=offset)
+
+    @app.post("/api/series/scan")
+    def api_series_scan() -> Dict[str, Any]:
+        from findex import series as series_mod
+
+        _ensure_no_job()
+        res = series_mod.find_series(db, visual_store)
+        search_engine.clear_rank_cache()
+        return {"ok": True, "summary": res}
+
+    @app.post("/api/series/best/{media_id}")
+    def api_series_best(media_id: int) -> Dict[str, Any]:
+        from findex import series as series_mod
+
+        if not series_mod.set_best(db, media_id):
+            raise HTTPException(status_code=404, detail="Fotka není v žádné sérii.")
+        search_engine.clear_rank_cache()
+        return {"ok": True}
+
     @app.get("/api/duplicates/export")
     def api_export_duplicates(fmt: str = Query(default="csv")) -> Response:
         fmt_clean = "txt" if fmt.lower().strip() == "txt" else "csv"
@@ -2910,6 +2968,37 @@ def create_app(
             media_type=media_type,
             headers={"Content-Disposition": f'attachment; filename="findex_duplicity.{fmt_clean}"'},
         )
+
+    # --- Export výběru jako kopie souborů (složka / ZIP) ---
+
+    @app.post("/api/export/files")
+    def api_export_files(payload: FileExportRequest) -> Dict[str, Any]:
+        try:
+            return file_export_job.start(payload.media_ids, payload.dest_dir, mode=payload.mode, layout=payload.layout)
+        except ExportError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.get("/api/export/files/status")
+    def api_export_files_status() -> Dict[str, Any]:
+        return file_export_job.status()
+
+    @app.post("/api/export/files/stop")
+    def api_export_files_stop() -> Dict[str, Any]:
+        return file_export_job.stop()
+
+    @app.post("/api/export/files/open")
+    def api_export_files_open() -> Dict[str, Any]:
+        out = file_export_job.status().get("out_path")
+        if not out or not Path(out).exists():
+            raise HTTPException(status_code=404, detail="Export zatím nic nevytvořil.")
+        try:
+            if Path(out).is_file():
+                _reveal_file_in_os(Path(out))
+            else:
+                _open_file_in_os(Path(out))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"Složku nelze otevřít: {exc}")
+        return {"ok": True, "path": out}
 
     @app.get("/api/export/catalog")
     def api_export_catalog(fmt: str = Query(default="txt")) -> PlainTextResponse:

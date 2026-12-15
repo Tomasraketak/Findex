@@ -99,3 +99,19 @@ Seřazeno podle poměru užitek / pracnost.
 9. **Detekce střihů ve videu** (změna scény) místo pevných 1FPS úseků — přesnější záběry pro střih.
 10. **Sada testovacích dotazů pro kvalitu hledání** (např. 50 dotazů s očekávanými výsledky) — aby šlo
     měřit, jestli změna vah FTS / vizuálního skóre hledání zlepšila, nebo zhoršila.
+
+---
+
+## 4. Navazující verze — co z doporučení už je hotové
+
+- ✅ **Podepsané aktualizace** (`update_and_launch.py`, `nastavit_podpis.bat`, `vydat_verzi.bat`, `security/`):
+  po nastavení klíče se instalují jen tagy podepsané klíčem z už nainstalované verze.
+- ✅ **Fulltext řeči a popisů scén** (`findex/segments.py`): FTS5 s časy ve videu, udržovaný triggery.
+  Na 35 tis. souborech (250 tis. vět) migrace ~3 s, dotaz ~0,07 s místo ~1 s.
+- ✅ **Hledání přirozenou větou** (`findex/nl_query.py`): osoby, místa, data, roční období, denní doba, typ, formát.
+- ✅ **Série a téměř stejné fotky s nejlepším snímkem** (`findex/series.py`) + filtr galerie.
+- ✅ **Kopie výběru do složky / ZIP** (`findex/file_export.py`).
+- ✅ **Obličeje:** „Tohle není obličej“ s učením (`findex/face_quality.py`), přiřazování k pojmenovaným osobám
+  už během indexace a přesnější přiřazení podle vzorových obličejů (`findex/faces.py`).
+
+Vše běží nad existujícím indexem — nic se nepřeindexovává.

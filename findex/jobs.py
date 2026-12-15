@@ -367,6 +367,12 @@ class IndexJobManager:
                 self._update(stage="duplicates", stage_label=STAGE_LABELS["duplicates"])
                 d_res = find_duplicates(self.db, self.config)
                 result["duplicate_groups"] = int(d_res.get("group_count", 0))
+                try:
+                    from findex.series import find_series
+
+                    result["photo_series"] = int(find_series(self.db, self.visual_store).get("series", 0))
+                except Exception:  # noqa: BLE001
+                    logger.exception("Hledání sérií fotek selhalo")
 
             try:
                 self._update(accel=indexer.accel_report())

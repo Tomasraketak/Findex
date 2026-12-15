@@ -13,7 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
-from typing import Tuple
+from typing import Optional, Tuple
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -146,6 +146,73 @@ def _force_sync(git_exe: str, app_dir: str, branch: str) -> bool:
     return True
 
 
+SIGNERS_PATH = "security/allowed_signers"
+
+
+def _trusted_signers(git_exe: str, app_dir: str) -> str:
+    """Seznam povolených podpisových klíčů z aktuálně nainstalované verze (prázdný = podpis se zatím neověřuje)."""
+    res = _run_hidden([git_exe, "show", f"HEAD:{SIGNERS_PATH}"], cwd=app_dir, timeout=5)
+    if res.returncode != 0:
+        return ""
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def _newest_signed_release(git_exe: str, app_dir: str, local_head: str, signers: str) -> Tuple[Optional[str], str]:
+    """
+    Nejnovější tag ``v*`` podepsaný povoleným klíčem, který navazuje na nainstalovanou verzi.
+    Nepodepsané / cizím klíčem podepsané verze se přeskočí (a zalogují).
+    """
+    import tempfile
+
+    tags = _run_hidden(
+        [git_exe, "for-each-ref", "--sort=-creatordate", "--format=%(refname:short)", "refs/tags/v*"],
+        cwd=app_dir, timeout=10,
+    ).stdout.split()
+    if not tags:
+        return None, ""
+    fd, signers_file = tempfile.mkstemp(prefix="findex_signers_", text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(signers)
+        for tag in tags[:40]:
+            commit = _run_hidden([git_exe, "rev-parse", f"{tag}^{{commit}}"], cwd=app_dir, timeout=5).stdout.strip()
+            if not commit or commit == local_head:
+                return None, ""  # nejnovější verze už je nainstalovaná
+            if _run_hidden([git_exe, "merge-base", "--is-ancestor", local_head, commit], cwd=app_dir, timeout=10).returncode != 0:
+                continue  # nenavazuje na nainstalovanou verzi (starší vydání nebo jiná větev)
+            ver = _run_hidden(
+                # gpg.ssh.program výslovně = ssh-keygen: vlastní podepisovací program z globálního nastavení
+                # (např. správce hesel) často ověřovat neumí
+                [git_exe, "-c", f"gpg.ssh.allowedSignersFile={signers_file}", "-c", "gpg.ssh.program=ssh-keygen",
+                 "verify-tag", tag],
+                cwd=app_dir, timeout=20,
+            )
+            if ver.returncode == 0:
+                return commit, tag
+            _log(f"Verze {tag} NEMÁ platný podpis povoleným klíčem — přeskakuji: {ver.stderr.strip()[:200]}")
+        return None, ""
+    finally:
+        try:
+            os.remove(signers_file)
+        except OSError:
+            pass
+
+
+def _fast_forward_to(git_exe: str, app_dir: str, commit: str) -> bool:
+    res = _run_hidden([git_exe, "merge", "--ff-only", commit], cwd=app_dir, timeout=30)
+    if res.returncode == 0:
+        return True
+    # Místní úpravy sledovaných souborů: uložit do stash a zkusit znovu (jen přesně na ověřený commit)
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    _run_hidden([git_exe, "stash", "push", "-m", f"findex-auto-update {ts}"], cwd=app_dir, timeout=20)
+    res = _run_hidden([git_exe, "merge", "--ff-only", commit], cwd=app_dir, timeout=30)
+    if res.returncode != 0:
+        _log(f"Přechod na podepsanou verzi selhal: {res.stderr.strip()[:300]}")
+        return False
+    return True
+
+
 def check_and_apply_git_update(app_dir: str = APP_DIR, branch: str = "main") -> Tuple[bool, str]:
     if not os.path.isdir(os.path.join(app_dir, ".git")):
         return False, "Lokální instalace bez .git."
@@ -160,27 +227,44 @@ def check_and_apply_git_update(app_dir: str = APP_DIR, branch: str = "main") -> 
         # i když na GitHubu nic nového není.
         _install_requirements(app_dir, req_path)
 
+    # Důvěryhodné klíče se čtou z NAINSTALOVANÉ verze (ne ze stahované) — útočník s přístupem ke GitHubu
+    # je tak nemůže vyměnit. Nový klíč přijde jen v aktualizaci podepsané starým klíčem.
+    signers = _trusted_signers(git_exe, app_dir)
+    require_signed = bool(signers) and os.environ.get("FINDEX_UPDATE_UNSIGNED", "") != "1"
+
     try:
-        fetch_res = _run_hidden([git_exe, "fetch", "origin", branch], cwd=app_dir, timeout=8)
+        fetch_cmd = [git_exe, "fetch", "origin", branch] + (["--tags", "--force"] if require_signed else [])
+        fetch_res = _run_hidden(fetch_cmd, cwd=app_dir, timeout=20 if require_signed else 8)
         if fetch_res.returncode != 0:
             return False, "Offline — spouštím lokální verzi."
 
         local_head = _run_hidden([git_exe, "rev-parse", "HEAD"], cwd=app_dir, timeout=5).stdout.strip()
-        remote_head = _run_hidden([git_exe, "rev-parse", f"origin/{branch}"], cwd=app_dir, timeout=5).stdout.strip()
-        if not local_head or not remote_head or local_head == remote_head:
-            return False, "Findex je aktuální."
+        if require_signed:
+            target, tag = _newest_signed_release(git_exe, app_dir, local_head, signers)
+            if target is None:
+                return False, "Findex je aktuální (žádná novější podepsaná verze)."
+            if not _fast_forward_to(git_exe, app_dir, target):
+                return False, "Podepsanou aktualizaci nejde použít — spouštím lokální verzi (viz auto_update.log)."
+            remote_head = target
+            _log(f"Ověřený podpis verze {tag}")
+        else:
+            remote_head = _run_hidden([git_exe, "rev-parse", f"origin/{branch}"], cwd=app_dir, timeout=5).stdout.strip()
+            if not local_head or not remote_head or local_head == remote_head:
+                return False, "Findex je aktuální."
+            if not signers:
+                _log("Aktualizace bez ověření podpisu (security/allowed_signers není nastavený — viz nastavit_podpis.bat)")
 
-        pull_res = _run_hidden([git_exe, "pull", "--ff-only", "origin", branch], cwd=app_dir, timeout=25)
-        if pull_res.returncode != 0:
-            pull_res = _run_hidden(
-                [git_exe, "pull", "--autostash", "--ff-only", "origin", branch],
-                cwd=app_dir,
-                timeout=25,
-            )
-        if pull_res.returncode != 0:
-            _log(f"Git pull selhal: {pull_res.stderr.strip()[:300]}")
-            if not _force_sync(git_exe, app_dir, branch):
-                return False, "Aktualizaci nelze automaticky sloučit — spouštím lokální verzi (viz auto_update.log)."
+            pull_res = _run_hidden([git_exe, "pull", "--ff-only", "origin", branch], cwd=app_dir, timeout=25)
+            if pull_res.returncode != 0:
+                pull_res = _run_hidden(
+                    [git_exe, "pull", "--autostash", "--ff-only", "origin", branch],
+                    cwd=app_dir,
+                    timeout=25,
+                )
+            if pull_res.returncode != 0:
+                _log(f"Git pull selhal: {pull_res.stderr.strip()[:300]}")
+                if not _force_sync(git_exe, app_dir, branch):
+                    return False, "Aktualizaci nelze automaticky sloučit — spouštím lokální verzi (viz auto_update.log)."
 
         req_after = _file_sha256(req_path)
         if req_after and req_after != req_before:
