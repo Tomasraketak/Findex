@@ -3768,7 +3768,7 @@
     $$("#dup-mode-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
     const series = mode === "series";
     $("#series-section").classList.toggle("hidden", !series);
-    ["#dup-list", "#dup-kpis", "#dup-level-filter", "#btn-export-dup-csv", "#btn-export-dup-txt", "#btn-scan-dups"].forEach(
+    ["#dup-list", "#dup-kpis", "#hl-panel", "#dup-level-filter", "#btn-export-dup-csv", "#btn-export-dup-txt", "#btn-scan-dups"].forEach(
       (sel) => $(sel) && $(sel).classList.toggle("hidden", series)
     );
     if (series) {
@@ -3868,11 +3868,68 @@
     }
   }
 
+  /** Kontrola úspory pevnými odkazy (jen čte metadata souborů, nic nemění). */
+  async function runHardlinkCheck(btn) {
+    await withBusy(btn, async () => {
+      try {
+        state.hardlink = await apiJson("/api/duplicates/hardlink-check");
+        renderHardlinkResult();
+        renderDuplicatesList((state.duplicates && state.duplicates.groups) || []);
+      } catch (e) {
+        showToast(`Kontrola se nepovedla: ${e.message}`, "err");
+      }
+    });
+  }
+
+  function renderHardlinkResult() {
+    const box = $("#hl-result");
+    const r = state.hardlink;
+    box.classList.toggle("hidden", !r);
+    if (!r) return;
+    if (!r.group_count) {
+      box.innerHTML = '<p class="muted-sm">Zatím nejsou žádné duplicity — nejdřív klikněte na „Znovu zkontrolovat duplicity“.</p>';
+      return;
+    }
+    const n = (x) => Number(x || 0).toLocaleString("cs-CZ");
+    const fsBadge = (v) =>
+      v.supports_hardlinks === true ? '<span class="hl-ok">umí pevné odkazy</span>'
+        : v.supports_hardlinks === false ? '<span class="hl-no">pevné odkazy neumí</span>'
+          : '<span class="hl-unk">podporu nelze zjistit</span>';
+    const vols = (r.volumes || []).map((v) => `
+      <li><strong>${escHtml(v.label ? `${v.label} (${v.root})` : v.root || "Disk")}</strong>
+        <span class="muted-xs">${escHtml(v.fs)}</span> ${fsBadge(v)}
+        <span class="muted-xs">· ${n(v.files)} souborů · úspora ${escHtml(v.savings_human)}${v.already_linked_bytes ? ` · už propojeno ${escHtml(v.already_linked_human)}` : ""}</span></li>`).join("");
+    const warn = [];
+    if (r.offline_files) warn.push(`${n(r.offline_files)} souborů nebylo dostupných (odpojený disk) — připojte ho a zkontrolujte znovu.`);
+    if (r.changed_files) warn.push(`${n(r.changed_files)} souborů se od indexace změnilo — znovu zkontrolujte duplicity.`);
+    box.innerHTML = `
+      <div class="hl-stats">
+        <div class="hl-stat accent"><span>Lze ušetřit</span><strong>${escHtml(r.savings_human)}</strong><em>${n(r.linkable_groups)} skupin</em></div>
+        <div class="hl-stat"><span>Už propojeno</span><strong>${escHtml(r.already_linked_human)}</strong><em>sdílí data pevným odkazem — místo navíc nezabírá</em></div>
+        <div class="hl-stat"><span>Na různých discích</span><strong>${n(r.cross_volume_groups)}</strong><em>skupin — propojit nejde</em></div>
+        <div class="hl-stat"><span>Jen metadata</span><strong>${n(r.uncertain_groups)}</strong><em>skupin — nejisté, nepočítá se</em></div>
+      </div>
+      ${vols ? `<ul class="hl-vols">${vols}</ul>` : ""}
+      ${warn.map((w) => `<p class="hl-warn">${escHtml(w)}</p>`).join("")}
+      <p class="muted-xs">${escHtml(r.note)}</p>`;
+  }
+
   function renderDuplicatesList(groups) {
     const list = $("#dup-list");
     $("#dup-empty").classList.toggle("hidden", groups.length > 0);
     list.innerHTML = "";
     const connected = Boolean(state.status && state.status.archive && state.status.archive.connected);
+    const hlGroups = (state.hardlink && state.hardlink.groups) || {};
+    const hlBadge = (gid) => {
+      const h = hlGroups[String(gid)];
+      if (!h) return "";
+      const extra = h.savings_bytes > 0 ? ` · ${escHtml(h.savings_human)}` : "";
+      return `<span class="hl-badge hl-${escHtml(h.status)}" title="Kontrola pevných odkazů (jen čtení)">${escHtml(h.label)}${extra}</span>`;
+    };
+    const linkedOf = (gid, mid) => {
+      const h = hlGroups[String(gid)];
+      return Boolean(h && (h.linked_sets || []).some((set) => set.includes(mid)));
+    };
 
     for (const g of groups) {
       const card = document.createElement("section");
@@ -3887,7 +3944,7 @@
             <strong>${g.item_count}× soubor · ${escHtml(g.file_size_human)}</strong>
             <span class="muted-xs">${escHtml(resStr)} · ${escHtml(g.taken_at || "bez EXIF")} · ${escHtml(g.camera_model || "–")}</span>
           </div>
-          <div class="dup-wasted">Navíc zabírá <strong>${escHtml(g.wasted_human)}</strong></div>
+          <div class="dup-wasted">Navíc zabírá <strong>${escHtml(g.wasted_human)}</strong>${hlBadge(g.id)}</div>
         </div>
         <div class="dup-items-grid"></div>
       `;
@@ -3903,7 +3960,7 @@
               : `<div class="dup-item-thumb"></div>`
           }
           <div class="dup-item-info">
-            <div class="dup-path">${escHtml(it.rel_path)}</div>
+            <div class="dup-path">${escHtml(it.rel_path)}${linkedOf(g.id, it.id) ? ' <span class="hl-linked" title="Sdílí data s jinou kopií v této skupině (pevný odkaz)">🔗 propojeno</span>' : ""}</div>
             <div class="dup-meta">${escHtml(it.file_size_human)} · ${escHtml(it.taken_at || "bez data")}${it.location ? " · " + escHtml(it.location) : ""}</div>
             <div class="dup-item-actions"></div>
           </div>
@@ -6834,6 +6891,7 @@
 
     // Duplicity
     $("#dup-level-filter").addEventListener("change", loadDuplicates);
+    $("#btn-hl-check").addEventListener("click", (ev) => runHardlinkCheck(ev.currentTarget));
     $("#btn-export-dup-csv").addEventListener("click", () => {
       window.location.href = "/api/duplicates/export?fmt=csv";
     });
@@ -6847,6 +6905,8 @@
           body: JSON.stringify({ verify_hash: true }),
         });
         showToast(`Detekce dokončena: ${res.summary.group_count} skupin (${res.summary.wasted_human} navíc)`);
+        state.hardlink = null; // skupiny mají nová ID — kontrolu odkazů je potřeba spustit znovu
+        renderHardlinkResult();
         await Promise.all([loadDuplicates(), loadStatus()]);
       } catch (e) {
         showToast(e.message, "err");

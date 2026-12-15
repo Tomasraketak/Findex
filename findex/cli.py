@@ -5,6 +5,7 @@ Příkazová řádka (CLI) pro Findex:
 - ``findex index``           — inkrementální indexace fotek a videí na 1 FPS (přerušitelná přes Ctrl+C)
 - ``findex cluster-faces``   — shlukování detekovaných obličejů do osob
 - ``findex find-duplicates`` — přísně read-only detekce duplicitních fotek
+- ``findex hardlink-check``  — kolik by ušetřily pevné odkazy (jen kontrola)
 - ``findex serve``           — spuštění webového rozhraní FastAPI
 - ``findex export-txt``      — export čitelného textového nebo CSV rejstříku celého archivu
 """
@@ -146,6 +147,32 @@ def cmd_find_duplicates(args: argparse.Namespace) -> int:
         print(f"  - Shoda velikosti a metadat:  {res['metadata_size_groups']}")
         print(f"Duplicitních souborů celkem:    {res['total_duplicate_files']}")
         print(f"Zabrané místo navíc:            {res['wasted_human']}")
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_hardlink_check(args: argparse.Namespace) -> int:
+    from findex.hardlink_check import analyze_hardlink_savings
+
+    cfg = _load_config(args)
+    cfg.ensure_ssd_dirs()
+    db = FindexDB(cfg.db_path)
+    try:
+        res = analyze_hardlink_savings(db, cfg)
+        print("=== Findex — Úspora pevnými odkazy (jen kontrola, nic se nemění) ===")
+        print(f"Skupin duplicit:                {res['group_count']}")
+        print(f"Lze ušetřit propojením:         {res['savings_human']} ({res['linkable_groups']} skupin)")
+        print(f"Už propojeno (nezabírá navíc):  {res['already_linked_human']}")
+        print(f"Kopie na různých discích:       {res['cross_volume_groups']} skupin")
+        print(f"Disk bez podpory odkazů:        {res['unsupported_groups']} skupin")
+        print(f"Nejisté (jen metadata):         {res['uncertain_groups']} skupin")
+        if res["offline_files"]:
+            print(f"Nedostupné soubory (odpojený disk): {res['offline_files']}")
+        for v in res["volumes"]:
+            ok = {True: "umí", False: "NEUMÍ", None: "nezjištěno"}[v["supports_hardlinks"]]
+            print(f"  Disk {v['root'] or '?'} [{v['fs']}] pevné odkazy {ok} · úspora {v['savings_human']}")
+        print(res["note"])
         return 0
     finally:
         db.close()
@@ -336,6 +363,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dup = sub.add_parser("find-duplicates", help="Detekuje duplicitní fotky (přísně READ-ONLY, bez mazání)")
     p_dup.add_argument("--no-hash", action="store_true", help="Porovnávat jen velikost a metadata bez částečného BLAKE2b hashe")
     p_dup.set_defaults(func=cmd_find_duplicates)
+
+    p_hl = sub.add_parser("hardlink-check", help="Spočítá úsporu propojením duplicit pevnými odkazy (jen kontrola, nic nemění)")
+    p_hl.set_defaults(func=cmd_hardlink_check)
 
     p_exp = sub.add_parser("export-txt", help="Vyexportuje čitelný textový nebo CSV rejstřík celého archivu")
     p_exp.add_argument("--output", "-o", default=None, help="Cesta výstupního souboru")
