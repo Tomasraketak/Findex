@@ -336,6 +336,24 @@ křížek u rámečku obličeje. Findex se z oprav učí: podobné chyby sám sc
 (*Možná nejsou obličeje* v záložce Lidé). Obličeje pojmenovaných osob nikdy neschová sám. Nové obličeje se
 k pojmenovaným osobám přiřazují už **během indexace**.
 
+- **Rychlé klikání:** odpovědi Ano/Ne u předmětů, sloučení z návrhů a „není obličej“ jde odklikat desítky za sebou.
+  Karta zmizí hned, server je zpracuje po jednom na pozadí (při výpadku spojení je sám zopakuje) a učení
+  proběhne jednou po krátké pauze, ne po každém kliknutí. U předmětů se odpověď uloží okamžitě a z fotky se
+  Findex učí ve frontě na pozadí — hledání počká, až se všechno doučí.
+- **Rozpustit osobu:** tlačítko **Rozpustit** na kartě osoby zruší osobu; obličeje ani fotky se nemažou, jen
+  zůstanou bez přiřazení a při příštím seskupení osob se rozdělí znovu. Když je víc osob se stejným jménem
+  (třeba po opakovaném přejmenování špatných shluků), nabídne rozpuštění **všech** najednou (jméno se porovnává
+  bez ohledu na velikost písmen a diakritiku).
+
+## 🩺 Diagnostika chyb
+
+Když se něco pokazí („Failed to fetch“, chyba při učení předmětu…), stiskněte **Export diagnostiky** — je u
+každé chybové hlášky i v okně *Složky a disky*. Stáhne se soubor `findex-diagnostika-….json` s poslední chybou
+serveru (včetně tracebacku), pomalými/neúspěšnými požadavky, chybami z prohlížeče, stavem úloh, počty v databázi,
+verzemi knihoven a GPU a koncem logu. Soubor zůstává v počítači, nic se nikam neodesílá — pošlete ho při hlášení
+problému. Varování a chyby serveru se navíc průběžně zapisují do `<datová složka>/logs/findex.log`, takže
+přežijí i pád serveru. Nečekaná chyba na serveru se v aplikaci ukáže čitelně i s ID chyby místo holého „HTTP 500“.
+
 > Přechod na tuto verzi nic nepřeindexovává: fulltext řeči, série fotek i učení obličejů se spočítají
 > z existujících dat (u 35 tis. souborů v řádu sekund).
 
@@ -431,6 +449,7 @@ Findex/
 │   ├── faces.py             # InsightFace (buffalo_l, onnxruntime-gpu) + chunked kosinový DBSCAN
 │   ├── duplicates.py        # Read-only detekce duplicitních fotek + export CSV/TXT
 │   ├── hardlink_check.py    # Kontrola úspory pevnými odkazy (formát disku, už propojené kopie)
+│   ├── diagnostics.py       # Log chyb, měření požadavků a export diagnostiky
 │   ├── indexer.py           # HDD-friendly producer-consumer indexer s tqdm progress barem
 │   ├── object_learning.py   # Učení vlastních předmětů: augmentace, klasifikátor, křížová validace, prahy
 │   ├── hf_models.py         # DINOv2, Qwen3-VL (popisy), Whisper (přepis řeči)

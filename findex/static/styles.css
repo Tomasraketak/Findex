@@ -5567,3 +5567,14 @@ kbd {
 .hl-badge.hl-already_linked { background: rgba(99, 102, 241, 0.2); color: #c7d2fe; }
 .hl-badge.hl-unsupported_fs, .hl-badge.hl-changed { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
 .hl-linked { font-size: 11px; color: #c7d2fe; white-space: nowrap; }
+
+/* Chybová hláška s exportem diagnostiky a ukládání na pozadí */
+.toast .toast-diag {
+  margin-left: 10px; padding: 2px 8px; border-radius: 6px; font-size: 11.5px; cursor: pointer;
+  background: rgba(255, 255, 255, 0.12); color: inherit; border: 1px solid rgba(255, 255, 255, 0.25);
+}
+.toast .toast-diag:hover { background: rgba(255, 255, 255, 0.22); }
+.co-match.saving .co-match-actions, .person-card.saving { opacity: 0.65; }
+.co-match.saving .co-match-actions::after {
+  content: "ukládám…"; font-size: 10.5px; color: var(--color-muted); margin-left: 4px; align-self: center;
+}

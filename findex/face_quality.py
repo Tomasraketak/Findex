@@ -276,6 +276,70 @@ def _retrain_and_flag(db: FindexDB, face_store: VectorStore) -> Dict[str, Any]:
             "flagged": len(flag), "unflagged": len(unflag)}
 
 
+# Odložené přeučení: rychlé opravy za sebou se sloučí do jednoho běhu a žádná se neztratí
+_sched_lock = threading.Lock()
+_sched: Dict[str, Any] = {"dirty": False, "thread": None, "last_at": 0.0, "runs": 0, "last_result": None,
+                          "last_error": None, "last_finished": None}
+RETRAIN_DEBOUNCE_SEC = 2.0
+
+
+def schedule_retrain(db: FindexDB, face_store: VectorStore, delay: float = RETRAIN_DEBOUNCE_SEC) -> None:
+    """Naplánuje přeučení za ``delay`` s od poslední opravy. Běží nejvýš jedno a po něm případně další."""
+    import time
+
+    with _sched_lock:
+        _sched["dirty"] = True
+        _sched["last_at"] = time.monotonic()
+        t = _sched.get("thread")
+        if t is not None and t.is_alive():
+            return
+
+        def run() -> None:
+            try:
+                while True:
+                    with _sched_lock:
+                        wait = _sched["last_at"] + delay - time.monotonic()
+                        if not _sched["dirty"]:
+                            _sched["thread"] = None
+                            return
+                    if wait > 0:
+                        time.sleep(min(wait, 1.0))
+                        continue
+                    with _sched_lock:
+                        _sched["dirty"] = False
+                    try:
+                        with _train_lock:  # počká na případné shlukování, které učení spouští samo
+                            res = _retrain_and_flag(db, face_store)
+                        with _sched_lock:
+                            _sched["runs"] += 1
+                            _sched["last_result"] = res
+                            _sched["last_error"] = None
+                            _sched["last_finished"] = time.strftime("%H:%M:%S")
+                    except Exception as exc:  # noqa: BLE001
+                        logger.exception("Učení „není obličej“ selhalo")
+                        with _sched_lock:
+                            _sched["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
+            finally:
+                db.close()
+
+        th = threading.Thread(target=run, name="findex-face-learning", daemon=True)
+        _sched["thread"] = th
+        th.start()
+
+
+def retrain_status() -> Dict[str, Any]:
+    with _sched_lock:
+        t = _sched.get("thread")
+        return {
+            "retrain_pending": bool(_sched["dirty"]),
+            "retrain_running": bool(t is not None and t.is_alive()),
+            "retrain_runs": int(_sched["runs"]),
+            "retrain_last_result": _sched["last_result"],
+            "retrain_last_error": _sched["last_error"],
+            "retrain_last_finished": _sched["last_finished"],
+        }
+
+
 def retrain_in_background(db: FindexDB, face_store: VectorStore, on_done: Optional[Any] = None) -> None:
     def run() -> None:
         try:

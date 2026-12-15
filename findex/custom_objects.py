@@ -368,6 +368,16 @@ class CustomObjectEngine:
         self._instance_failed = False
         self.instance_error: Optional[str] = None
         self._siglip_dim: Optional[int] = None
+        # Grafická karta: kódování výřezů a uvolňování VRAM se nesmí překrývat (hledání × učení z odpovědí)
+        self._gpu_lock = threading.RLock()
+        # Fronta učení z odpovědí Ano/Ne: odpověď se uloží hned, učení (načtení fotky + AI) běží postupně
+        self._learn_cv = threading.Condition()
+        self._learn_queue: "Dict[int, str]" = {}
+        self._learn_thread: Optional[threading.Thread] = None
+        self._learn_busy = False
+        self._learn_done = 0
+        self._learn_errors: List[str] = []
+        self._learn_objects: set = set()
 
     @property
     def hybrid(self) -> bool:
@@ -438,17 +448,22 @@ class CustomObjectEngine:
     def encode(self, crops: Sequence[Image.Image]) -> np.ndarray:
         if not crops:
             return np.zeros((0, 0), dtype=np.float32)
-        self.init_features()
-        vecs = self._get_vision().encode_images(list(crops))
-        if vecs is None:
-            raise CustomObjectError("Vizuální AI model (SigLIP 2) je vypnutý — vlastní předměty nejde hledat.")
-        sig = l2_normalize(np.asarray(vecs, dtype=np.float32))
-        self._siglip_dim = int(sig.shape[1])
-        if not self.hybrid:
-            return sig
-        inst = l2_normalize(np.asarray(self._instance.encode_images(list(crops)), dtype=np.float32))
-        ws, wi = HYBRID_WEIGHTS
-        return np.hstack([sig * math.sqrt(ws), inst * math.sqrt(wi)]).astype(np.float32)
+        with self._gpu_lock:
+            self.init_features()
+            vecs = self._get_vision().encode_images(list(crops))
+            if vecs is None:
+                raise CustomObjectError("Vizuální AI model (SigLIP 2) je vypnutý — vlastní předměty nejde hledat.")
+            sig = l2_normalize(np.asarray(vecs, dtype=np.float32))
+            self._siglip_dim = int(sig.shape[1])
+            if not self.hybrid:
+                return sig
+            inst = l2_normalize(np.asarray(self._instance.encode_images(list(crops)), dtype=np.float32))
+            if inst.shape[0] != sig.shape[0]:
+                raise CustomObjectError(
+                    f"DINOv2 vrátil {inst.shape[0]} vektorů místo {sig.shape[0]} — zkuste to znovu, případně restartujte Findex."
+                )
+            ws, wi = HYBRID_WEIGHTS
+            return np.hstack([sig * math.sqrt(ws), inst * math.sqrt(wi)]).astype(np.float32)
 
     def siglip_part(self, mat: np.ndarray, dim: int) -> np.ndarray:
         """Z (možná spojených) vektorů vrátí jen část SigLIP 2 — pro porovnání s vektory celých fotek."""
@@ -459,6 +474,10 @@ class CustomObjectEngine:
         return l2_normalize(mat[:, :dim].astype(np.float32))
 
     def release_vram(self) -> None:
+        with self._gpu_lock:
+            self._release_vram_locked()
+
+    def _release_vram_locked(self) -> None:
         if self._instance is not None:
             try:
                 self._instance.unload()
@@ -668,6 +687,7 @@ class CustomObjectEngine:
         source: str = "manual",
         image: Optional[Image.Image] = None,
         unit: Optional[Tuple[Optional[int], Optional[float], Optional[float]]] = None,
+        refresh: bool = True,
     ) -> Dict[str, Any]:
         """Naučí předmět z označené oblasti (nebo přidá negativní příklad „tohle to není“)."""
         bbox_n = normalize_bbox(bbox)
@@ -746,6 +766,8 @@ class CustomObjectEngine:
             )
             tx.execute("UPDATE custom_objects SET needs_scan = 1 WHERE id = ?", (int(object_id),))
         self._prune_examples(int(object_id))
+        if not refresh:
+            return {"id": int(object_id), "example_id": ex_id, "from_original": from_original}
         self._refresh_overrides(int(object_id))
         self._sync_fts([int(media_id)])
         out = self.get_object(int(object_id))
@@ -843,9 +865,11 @@ class CustomObjectEngine:
             return None
         vals = []
         for i, g in enumerate(pos_g):
-            others = np.vstack([x for j, x in enumerate(pos_g) if j != i and x.shape[1] == g.shape[1]])
-            vals.append(float((g @ others.T).max()))
-        return float(np.median(vals))
+            same = [x for j, x in enumerate(pos_g) if j != i and x.shape[1] == g.shape[1] and x.shape[0]]
+            if not same or not g.shape[0]:
+                continue  # příklad z jiného modelu / prázdný — nesrovnatelný
+            vals.append(float((g @ np.vstack(same).T).max()))
+        return float(np.median(vals)) if vals else None
 
     def build_model(self, object_id: int, background: Optional[np.ndarray] = None) -> Optional[ObjectModel]:
         """Spojí příklady a odpovědi do modelu předmětu (k-NN + naučený klasifikátor + kalibrace)."""
@@ -894,6 +918,11 @@ class CustomObjectEngine:
     # --- Rozhodnutí uživatele (potvrdit / odmítnout návrh) ---
 
     def decide_match(self, match_id: int, decision: str) -> Dict[str, Any]:
+        """
+        Uloží odpověď Ano/Ne hned (pár milisekund) a učení z ní zařadí do fronty na pozadí.
+        Díky tomu jde odklikat desítky odpovědí rychle za sebou — server nenačítá fotky z disku
+        ani nespouští AI souběžně pro každé kliknutí.
+        """
         if decision not in ("confirmed", "rejected", "clear"):
             raise CustomObjectError("Neplatné rozhodnutí.")
         conn = self.db._get_conn()
@@ -901,7 +930,6 @@ class CustomObjectEngine:
         if not m:
             raise CustomObjectError("Shoda nebyla nalezena.")
         oid = int(m["object_id"])
-        before = self._active_media_ids(oid)
         with self.db.transaction() as tx:
             tx.execute(
                 "UPDATE custom_object_matches SET decision = ?, updated_at = ? WHERE id = ?",
@@ -917,45 +945,146 @@ class CustomObjectEngine:
             ).rowcount
             if decision != "clear" or removed:
                 tx.execute("UPDATE custom_objects SET needs_scan = 1 WHERE id = ?", (oid,))
+        self._sync_fts([int(m["media_id"])])
+        self._enqueue_learning(int(match_id), decision, oid)
+        out = self.get_object(oid)
+        out["learning_pending"] = self.learning_pending()
+        return out
 
-        if decision != "clear":
-            # Rozhodnutí se učí: nový pohled na předmět, nebo „tohle to není“.
-            bbox = json.loads(m["bbox_json"] or "[]")
-            if len(bbox) == 4:
+    # --- Fronta učení z odpovědí ---
+
+    def learning_pending(self) -> int:
+        with self._learn_cv:
+            return len(self._learn_queue) + (1 if self._learn_busy else 0)
+
+    def learning_status(self) -> Dict[str, Any]:
+        with self._learn_cv:
+            return {
+                "pending": len(self._learn_queue) + (1 if self._learn_busy else 0),
+                "done": self._learn_done,
+                "recent_errors": list(self._learn_errors[-10:]),
+            }
+
+    def wait_learning_idle(self, timeout: float = 180.0) -> bool:
+        """Počká, až se doučí všechny odpovědi (hledání pak počítá i s nimi)."""
+        deadline = time.monotonic() + timeout
+        with self._learn_cv:
+            while self._learn_queue or self._learn_busy:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._learn_cv.wait(min(left, 1.0))
+        return True
+
+    def _enqueue_learning(self, match_id: int, decision: str, object_id: int) -> None:
+        with self._learn_cv:
+            # Novější odpověď na tutéž shodu nahradí starší (a jde na konec fronty)
+            self._learn_queue.pop(int(match_id), None)
+            self._learn_queue[int(match_id)] = decision
+            self._learn_objects = getattr(self, "_learn_objects", set())
+            self._learn_objects.add(int(object_id))
+            if self._learn_thread is None or not self._learn_thread.is_alive():
+                self._learn_thread = threading.Thread(target=self._learning_loop, name="findex-object-learning", daemon=True)
+                self._learn_thread.start()
+            self._learn_cv.notify_all()
+
+    def _learning_loop(self) -> None:
+        try:
+            while True:
+                with self._learn_cv:
+                    if not self._learn_queue:
+                        # Fronta prázdná: jednou přepočítat skrytí YOLO štítků u dotčených předmětů
+                        touched = sorted(getattr(self, "_learn_objects", set()))
+                        self._learn_objects = set()
+                        if not touched:
+                            self._learn_cv.wait(20.0)
+                            if not self._learn_queue:
+                                self._learn_thread = None
+                                self._learn_cv.notify_all()
+                                return
+                            continue
+                        self._learn_busy = True
+                    else:
+                        touched = []
+                        match_id, decision = next(iter(self._learn_queue.items()))
+                        del self._learn_queue[match_id]
+                        self._learn_busy = True
                 try:
-                    mrow = self._media_row(int(m["media_id"]))
-                    frame_thumb = None
-                    if m["frame_id"] is not None:
-                        fr = conn.execute("SELECT thumb_rel_path FROM video_frames WHERE id = ?", (int(m["frame_id"]),)).fetchone()
-                        frame_thumb = fr["thumb_rel_path"] if fr else None
-                    img, _ = self.load_unit_image(mrow, frame_ts=m["timestamp_sec"], frame_thumb=frame_thumb)
-                    learn = img is not None
-                    if learn and decision == "confirmed":
-                        pos, neg, _, _ = self._load_example_matrix(oid)
-                        if pos.shape[0]:
-                            bbox, sc = self.refine_bbox(img, bbox, pos, neg)
-                            with self.db.transaction() as tx:
-                                tx.execute(
-                                    "UPDATE custom_object_matches SET bbox_json = ? WHERE id = ?",
-                                    (json.dumps(bbox), int(match_id)),
-                                )
-                            # Jen skutečně nový pohled (jinak by se jen opakovalo totéž)
-                            learn = sc < 0.97
-                    if learn:
-                        self.add_example(
-                            int(m["media_id"]), bbox, object_id=oid,
-                            negative=(decision == "rejected"),
-                            source="confirmed" if decision == "confirmed" else "rejected",
-                            image=img,
-                            unit=(m["frame_id"], m["timestamp_sec"], m["end_timestamp_sec"]),
+                    if touched:
+                        for oid in touched:
+                            self._refresh_overrides(oid)
+                            self._sync_fts(self._active_media_ids(oid))
+                    else:
+                        self._learn_from_decision(match_id, decision)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Učení z odpovědi u předmětu selhalo: %s", exc, exc_info=True)
+                    with self._learn_cv:
+                        self._learn_errors.append(f"{time.strftime('%H:%M:%S')} {type(exc).__name__}: {exc}"[:300])
+                        self._learn_errors = self._learn_errors[-30:]
+                finally:
+                    with self._learn_cv:
+                        self._learn_busy = False
+                        if not touched:
+                            self._learn_done += 1
+                        self._learn_cv.notify_all()
+        finally:
+            self.db.close()
+
+    def _learn_from_decision(self, match_id: int, decision: str) -> None:
+        """Rozhodnutí se učí: nový pohled na předmět, nebo „tohle to není“."""
+        if decision == "clear":
+            return
+        conn = self.db._get_conn()
+        m = conn.execute("SELECT * FROM custom_object_matches WHERE id = ?", (int(match_id),)).fetchone()
+        if not m or (m["decision"] or "") != decision:
+            return  # mezitím se odpověď změnila nebo shoda zmizela
+        oid = int(m["object_id"])
+        bbox = json.loads(m["bbox_json"] or "[]")
+        if len(bbox) != 4:
+            return
+        try:
+            mrow = self._media_row(int(m["media_id"]))
+        except CustomObjectError:
+            return
+        frame_thumb = None
+        if m["frame_id"] is not None:
+            fr = conn.execute("SELECT thumb_rel_path FROM video_frames WHERE id = ?", (int(m["frame_id"]),)).fetchone()
+            frame_thumb = fr["thumb_rel_path"] if fr else None
+        img, _ = self.load_unit_image(mrow, frame_ts=m["timestamp_sec"], frame_thumb=frame_thumb)
+        if img is None:
+            return
+        learn = True
+        if decision == "confirmed":
+            pos, neg, _, _ = self._load_example_matrix(oid)
+            if pos.shape[0]:
+                vecs_dim = None
+                try:
+                    bbox, sc = self.refine_bbox(img, bbox, pos, neg)
+                    vecs_dim = True
+                except ValueError as exc:  # nesouhlasí rozměry vektorů (jiný model) — bez zpřesnění
+                    logger.warning("Zpřesnění polohy předmětu přeskočeno: %s", exc)
+                    sc = 0.0
+                if vecs_dim:
+                    with self.db.transaction() as tx:
+                        tx.execute(
+                            "UPDATE custom_object_matches SET bbox_json = ? WHERE id = ?",
+                            (json.dumps(bbox), int(match_id)),
                         )
-                except CustomObjectError:
-                    pass
-                except Exception:
-                    logger.debug("Příklad z rozhodnutí nejde uložit", exc_info=True)
-        self._refresh_overrides(oid)
-        self._sync_fts(before | self._active_media_ids(oid) | {int(m["media_id"])})
-        return self.get_object(oid)
+                # Jen skutečně nový pohled (jinak by se jen opakovalo totéž)
+                learn = sc < 0.97
+        if learn:
+            # Mezitím (během načítání fotky) mohl uživatel odpověď změnit
+            cur = conn.execute("SELECT decision FROM custom_object_matches WHERE id = ?", (int(match_id),)).fetchone()
+            if not cur or (cur["decision"] or "") != decision:
+                return
+            self.add_example(
+                int(m["media_id"]), bbox, object_id=oid,
+                negative=(decision == "rejected"),
+                source="confirmed" if decision == "confirmed" else "rejected",
+                image=img,
+                unit=(m["frame_id"], m["timestamp_sec"], m["end_timestamp_sec"]),
+                refresh=False,
+            )
 
     def _region_vector(self, key: str, bbox: Sequence[float]) -> Optional[np.ndarray]:
         rows = self.db._get_conn().execute(
@@ -997,6 +1126,8 @@ class CustomObjectEngine:
                         cands.append((int(l), int(t), int(min(w, l + sd)), int(min(h, t + sd))))
             cands = list(dict.fromkeys(cands))
             vecs = self.encode([crop_for_encoding(img, b) for b in cands])
+            if vecs.shape[1] != pos.shape[1]:
+                raise ValueError(f"rozměr výřezů {vecs.shape[1]} ≠ rozměr příkladů {pos.shape[1]}")
             sc = score_regions(vecs, pos, neg)
             j = int(np.argmax(sc))
             if float(sc[j]) <= best_score + 1e-4:
@@ -1445,6 +1576,11 @@ class CustomObjectEngine:
                     progress(kw)
                 except Exception:
                     pass
+
+        # Nejdřív doučit čerstvé odpovědi Ano/Ne, ať je hledání bere v úvahu
+        if self.learning_pending():
+            emit(stage="learning", pending=self.learning_pending())
+            self.wait_learning_idle(timeout=300.0)
 
         with self._lock:
             conn = self.db._get_conn()

@@ -84,6 +84,15 @@ def _media_id(client: TestClient, filename: str) -> int:
     raise AssertionError(filename)
 
 
+def _wait_learning(client, timeout: float = 60.0) -> None:
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if client.get("/api/custom-objects/status").json()["learning"]["pending"] == 0:
+            return
+        time.sleep(0.1)
+    raise AssertionError("Učení z odpovědí nedoběhlo")
+
+
 def test_geometry_helpers():
     assert normalize_bbox([0.8, 0.9, 0.2, 0.1]) == [0.2, 0.1, 0.8, 0.9]
     l, t, r, b = square_box_px([0.4, 0.4, 0.5, 0.7], 1000, 1000, 0.0)
@@ -155,6 +164,9 @@ def test_custom_object_end_to_end():
         if cands:
             bad = cands[0]
             obj = client.post(f"/api/custom-objects/matches/{bad['id']}/decision", json={"decision": "rejected"}).json()
+            assert obj["rejected"] >= 1  # odpověď platí hned, učení běží ve frontě na pozadí
+            _wait_learning(client)
+            obj = client.get(f"/api/custom-objects/{oid}").json()
             assert obj["negative_examples"] >= 1 and obj["rejected"] >= 1
             res = client.get("/api/search", params={"custom_object_ids": str(oid)}).json()
             assert bad["filename"] not in {it["filename"] for it in res["items"]}
@@ -162,6 +174,7 @@ def test_custom_object_end_to_end():
             undone = client.post(f"/api/custom-objects/matches/{bad['id']}/decision", json={"decision": "clear"}).json()
             assert undone["negative_examples"] == obj["negative_examples"] - 1
             obj = client.post(f"/api/custom-objects/matches/{bad['id']}/decision", json={"decision": "rejected"}).json()
+            _wait_learning(client)
 
         # 4) Lightbox ukazuje předmět s polohou
         detail = client.get(f"/api/media/{mid}").json()
@@ -193,6 +206,27 @@ def test_custom_object_end_to_end():
             it["filename"] != "cervene.jpg" for it in client.get("/api/search", params={"objects": "car"}).json()["items"]
         )
         assert "cervene.jpg" in {it["filename"] for it in client.get("/api/search", params={"q": "trisense"}).json()["items"]}
+
+        # 6b) Rychlé klikání: všechny návrhy Ano/Ne najednou (paralelně) → nic nespadne a vše se doučí
+        _wait(client, "/api/custom-objects/status")
+        allm = []
+        for st in ("review", "found", "rejected"):
+            allm += client.get(f"/api/custom-objects/{oid}/matches", params={"status": st, "limit": 200}).json()["items"]
+        from concurrent.futures import ThreadPoolExecutor
+
+        def click(args):
+            mm, i = args
+            dec = "confirmed" if mm["filename"] in truth else "rejected"
+            return client.post(f"/api/custom-objects/matches/{mm['id']}/decision", json={"decision": dec}).status_code
+
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            codes = list(pool.map(click, [(mm, i) for i, mm in enumerate(allm * 2)]))  # každá shoda 2× (dvojklik)
+        assert codes and set(codes) == {200}, codes
+        _wait_learning(client)
+        after = client.get(f"/api/custom-objects/{oid}").json()
+        assert after["confirmed"] + after["rejected"] >= len({m["id"] for m in allm}) - after["auto"]
+        st = client.get("/api/custom-objects/status").json()["learning"]
+        assert st["pending"] == 0 and not st["recent_errors"], st
 
         # 7) Smazání předmětu vrátí původní stav
         _wait(client, "/api/custom-objects/status")

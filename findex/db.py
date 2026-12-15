@@ -1417,6 +1417,52 @@ class FindexDB:
             self.sync_fts_for_media_ids(affected, conn=conn)
             return True
 
+    def find_persons_by_name(self, name: str) -> List[Dict[str, Any]]:
+        """Osoby se stejným jménem (bez ohledu na velikost písmen, diakritiku a mezery navíc)."""
+        from findex.coco_cz import strip_diacritics
+
+        def norm(t: str) -> str:
+            return " ".join(strip_diacritics(str(t or "")).lower().split())
+
+        want = norm(name)
+        if not want:
+            return []
+        rows = self._get_conn().execute("SELECT id, name, is_named FROM persons").fetchall()
+        return [
+            {"id": int(r["id"]), "name": str(r["name"]), "is_named": bool(r["is_named"])}
+            for r in rows
+            if norm(r["name"]) == want
+        ]
+
+    def dissolve_persons(self, person_ids: Sequence[int]) -> Dict[str, Any]:
+        """
+        Rozpustí osoby: smaže je a jejich obličeje nechá bez přiřazení (obličeje ani fotky se nemažou).
+        Při příštím shlukování se obličeje rozdělí znovu — k jiným pojmenovaným osobám, nebo do nových skupin.
+        """
+        ids = sorted({int(p) for p in person_ids})
+        if not ids:
+            return {"dissolved": 0, "faces_released": 0, "names": []}
+        media: set = set()
+        released = 0
+        names: List[str] = []
+        with self.transaction() as conn:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                names += [str(r[0]) for r in conn.execute(f"SELECT name FROM persons WHERE id IN ({ph})", tuple(chunk))]
+                media |= {
+                    int(r[0])
+                    for r in conn.execute(f"SELECT DISTINCT media_id FROM faces WHERE person_id IN ({ph})", tuple(chunk))
+                }
+                released += conn.execute(
+                    f"UPDATE faces SET person_id = NULL WHERE person_id IN ({ph})", tuple(chunk)
+                ).rowcount
+                conn.execute(f"DELETE FROM face_rejections WHERE person_id IN ({ph})", tuple(chunk))
+                conn.execute(f"DELETE FROM persons WHERE id IN ({ph})", tuple(chunk))
+            if media:
+                self.sync_fts_for_media_ids(media, conn=conn)
+        return {"dissolved": len(names), "faces_released": int(released), "media": len(media), "names": names}
+
     def merge_persons(
         self,
         target_person_id: int,
