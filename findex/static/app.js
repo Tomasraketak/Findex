@@ -627,7 +627,7 @@
     }
     if (state.search.collection_id) {
       const col = scope.collections.find((x) => x.id === state.search.collection_id);
-      addChip(`Kolekce: ${col ? col.name : "#" + state.search.collection_id}`, () => {
+      addChip(`Album: ${col ? col.name : "#" + state.search.collection_id}`, () => {
         state.search.collection_id = null;
         $("#filter-collection").value = "";
         runSearch(true);
@@ -886,6 +886,7 @@
       }
       if (reset && shown < data.total) requestAnimationFrame(maybeAutoLoadMore);
       syncBulkPersonUi();
+      syncAlbumUi();
     } catch (e) {
       if (seq === searchSeq) showToast(`Chyba vyhledávání: ${e.message}`, "err");
     }
@@ -932,6 +933,7 @@
       showToast("Nejprve v postranním panelu vyberte osobu, kterou chcete z chybných fotek odebrat.");
       return;
     }
+    if (on && album.selecting) setAlbumSelectMode(false);
     bulkPerson.active = Boolean(on);
     bulkPerson.selected.clear();
     bulkPerson.lastIdx = -1;
@@ -1057,6 +1059,444 @@
     });
   }
 
+  // --- Alba: hvězdička na kartě, hromadný výběr a složka pro DaVinci Resolve ---
+  const album = {
+    targetId: Number(localStorage.getItem("findex.albumTarget") || 0) || null,
+    members: new Set(),
+    selecting: false,
+    selected: new Set(),
+    lastIdx: -1,
+    folderPoll: null,
+    folderAlbumId: null,
+  };
+
+  function albumById(id) {
+    return (scope.collections || []).find((c) => c.id === Number(id)) || null;
+  }
+
+  function albumClipFromItem(item) {
+    if (item.media_type === "video" && item.shot && !item.shot.whole) {
+      return { media_id: item.id, in_sec: item.shot.in_sec, out_sec: item.shot.out_sec };
+    }
+    return { media_id: item.id };
+  }
+
+  function refreshAlbumTargetSelect() {
+    const sel = $("#album-target-select");
+    if (!sel) return;
+    if (album.targetId && !albumById(album.targetId)) setAlbumTarget(null, true);
+    sel.innerHTML = '<option value="">Album: žádné</option>' +
+      scope.collections.map((c) => `<option value="${c.id}">★ ${escHtml(c.name)} (${c.item_count})</option>`).join("") +
+      '<option value="__new">+ Nové album…</option>';
+    sel.value = album.targetId ? String(album.targetId) : "";
+    sel.classList.toggle("has-album", Boolean(album.targetId));
+  }
+
+  async function loadAlbumMembers() {
+    album.members = new Set();
+    if (album.targetId) {
+      try {
+        const r = await apiJson(`/api/collections/${album.targetId}/media-ids`);
+        album.members = new Set(r.media_ids || []);
+      } catch (_) {
+        /* album mezitím smazané */
+      }
+    }
+    syncAlbumCards();
+  }
+
+  async function setAlbumTarget(id, quiet) {
+    album.targetId = id ? Number(id) : null;
+    if (album.targetId) localStorage.setItem("findex.albumTarget", String(album.targetId));
+    else localStorage.removeItem("findex.albumTarget");
+    if (!quiet) {
+      const sel = $("#album-target-select");
+      if (sel) {
+        sel.value = album.targetId ? String(album.targetId) : "";
+        sel.classList.toggle("has-album", Boolean(album.targetId));
+      }
+      await loadAlbumMembers();
+      syncAlbumUi();
+    }
+  }
+
+  async function createAlbumInteractive(defName) {
+    const name = prompt("Název nového alba (např. „Video Rakety 2024“):", defName || "");
+    if (!name || !name.trim()) return null;
+    const existing = scope.collections.find((c) => c.name.toLowerCase() === name.trim().toLowerCase());
+    if (existing) return existing;
+    const res = await apiJson("/api/collections", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
+    scope.collections = res.collections || scope.collections;
+    return res.collection;
+  }
+
+  /** Cílové album; když žádné není, nabídne založení nového. */
+  async function ensureAlbumTarget() {
+    if (album.targetId && albumById(album.targetId)) return albumById(album.targetId);
+    const col = await createAlbumInteractive("");
+    if (!col) return null;
+    await setAlbumTarget(col.id, true);
+    await loadScopes();
+    await loadAlbumMembers();
+    syncAlbumUi();
+    return albumById(col.id) || col;
+  }
+
+  async function addToAlbum(clips) {
+    const col = await ensureAlbumTarget();
+    if (!col || !clips.length) return null;
+    await apiJson(`/api/collections/${col.id}/items`, { method: "POST", body: JSON.stringify({ items: clips }) });
+    for (const c of clips) album.members.add(c.media_id);
+    localStorage.setItem("findex.lastCollection", col.name);
+    loadScopes().catch(() => {});
+    syncAlbumCards();
+    return col;
+  }
+
+  async function removeFromAlbum(mediaIds) {
+    if (!album.targetId || !mediaIds.length) return 0;
+    const r = await apiJson(`/api/collections/${album.targetId}/remove-media`, {
+      method: "POST",
+      body: JSON.stringify({ media_ids: mediaIds }),
+    });
+    for (const id of mediaIds) album.members.delete(id);
+    loadScopes().catch(() => {});
+    syncAlbumCards();
+    return r.removed || 0;
+  }
+
+  async function toggleCardAlbum(item, btn) {
+    try {
+      if (album.targetId && album.members.has(item.id)) {
+        await removeFromAlbum([item.id]);
+        const col = albumById(album.targetId);
+        showToast(`Odebráno z alba „${col ? col.name : ""}“`);
+      } else {
+        const col = await addToAlbum([albumClipFromItem(item)]);
+        if (col) showToast(`Přidáno do alba „${col.name}“`);
+      }
+    } catch (e) {
+      showToast(`Album: ${e.message}`, "err");
+    }
+    if (btn) btn.blur();
+  }
+
+  function syncAlbumCards() {
+    const grid = $("#media-grid");
+    if (!grid) return;
+    const col = albumById(album.targetId);
+    for (const card of grid.children) {
+      const mid = Number(card.dataset.mediaId || 0);
+      const inAlbum = Boolean(album.targetId) && album.members.has(mid);
+      card.classList.toggle("in-album", inAlbum);
+      card.classList.toggle("album-selected", album.selecting && album.selected.has(mid));
+      const b = card.querySelector(".card-album");
+      if (b) {
+        const t = col
+          ? (inAlbum ? `V albu „${col.name}“ — kliknutím odebrat` : `Přidat do alba „${col.name}“`)
+          : "Přidat do alba (založí nové)";
+        b.title = t;
+        b.setAttribute("aria-label", t);
+        b.setAttribute("aria-pressed", inAlbum ? "true" : "false");
+      }
+    }
+  }
+
+  function syncAlbumUi() {
+    const btn = $("#btn-album-select");
+    const bar = $("#album-bar");
+    const grid = $("#media-grid");
+    if (!btn || !bar || !grid) return;
+    btn.classList.toggle("active", album.selecting);
+    btn.querySelector("span").textContent = album.selecting ? "Ukončit výběr" : "Vybrat do alba";
+    bar.classList.toggle("hidden", !album.selecting);
+    grid.classList.toggle("album-select-mode", album.selecting);
+    if (album.selecting) {
+      const col = albumById(album.targetId);
+      const n = album.selected.size;
+      const nIn = [...album.selected].filter((id) => album.members.has(id)).length;
+      const name = col ? `„${col.name}“` : "(nové album)";
+      $("#album-bar-title").textContent = n
+        ? `Vybráno ${n.toLocaleString("cs-CZ")} · album ${name}`
+        : `Kliknutím vyberte fotky a videa do alba ${name}`;
+      const apply = $("#album-apply");
+      apply.disabled = n === 0;
+      apply.textContent = `Přidat do alba (${n})`;
+      const rem = $("#album-remove");
+      rem.disabled = nIn === 0;
+      rem.textContent = `Odebrat z alba (${nIn})`;
+      $("#album-clear").disabled = n === 0;
+      $("#album-add-all").textContent = `Přidat všech ${Number(state.search.total || 0).toLocaleString("cs-CZ")} vyfiltrovaných`;
+      $("#album-add-all").disabled = !state.search.total;
+    }
+    syncAlbumCards();
+  }
+
+  function setAlbumSelectMode(on) {
+    if (on && bulkPerson.active) setBulkPersonMode(false);
+    album.selecting = Boolean(on);
+    album.selected.clear();
+    album.lastIdx = -1;
+    syncAlbumUi();
+  }
+
+  function toggleAlbumCard(idx, mediaId, shiftKey) {
+    if (shiftKey && album.lastIdx >= 0 && album.lastIdx < state.search.items.length) {
+      const from = Math.min(album.lastIdx, idx);
+      const to = Math.max(album.lastIdx, idx);
+      const adding = !album.selected.has(mediaId);
+      for (let k = from; k <= to; k++) {
+        const it = state.search.items[k];
+        if (!it) continue;
+        if (adding) album.selected.add(it.id);
+        else album.selected.delete(it.id);
+      }
+    } else if (album.selected.has(mediaId)) {
+      album.selected.delete(mediaId);
+    } else {
+      album.selected.add(mediaId);
+    }
+    album.lastIdx = idx;
+    syncAlbumUi();
+  }
+
+  async function applyAlbumSelection(btn) {
+    const byId = new Map(state.search.items.map((it) => [it.id, it]));
+    const clips = [...album.selected].map((id) => (byId.has(id) ? albumClipFromItem(byId.get(id)) : { media_id: id }));
+    if (!clips.length) return;
+    await withBusy(btn, async () => {
+      try {
+        const col = await addToAlbum(clips);
+        if (!col) return;
+        showToast(`Do alba „${col.name}“ přidáno ${plural(clips.length, "položka", "položky", "položek")}.`, "ok");
+        album.selected.clear();
+        album.lastIdx = -1;
+        syncAlbumUi();
+      } catch (e) {
+        showToast(`Album: ${e.message}`, "err");
+      }
+    });
+  }
+
+  async function removeAlbumSelection(btn) {
+    const ids = [...album.selected].filter((id) => album.members.has(id));
+    if (!ids.length) return;
+    await withBusy(btn, async () => {
+      try {
+        const n = await removeFromAlbum(ids);
+        const col = albumById(album.targetId);
+        showToast(`Z alba „${col ? col.name : ""}“ odebráno ${plural(ids.length, "položka", "položky", "položek")}${n > ids.length ? " (včetně úseků)" : ""}.`);
+        album.selected.clear();
+        syncAlbumUi();
+        if (state.search.collection_id && state.search.collection_id === album.targetId) runSearch(true);
+      } catch (e) {
+        showToast(`Album: ${e.message}`, "err");
+      }
+    });
+  }
+
+  async function addAllFilteredToAlbum(btn) {
+    const total = Number(state.search.total || 0);
+    if (!total) return;
+    const col0 = await ensureAlbumTarget();
+    if (!col0) return;
+    if (total > 200 && !confirm(`Přidat do alba „${col0.name}“ všech ${total.toLocaleString("cs-CZ")} vyfiltrovaných fotek a videí?`)) return;
+    await withBusy(btn, async () => {
+      try {
+        const params = filterParams();
+        if (state.search.bbox) params.set("bbox", state.search.bbox.join(","));
+        params.set("sort", state.search.sort);
+        params.set("view", state.search.view);
+        const sim = state.search.similar;
+        if (sim) {
+          params.set("similar_media_id", String(sim.media_id));
+          if (sim.t != null) params.set("similar_t", String(sim.t));
+        }
+        params.set("fmt", "ids");
+        const { ids } = await apiJson(`/api/search/export?${params.toString()}`);
+        const byId = new Map(state.search.items.map((it) => [it.id, it]));
+        const clips = (ids || []).map((id) => (byId.has(id) ? albumClipFromItem(byId.get(id)) : { media_id: id }));
+        for (let i = 0; i < clips.length; i += 2000) await addToAlbum(clips.slice(i, i + 2000));
+        showToast(`Do alba „${col0.name}“ přidáno ${plural(clips.length, "položka", "položky", "položek")}.`, "ok");
+        syncAlbumUi();
+      } catch (e) {
+        showToast(`Album: ${e.message}`, "err");
+      }
+    });
+  }
+
+  // --- Složka z alba (odkazy / kopie) pro Media Pool v DaVinci Resolve ---
+
+  function openAlbumFolderModal(col) {
+    album.folderAlbumId = col.id;
+    $("#album-folder-title").textContent = `Složka z alba „${col.name}“`;
+    $("#album-folder-info").textContent =
+      `${plural(col.item_count, "položka", "položky", "položek")} · vznikne skutečná složka v počítači, kterou si naimportujete do DaVinci Resolve.`;
+    $("#album-folder-name").textContent = col.name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "") || "Album";
+    $("#album-folder-root").value = localStorage.getItem("findex.albumFolderRoot") || "";
+    const mode = localStorage.getItem("findex.albumFolderMode") || "link";
+    $$('input[name="album-folder-mode"]').forEach((r) => (r.checked = r.value === mode));
+    $("#album-folder-bytype").checked = localStorage.getItem("findex.albumFolderByType") !== "0";
+    $("#album-folder-progress").classList.add("hidden");
+    $("#album-folder-open").classList.add("hidden");
+    $("#album-folder-modal").classList.remove("hidden");
+    pollAlbumFolder(true);
+  }
+
+  function closeAlbumFolderModal() {
+    $("#album-folder-modal").classList.add("hidden");
+    clearTimeout(album.folderPoll);
+  }
+
+  function albumFolderSummary(st) {
+    const parts = [];
+    if (st.linked) parts.push(`${st.linked} odkazů`);
+    if (st.hardlinked) parts.push(`${st.hardlinked} pevných odkazů`);
+    if (st.copied) parts.push(`${st.copied} kopií`);
+    if (st.kept) parts.push(`${st.kept} beze změny`);
+    if (st.removed) parts.push(`${st.removed} odebráno`);
+    if (st.missing) parts.push(`${st.missing} chybí (odpojený disk?)`);
+    return parts.join(" · ") || "nic ke zpracování";
+  }
+
+  async function pollAlbumFolder(initial) {
+    clearTimeout(album.folderPoll);
+    if ($("#album-folder-modal").classList.contains("hidden")) return;
+    let st;
+    try {
+      st = await apiJson("/api/export/files/status");
+    } catch (_) {
+      return;
+    }
+    const box = $("#album-folder-progress");
+    const submit = $("#album-folder-submit");
+    const stopBtn = $("#album-folder-stop");
+    const mine = st.album != null;
+    if (st.running) {
+      box.classList.remove("hidden");
+      box.classList.remove("err");
+      const pct = st.total ? Math.round((st.done / st.total) * 100) : 0;
+      box.innerHTML = mine
+        ? `<div class="af-bar"><span style="width:${pct}%"></span></div>${st.done}/${st.total} · ${escHtml(albumFolderSummary(st))}<br><span class="muted-xs">${escHtml(st.current || "")}</span>`
+        : "Právě běží jiný export souborů — počkejte, až doběhne.";
+      submit.disabled = true;
+      stopBtn.classList.toggle("hidden", !mine);
+      album.folderPoll = setTimeout(() => pollAlbumFolder(false), 700);
+      return;
+    }
+    submit.disabled = false;
+    stopBtn.classList.add("hidden");
+    if (initial || !mine) return;
+    box.classList.remove("hidden");
+    if (st.stage === "done") {
+      let html = `<strong>Hotovo:</strong> ${escHtml(albumFolderSummary(st))}<br><span class="muted-xs">${escHtml(st.out_path || st.dest || "")}</span>`;
+      if (st.mode === "link" && st.symlink_ok === false && st.copied) {
+        html += `<p class="muted-xs af-warn">Windows nepovolil symbolické odkazy, a tak se soubory, které nejsou na stejném disku jako cíl, zkopírovaly.
+          Odkazy zapnete v <strong>Nastavení → Systém → Pro vývojáře → Režim pro vývojáře</strong> (pak stačí kliknout znovu).</p>`;
+      }
+      if ((st.errors || []).length) html += `<p class="muted-xs af-warn">${escHtml(st.errors.slice(0, 3).join(" · "))}</p>`;
+      box.innerHTML = html;
+      $("#album-folder-open").classList.remove("hidden");
+      submit.textContent = "Aktualizovat složku";
+      showToast(`Složka alba je připravená (${albumFolderSummary(st)}).`, "ok");
+    } else if (st.stage === "error") {
+      box.classList.add("err");
+      box.textContent = `Nepovedlo se: ${st.error || ""}`;
+    } else if (st.stage === "stopped") {
+      box.textContent = `Zastaveno · ${albumFolderSummary(st)}`;
+    }
+  }
+
+  async function startAlbumFolder() {
+    const id = album.folderAlbumId;
+    if (!id) return;
+    const root = $("#album-folder-root").value.trim();
+    const modeEl = $$('input[name="album-folder-mode"]').find((r) => r.checked);
+    const mode = modeEl ? modeEl.value : "link";
+    const byType = $("#album-folder-bytype").checked;
+    localStorage.setItem("findex.albumFolderRoot", root);
+    localStorage.setItem("findex.albumFolderMode", mode);
+    localStorage.setItem("findex.albumFolderByType", byType ? "1" : "0");
+    const box = $("#album-folder-progress");
+    try {
+      await apiJson(`/api/collections/${id}/folder`, {
+        method: "POST",
+        body: JSON.stringify({ dest_root: root, mode, layout: byType ? "by_type" : "flat", prune: $("#album-folder-prune").checked }),
+      });
+      $("#album-folder-open").classList.add("hidden");
+      pollAlbumFolder(false);
+    } catch (e) {
+      box.classList.remove("hidden");
+      box.classList.add("err");
+      box.textContent = e.message;
+    }
+  }
+
+  function bindAlbumEvents() {
+    const sel = $("#album-target-select");
+    if (sel) {
+      sel.addEventListener("change", async (e) => {
+        const v = e.target.value;
+        if (v === "__new") {
+          try {
+            const col = await createAlbumInteractive("");
+            await loadScopes();
+            await setAlbumTarget(col ? col.id : album.targetId);
+          } catch (err) {
+            showToast(`Album: ${err.message}`, "err");
+            refreshAlbumTargetSelect();
+          }
+          return;
+        }
+        await setAlbumTarget(v ? Number(v) : null);
+      });
+    }
+    $("#btn-album-select").addEventListener("click", () => setAlbumSelectMode(!album.selecting));
+    $("#album-select-all").addEventListener("click", () => {
+      for (const it of state.search.items) album.selected.add(it.id);
+      album.lastIdx = state.search.items.length - 1;
+      syncAlbumUi();
+    });
+    $("#album-clear").addEventListener("click", () => {
+      album.selected.clear();
+      album.lastIdx = -1;
+      syncAlbumUi();
+    });
+    $("#album-apply").addEventListener("click", (e) => applyAlbumSelection(e.currentTarget));
+    $("#album-remove").addEventListener("click", (e) => removeAlbumSelection(e.currentTarget));
+    $("#album-add-all").addEventListener("click", (e) => addAllFilteredToAlbum(e.currentTarget));
+    $("#album-done").addEventListener("click", () => setAlbumSelectMode(false));
+
+    $("#album-folder-close").addEventListener("click", closeAlbumFolderModal);
+    $("#album-folder-cancel").addEventListener("click", closeAlbumFolderModal);
+    $("#album-folder-modal").addEventListener("click", (e) => {
+      if (e.target.id === "album-folder-modal") closeAlbumFolderModal();
+    });
+    $("#album-folder-modal").addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeAlbumFolderModal();
+    });
+    $("#album-folder-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      startAlbumFolder();
+    });
+    $("#album-folder-stop").addEventListener("click", () => apiJson("/api/export/files/stop", { method: "POST" }).catch(() => {}));
+    $("#album-folder-open").addEventListener("click", () =>
+      apiJson("/api/export/files/open", { method: "POST" }).catch((e) => showToast(e.message, "err")));
+    $("#album-folder-pick").addEventListener("click", async (e) => {
+      await withBusy(e.currentTarget, async () => {
+        try {
+          const picked = await apiJson("/api/config/pick-folder", {
+            method: "POST",
+            body: JSON.stringify({ initial_dir: $("#album-folder-root").value.trim() }),
+          });
+          if (picked.selected) $("#album-folder-root").value = picked.path || picked.root || "";
+        } catch (err) {
+          showToast(`Výběr složky: ${err.message} — cestu můžete vložit ručně.`, "err");
+        }
+      });
+    });
+  }
+
   // --- Kopie vyfiltrovaných souborů do složky / ZIP (originály se jen čtou) ---
   let fileExportTimer = null;
 
@@ -1166,6 +1606,8 @@
       if (bulkPerson.active && bulkPerson.selected.has(item.id)) {
         card.classList.add("bulk-selected");
       }
+      if (album.targetId && album.members.has(item.id)) card.classList.add("in-album");
+      if (album.selecting && album.selected.has(item.id)) card.classList.add("album-selected");
 
       const isVideo = item.media_type === "video";
       const seg = item.matched_segment;
@@ -1211,8 +1653,10 @@
           ${bottomLeftBadge}
           ${qualityBadge(item)}
           <button type="button" class="card-add" title="Přidat do střihu${isVideo ? " (jen tenhle záběr)" : ""}" aria-label="Přidat do střihu">${icon("plus")}</button>
+          <button type="button" class="card-album" title="Přidat do alba" aria-label="Přidat do alba">${icon("star")}</button>
           <button type="button" class="card-peek" title="Otevřít náhled fotky" aria-label="Otevřít náhled">${icon("search")}</button>
           <div class="card-bulk-badge"><span>✕ Není tu</span></div>
+          <div class="card-album-badge"><span>✓ Do alba</span></div>
         </div>
         <div class="card-body">
           <div class="card-title" title="${escHtml(item.rel_path)}">${escHtml(item.filename)}</div>
@@ -1227,6 +1671,10 @@
         e.stopPropagation();
         addToEdit([clipFromItem(item)], e.currentTarget);
       });
+      card.querySelector(".card-album").addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleCardAlbum(item, e.currentTarget);
+      });
       card.querySelector(".card-peek").addEventListener("click", (e) => {
         e.stopPropagation();
         openLightboxByIndex(i);
@@ -1237,6 +1685,8 @@
       card.addEventListener("click", (e) => {
         if (bulkPerson.active) {
           toggleBulkCard(i, item.id, e.shiftKey);
+        } else if (album.selecting) {
+          toggleAlbumCard(i, item.id, e.shiftKey);
         } else {
           openLightboxByIndex(i);
         }
@@ -1245,6 +1695,7 @@
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           if (bulkPerson.active) toggleBulkCard(i, item.id, e.shiftKey);
+          else if (album.selecting) toggleAlbumCard(i, item.id, e.shiftKey);
           else openLightboxByIndex(i);
         }
       });
@@ -8355,6 +8806,7 @@
       }
       if ($("#lightbox-modal").classList.contains("hidden")) {
         if (e.key === "Escape" && bulkPerson.active) setBulkPersonMode(false);
+        else if (e.key === "Escape" && album.selecting && $("#album-folder-modal").classList.contains("hidden")) setAlbumSelectMode(false);
         return;
       }
       if (e.key !== "Escape" && e.target instanceof HTMLElement && e.target.matches("input, textarea, select")) return;
@@ -8655,7 +9107,7 @@
   }
 
   // ==========================================================================
-  // Střih s AI: kvalita záběrů, zvuky, akce, kolekce, uložená hledání,
+  // Střih s AI: kvalita záběrů, zvuky, akce, alba, uložená hledání,
   // hudba a střih do rytmu, náhled MP4, historie (Ctrl+Z / Ctrl+Y)
   // ==========================================================================
 
@@ -8684,7 +9136,7 @@
       scope.events.map((e) => `<option value="${e.id}">${escHtml(e.name)} (${e.media_count})</option>`).join("");
     evSel.value = state.search.event_id ? String(state.search.event_id) : "";
     const colSel = $("#filter-collection");
-    colSel.innerHTML = '<option value="">Bez kolekce</option>' +
+    colSel.innerHTML = '<option value="">Bez alba</option>' +
       scope.collections.map((c) => `<option value="${c.id}">${escHtml(c.name)} (${c.item_count})</option>`).join("");
     colSel.value = state.search.collection_id ? String(state.search.collection_id) : "";
     $("#filter-scope-group").classList.toggle("hidden", !scope.events.length && !scope.collections.length);
@@ -8693,6 +9145,8 @@
       scope.saved.map((x) => `<option value="${x.id}">${escHtml(x.name)}</option>`).join("");
     ss.classList.toggle("hidden", !scope.saved.length);
     $("#nav-collections-count").textContent = String(scope.collections.length + scope.events.length);
+    refreshAlbumTargetSelect();
+    if (album.selecting) syncAlbumUi();
   }
 
   function syncQualityFilterCount() {
@@ -8714,7 +9168,7 @@
     return q.score >= 0.8 ? `<span class="badge-q good" title="Ostré, stabilní a dobře exponované${escHtml(type)}">${icon("check")}</span>` : "";
   }
 
-  // --- Lightbox: kvalita, nejlepší momenty, zvuky, akce a kolekce ---
+  // --- Lightbox: kvalita, nejlepší momenty, zvuky, akce a alba ---
 
   function renderLightboxAnalysis(d) {
     const sec = $("#lb-analysis-section");
@@ -8795,8 +9249,9 @@
     const d = lbClip.detail;
     if (!d) return;
     const names = scope.collections.map((c) => c.name);
-    const def = localStorage.getItem("findex.lastCollection") || names[0] || "Oblíbené";
-    const name = prompt(`Do které kolekce?${names.length ? "\nExistující: " + names.join(", ") : ""}`, def);
+    const target = albumById(album.targetId);
+    const def = (target && target.name) || localStorage.getItem("findex.lastCollection") || names[0] || "Oblíbené";
+    const name = prompt(`Do kterého alba?${names.length ? "\nExistující: " + names.join(", ") : ""}`, def);
     if (!name || !name.trim()) return;
     let tIn = null;
     let tOut = null;
@@ -8814,7 +9269,11 @@
         body: JSON.stringify({ items: [{ media_id: d.id, in_sec: tIn, out_sec: tOut }] }),
       });
       localStorage.setItem("findex.lastCollection", col.name);
-      showToast(`Uloženo do kolekce „${col.name}“${tIn != null ? ` (${fmtTc(tIn, true)}–${fmtTc(tOut, true)})` : ""}`);
+      if (col.id === album.targetId) {
+        album.members.add(d.id);
+        syncAlbumCards();
+      }
+      showToast(`Uloženo do alba „${col.name}“${tIn != null ? ` (${fmtTc(tIn, true)}–${fmtTc(tOut, true)})` : ""}`);
       if (btn) btn.classList.add("done");
       await loadScopes();
       const det = await apiJson(`/api/media/${d.id}`);
@@ -8824,7 +9283,7 @@
     }
   }
 
-  // --- Záložka Akce & kolekce ---
+  // --- Záložka Akce & alba ---
 
   async function loadCollectionsView() {
     await loadScopes();
@@ -8845,6 +9304,8 @@
           <span class="muted-xs">${plural(c.item_count, "položka", "položky", "položek")}${c.note ? " · " + escHtml(c.note) : ""}</span>
           <div class="coll-actions">
             <button type="button" class="btn-link" data-act="open">Zobrazit</button>
+            <button type="button" class="btn-link" data-act="folder" title="Vytvořit skutečnou složku s odkazy nebo kopiemi — např. Media Pool pro DaVinci Resolve">Složka pro DaVinci…</button>
+            <button type="button" class="btn-link" data-act="target">${album.targetId === c.id ? "★ Cílové album" : "Přidávat sem"}</button>
             <button type="button" class="btn-link" data-act="edit">Do střihu</button>
             <button type="button" class="btn-link" data-act="rename">Přejmenovat</button>
             <button type="button" class="btn-link danger" data-act="delete">Smazat</button>
@@ -8853,20 +9314,30 @@
       const open = () => applyScope({ collection_id: c.id });
       card.querySelector(".coll-cover").onclick = open;
       card.querySelector('[data-act="open"]').onclick = open;
+      card.querySelector('[data-act="folder"]').onclick = () => {
+        if (!c.item_count) return showToast("Album je zatím prázdné.");
+        openAlbumFolderModal(c);
+      };
+      card.querySelector('[data-act="target"]').onclick = async () => {
+        await setAlbumTarget(c.id);
+        showToast(`Hvězdička v Galerii teď přidává do alba „${c.name}“.`);
+        renderCollectionsView();
+      };
       card.querySelector('[data-act="edit"]').onclick = async (e) => {
         const col = (await apiJson(`/api/collections/${c.id}`)).collection;
         addToEdit(col.items.map((it) => ({ media_id: it.media_id, in_sec: it.in_sec, out_sec: it.out_sec, note: it.note || "" })), e.currentTarget);
       };
       card.querySelector('[data-act="rename"]').onclick = async () => {
-        const name = prompt("Nový název kolekce:", c.name);
+        const name = prompt("Nový název alba:", c.name);
         if (!name || !name.trim()) return;
         await apiJson(`/api/collections/${c.id}`, { method: "PATCH", body: JSON.stringify({ name: name.trim() }) });
         loadCollectionsView();
       };
       card.querySelector('[data-act="delete"]').onclick = async () => {
-        if (!confirm(`Smazat kolekci „${c.name}“? Fotky a videa zůstanou, jen zmizí z kolekce.`)) return;
+        if (!confirm(`Smazat album „${c.name}“? Fotky a videa zůstanou, jen zmizí z alba. Složka v počítači, kterou jste z alba vytvořili, zůstane.`)) return;
         await apiJson(`/api/collections/${c.id}`, { method: "DELETE" });
         if (state.search.collection_id === c.id) state.search.collection_id = null;
+        if (album.targetId === c.id) await setAlbumTarget(null);
         loadCollectionsView();
       };
       grid.appendChild(card);
@@ -9429,11 +9900,13 @@
         }
       })
     );
-    // Akce & kolekce
+    // Akce & alba
     $("#btn-new-collection").addEventListener("click", async () => {
-      const name = prompt("Název nové kolekce:", "B-roll");
+      const name = prompt("Název nového alba (např. „Video Rakety 2024“):", "");
       if (!name || !name.trim()) return;
-      await apiJson("/api/collections", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
+      const res = await apiJson("/api/collections", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
+      if (res.collection) await setAlbumTarget(res.collection.id);
+      showToast(`Album „${name.trim()}“ založené — v Galerii ho plníte hvězdičkou na kartě.`);
       loadCollectionsView();
     });
     $("#btn-rebuild-events").addEventListener("click", (e) =>
@@ -10683,7 +11156,8 @@
     bindStrihAiEvents();
     bindPhase3EditEvents();
     bindPhoneEvents();
-    loadScopes().catch(() => {});
+    bindAlbumEvents();
+    loadScopes().then(loadAlbumMembers).catch(() => {});
     bindCustomObjectEvents();
     loadEditProjects().catch(() => {});
     loadCustomObjects();

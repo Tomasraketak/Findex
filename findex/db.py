@@ -2936,6 +2936,27 @@ class FindexDB:
             conn.execute("UPDATE collections SET updated_at = ? WHERE id = ?", (now, int(collection_id)))
         return ids
 
+    def remove_collection_media(self, collection_id: int, media_ids: Sequence[int]) -> int:
+        """Odebere z alba všechny položky (i úseky) daných souborů. Soubory samotné zůstávají."""
+        ids = list(dict.fromkeys(int(i) for i in media_ids))
+        removed = 0
+        with self.transaction() as conn:
+            for i in range(0, len(ids), 900):
+                sub = ids[i : i + 900]
+                ph = ",".join("?" for _ in sub)
+                removed += conn.execute(
+                    f"DELETE FROM collection_items WHERE collection_id = ? AND media_id IN ({ph})",
+                    (int(collection_id), *sub),
+                ).rowcount
+            if removed:
+                conn.execute("UPDATE collections SET updated_at = ? WHERE id = ?", (utc_now_iso(), int(collection_id)))
+        return removed
+
+    def collection_media_ids(self, collection_id: int) -> List[int]:
+        return [int(r[0]) for r in self._get_conn().execute(
+            "SELECT DISTINCT media_id FROM collection_items WHERE collection_id = ?", (int(collection_id),)
+        ).fetchall()]
+
     def delete_collection_item(self, item_id: int) -> bool:
         with self.transaction() as conn:
             return conn.execute("DELETE FROM collection_items WHERE id = ?", (int(item_id),)).rowcount > 0

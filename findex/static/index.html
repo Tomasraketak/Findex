@@ -88,9 +88,9 @@
           <span>Mapa</span>
           <span class="nav-badge" id="nav-map-count">0</span>
         </button>
-        <button class="nav-tab" data-tab="collections" title="Akce a kolekce">
+        <button class="nav-tab" data-tab="collections" title="Akce a alba">
           <svg class="icon"><use href="#i-star"/></svg>
-          <span>Akce &amp; kolekce</span>
+          <span>Akce &amp; alba</span>
           <span class="nav-badge" id="nav-collections-count">0</span>
         </button>
         <button class="nav-tab" data-tab="edit" title="Střih">
@@ -220,8 +220,8 @@
             <label class="vf-field"><span class="muted-xs">Akce</span>
               <select id="filter-event" class="select-xs"><option value="">Všechny akce</option></select>
             </label>
-            <label class="vf-field"><span class="muted-xs">Kolekce</span>
-              <select id="filter-collection" class="select-xs"><option value="">Bez kolekce</option></select>
+            <label class="vf-field"><span class="muted-xs">Album</span>
+              <select id="filter-collection" class="select-xs"><option value="">Bez alba</option></select>
             </label>
           </div>
         </div>
@@ -349,6 +349,12 @@
               </select>
               <button type="button" class="btn-ghost btn-xs" id="btn-save-search" title="Uložit aktuální dotaz a filtry"><svg class="icon"><use href="#i-star"/></svg>Uložit</button>
             </div>
+            <div class="album-wrap">
+              <select id="album-target-select" class="select-xs" title="Album, do kterého přidává hvězdička na kartě (fotky a videa pro konkrétní video, B-roll…)" aria-label="Cílové album"></select>
+              <button type="button" class="btn-ghost btn-xs" id="btn-album-select" title="Vybrat víc fotek a videí naráz a přidat je do alba">
+                <svg class="icon"><use href="#i-star"/></svg><span>Vybrat do alba</span>
+              </button>
+            </div>
             <div class="export-wrap">
               <button type="button" class="btn-ghost btn-xs hidden" id="btn-bulk-remove-person" title="Hromadně označit fotky a videa, kde vybraná osoba ve skutečnosti není">
                 <svg class="icon"><use href="#i-user"/></svg><span>Osoba tu není…</span>
@@ -385,6 +391,21 @@
             <button type="button" class="btn-ghost btn-xs" id="bulk-person-clear">Zrušit výběr</button>
             <button type="button" class="btn-danger btn-xs" id="bulk-person-apply" disabled>Odebrat z vybraných (0)</button>
             <button type="button" class="btn-secondary btn-xs" id="bulk-person-cancel">Hotovo</button>
+          </div>
+        </div>
+
+        <div class="bulk-person-bar album-bar hidden" id="album-bar" role="region" aria-label="Výběr fotek a videí do alba">
+          <div class="bulk-person-info">
+            <strong id="album-bar-title">Kliknutím vyberte fotky a videa do alba</strong>
+            <span class="muted-xs">Shift+klik vybere rozsah · ikona lupy otevře náhled · hvězdička na kartě přidá/odebere jednu položku hned.</span>
+          </div>
+          <div class="bulk-person-actions">
+            <button type="button" class="btn-ghost btn-xs" id="album-select-all">Vybrat zobrazené</button>
+            <button type="button" class="btn-ghost btn-xs" id="album-clear">Zrušit výběr</button>
+            <button type="button" class="btn-ghost btn-xs" id="album-add-all" title="Přidá do alba všechno, co teď odpovídá hledání a filtrům (i to, co ještě není načtené)">Přidat všechny vyfiltrované</button>
+            <button type="button" class="btn-ghost btn-xs" id="album-remove" disabled>Odebrat z alba (0)</button>
+            <button type="button" class="btn-primary btn-xs" id="album-apply" disabled>Přidat do alba (0)</button>
+            <button type="button" class="btn-secondary btn-xs" id="album-done">Hotovo</button>
           </div>
         </div>
 
@@ -1007,32 +1028,33 @@
         </div>
 
         <div class="edit-keys muted-xs">
-          <strong>Klávesy v přehrávači:</strong> <kbd>I</kbd> začátek · <kbd>O</kbd> konec · <kbd>P</kbd> přidat do střihu · <kbd>S</kbd> podobné záběry · <kbd>K</kbd> do kolekce<br />
+          <strong>Klávesy v přehrávači:</strong> <kbd>I</kbd> začátek · <kbd>O</kbd> konec · <kbd>P</kbd> přidat do střihu · <kbd>S</kbd> podobné záběry · <kbd>K</kbd> do alba<br />
           <strong>Ve Střihu:</strong> <kbd>Ctrl</kbd>+<kbd>Z</kbd> zpět · <kbd>Ctrl</kbd>+<kbd>Y</kbd> znovu
         </div>
       </aside>
     </div>
   </main>
 
-  <!-- ZÁLOŽKA: AKCE & KOLEKCE -->
+  <!-- ZÁLOŽKA: AKCE & ALBA -->
   <main class="view" id="view-collections">
     <div class="page-container">
       <div class="page-header">
         <div>
           <span class="kicker">Automaticky podle data a místa · vaše výběry</span>
-          <h1>Akce &amp; kolekce</h1>
-          <p class="subtitle">Akce jsou výlety, oslavy nebo starty — Findex je poskládá sám z času a místa pořízení. Kolekce si plníte vy
-            (oblíbené, B-roll, „na Instagram“…) tlačítkem <strong>Do kolekce</strong> v přehrávači. Vidí je i AI agent přes MCP.</p>
+          <h1>Akce &amp; alba</h1>
+          <p class="subtitle">Akce jsou výlety, oslavy nebo starty — Findex je poskládá sám z času a místa pořízení. Alba si plníte vy
+            (podklady pro konkrétní video, B-roll, „na Instagram“…) hvězdičkou na kartě v Galerii, tlačítkem <strong>Vybrat do alba</strong>
+            nebo <strong>Do alba</strong> v přehrávači. Z alba pak jedním klikem vznikne skutečná složka pro Media Pool v DaVinci Resolve.</p>
         </div>
         <div class="page-actions">
-          <button class="btn-secondary" id="btn-new-collection"><svg class="icon"><use href="#i-plus"/></svg>Nová kolekce</button>
+          <button class="btn-secondary" id="btn-new-collection"><svg class="icon"><use href="#i-plus"/></svg>Nové album</button>
           <button class="btn-ghost" id="btn-rebuild-events" title="Znovu rozdělit archiv na akce"><svg class="icon"><use href="#i-refresh"/></svg>Přepočítat akce</button>
         </div>
       </div>
 
-      <h2 class="section-title">Kolekce</h2>
+      <h2 class="section-title">Alba</h2>
       <div class="coll-grid" id="coll-grid"></div>
-      <p class="muted-sm hidden" id="coll-empty">Zatím žádná kolekce. Otevřete záběr a klikněte na <strong>Do kolekce</strong>, nebo založte novou.</p>
+      <p class="muted-sm hidden" id="coll-empty">Zatím žádné album. V Galerii klikněte na hvězdičku na kartě nebo na <strong>Vybrat do alba</strong>, nebo založte nové.</p>
 
       <h2 class="section-title">Uložená hledání</h2>
       <div class="saved-list" id="saved-list"></div>
@@ -1174,7 +1196,7 @@
           </span>
           <button type="button" class="lb-tool-btn accent" id="lb-add-clip-btn" title="Přidat záběr do střihu (P)"><svg class="icon"><use href="#i-plus"/></svg><span>Do střihu</span></button>
           <button type="button" class="lb-tool-btn" id="lb-similar-btn" title="Najít vizuálně podobné záběry a fotky k tomuto místu (S)"><svg class="icon"><use href="#i-similar"/></svg><span>Podobné</span></button>
-          <button type="button" class="lb-tool-btn" id="lb-collect-btn" title="Uložit do kolekce (oblíbené, B-roll…) — u videa vybraný úsek (K)"><svg class="icon"><use href="#i-star"/></svg><span>Do kolekce</span></button>
+          <button type="button" class="lb-tool-btn" id="lb-collect-btn" title="Uložit do alba (podklady pro video, B-roll…) — u videa vybraný úsek (K)"><svg class="icon"><use href="#i-star"/></svg><span>Do alba</span></button>
         </span>
         <span class="lb-mark-hint hidden" id="lb-mark-hint">Táhnutím orámujte předmět, nebo klikněte na rámeček AI · Esc zruší</span>
       </div>
@@ -1675,6 +1697,49 @@
         <div class="dialog-footer">
           <button type="button" class="btn-ghost" id="rename-cancel">Zrušit</button>
           <button type="submit" class="btn-primary" id="rename-submit-btn">Uložit jméno</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: SLOŽKA Z ALBA (Media Pool pro DaVinci Resolve) -->
+  <div class="modal-backdrop hidden" id="album-folder-modal" role="dialog" aria-modal="true" aria-labelledby="album-folder-title">
+    <div class="dialog-card dialog-sm album-folder-card">
+      <div class="dialog-header">
+        <div>
+          <span class="kicker">Album → složka v počítači</span>
+          <h3 id="album-folder-title">Složka pro DaVinci Resolve</h3>
+        </div>
+        <button type="button" class="icon-btn" id="album-folder-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <form id="album-folder-form" class="dialog-body">
+        <p class="muted-xs" id="album-folder-info"></p>
+        <label class="field-label">
+          <span>Kam složku vytvořit (nadřazená složka)</span>
+          <span class="af-row">
+            <input type="text" id="album-folder-root" class="input-md" placeholder="prázdné = složka „alba“ v datech Findexu" autocomplete="off" />
+            <button type="button" class="btn-ghost" id="album-folder-pick"><svg class="icon"><use href="#i-folder"/></svg>Vybrat…</button>
+          </span>
+        </label>
+        <p class="muted-xs">Uvnitř vznikne podsložka <strong id="album-folder-name"></strong>. Do složky s archivem Findex nikdy nezapisuje.</p>
+        <fieldset class="af-modes">
+          <legend class="muted-xs">Jak tam dát soubory</legend>
+          <label class="checkbox-label af-option"><input type="radio" name="album-folder-mode" value="link" checked />
+            <span><strong>Odkazy na originály</strong> — nezabírají žádné místo navíc, DaVinci je čte přímo z archivu
+              (disk s archivem musí být při střihu připojený).</span></label>
+          <label class="checkbox-label af-option"><input type="radio" name="album-folder-mode" value="folder" />
+            <span><strong>Kopie souborů</strong> — samostatná složka, funguje i bez archivu (např. na rychlém SSD), ale zabírá místo.</span></label>
+        </fieldset>
+        <label class="checkbox-label"><input type="checkbox" id="album-folder-bytype" checked /><span>Fotky a videa do podsložek <em>Fotky</em> / <em>Videa</em> (v DaVinci z nich budou dva biny)</span></label>
+        <label class="checkbox-label"><input type="checkbox" id="album-folder-prune" checked /><span>Při aktualizaci odebrat ze složky, co už v albu není (jen soubory, které tam dal Findex)</span></label>
+        <p class="muted-xs af-tip">V DaVinci Resolve: <strong>Media Pool</strong> → pravým tlačítkem <strong>Import Media Folder…</strong> (nebo složku přetáhněte).
+          Když album později doplníte, stačí tu kliknout znovu — složka se jen aktualizuje a nic se nezdvojí.</p>
+        <div class="af-progress hidden" id="album-folder-progress" aria-live="polite"></div>
+        <div class="dialog-footer">
+          <button type="button" class="btn-ghost" id="album-folder-cancel">Zavřít</button>
+          <button type="button" class="btn-secondary hidden" id="album-folder-open"><svg class="icon"><use href="#i-folder"/></svg>Otevřít složku</button>
+          <button type="button" class="btn-danger hidden" id="album-folder-stop">Zastavit</button>
+          <button type="submit" class="btn-primary" id="album-folder-submit">Vytvořit složku</button>
         </div>
       </form>
     </div>
