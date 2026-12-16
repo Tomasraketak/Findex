@@ -10131,6 +10131,35 @@
     }).join("");
     $("#ph-folders-box").open = (st.folders || []).length <= 8;
     updatePhoneStartText();
+    renderPhoneResume(st.resume);
+  }
+
+  /** Nedokončený import z tohoto telefonu: ukáže, kolik zbývá, a nabídne pokračovat se stejným nastavením. */
+  function renderPhoneResume(r) {
+    const box = $("#ph-resume");
+    if (!box) return;
+    box.classList.toggle("hidden", !r);
+    if (!r) return;
+    const when = r.started_at
+      ? new Date(r.started_at).toLocaleString("cs-CZ", { day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit" })
+      : "";
+    const why = r.status === "stopped" ? "zastaven" : r.status === "error" ? "skončil chybou" : "přerušen (odpojení / zavření Findexu)";
+    $("#ph-resume-line").textContent =
+      ` · ${when ? when + ", " : ""}${why}. Hotovo ${r.done_files.toLocaleString("cs-CZ")}, zbývá ` +
+      `${r.remaining_files.toLocaleString("cs-CZ")} ${pluralWord(r.remaining_files, "soubor", "soubory", "souborů")} (${r.remaining_human}) → ${r.dest_root}`;
+  }
+
+  function applyPhoneResume() {
+    const r = (phoneUi.status || {}).resume;
+    if (!r) return false;
+    $("#ph-dest").value = r.dest_root;
+    if ($$("#ph-layout option").some((o) => o.value === r.layout)) $("#ph-layout").value = r.layout;
+    $("#ph-skip-dup").checked = Boolean(r.skip_duplicates);
+    updatePhoneKnownNote();
+    const want = r.folders ? new Set(r.folders) : null;
+    $$("#ph-folders input[type=checkbox]").forEach((cb) => (cb.checked = !want || want.has(cb.value)));
+    updatePhoneStartText();
+    return true;
   }
 
   function renderPhoneStatus(st, prev) {
@@ -10348,6 +10377,9 @@
   }
 
   function bindPhoneEvents() {
+    $("#ph-resume-btn").addEventListener("click", (e) => {
+      if (applyPhoneResume()) startPhoneImport(e.currentTarget);
+    });
     $("#btn-open-phone").addEventListener("click", openPhoneModal);
     $("#btn-settings-phone").addEventListener("click", openPhoneModal);
     $("#phone-close").addEventListener("click", closePhoneModal);

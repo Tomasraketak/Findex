@@ -130,7 +130,11 @@ Tlačítko **Z telefonu** v horní liště (nebo *Importovat z telefonu…* v ok
 - Po kopírování Findex nové soubory ještě jednou porovná s celým diskem. Případné duplicity (např. když byla volba
   vypnutá) jen **nabídne** — nic se nesmaže samo. Smazat jde vždy jen **novou kopii**; před smazáním se znovu ověří, že
   původní soubor existuje a je stejný. Ve Windows jdou smazané soubory do Koše.
-- Přerušený import (odpojený kabel, zastavení) stačí spustit znovu — co už je zkopírované, se přeskočí.
+- **Pokračování po přerušení:** každý hotový soubor se hned zapíše do databáze, takže odpojený kabel, zastavení,
+  pád nebo zavření Findexu nic nezničí. Po dalším připojení telefonu okno ukáže **Minulý import se nedokončil**
+  (kolik je hotovo a kolik zbývá) a tlačítko **Pokračovat v importu** obnoví stejný cíl, uspořádání i vybrané
+  složky. Už zkopírované soubory se přeskočí bez přenášení (i když je vypnuté přeskakování duplicit), rozkopírovaný
+  soubor se po restartu z dočasné složky uklidí a zkopíruje znovu celý.
 
 ## ✂️ Střih videa — hledání záběrů a export do Premiere / DaVinci
 

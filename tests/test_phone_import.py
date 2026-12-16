@@ -339,3 +339,66 @@ def test_import_api_adds_source_and_starts_indexing():
             assert d["items"] == []
             assert c.post(f"/api/imports/{imps[0]['id']}/delete-duplicates", json={"file_ids": []}).status_code == 400
             assert FindexConfig.load(cfg._config_path).import_dest_root == str(dest)
+
+
+def test_resume_after_crash_and_disconnect(env):
+    """Po pádu/odpojení: import se označí jako přerušený, dočasné soubory zmizí a pokračuje se, kde se skončilo."""
+    job, phone, dest, db = env["job"], env["phone"], env["dest"], env["db"]
+    for i in range(20):
+        _write(phone / f"DCIM/Burst/IMG_20240101_0000{i:02d}.jpg", bytes([i + 1]) * 4000)
+    job.scan({"kind": "fs", "path": str(phone), "device_name": "Pixel"})
+    st = _wait(job)
+    assert st["resume"] is None
+    burst = [g["folder"] for g in st["folders"] if g["folder"] == "DCIM/Burst"]
+    orig = job._backend.fetch
+
+    def slow(*a, **k):
+        time.sleep(0.03)
+        return orig(*a, **k)
+
+    job._backend.fetch = slow
+    job.start(str(dest), layout="phone", skip_duplicates=False, folders=burst, scan_root=str(env["disk"]))
+    while job.status()["copied"] < 5:
+        time.sleep(0.01)
+    job.stop()
+    _wait(job)
+    copied_first = len([p for p in dest.rglob("*.jpg")])
+    assert 5 <= copied_first < 20
+
+    # Simulace pádu Findexu uprostřed dalšího souboru: import zůstal „running“ a v dočasné složce je půlka souboru
+    imp_id = pm.list_imports(db)[0]["id"]
+    with db.transaction() as conn:
+        conn.execute("UPDATE phone_imports SET status='running', finished_at=NULL WHERE id=?", (imp_id,))
+    staging = dest / pm.STAGING_DIR_NAME / str(imp_id)
+    staging.mkdir(parents=True)
+    (staging / "IMG_polovina.jpg").write_bytes(b"x" * 100)
+    job.shutdown()
+
+    job2 = pm.PhoneImportJob(db, ensure_source=lambda d: 7, start_index=lambda s: True)
+    try:
+        imp = pm.list_imports(db)[0]
+        assert imp["status"] == "interrupted" and imp["stats"]["copied"] == copied_first
+        assert not (dest / pm.STAGING_DIR_NAME).exists()
+
+        job2.scan({"kind": "fs", "path": str(phone), "device_name": "Pixel"})
+        st = _wait(job2)
+        r = st["resume"]
+        assert r and r["status"] == "interrupted" and r["folders"] == ["DCIM/Burst"]
+        assert r["dest_root"] == str(dest) and r["layout"] == "phone" and r["skip_duplicates"] is False
+        assert r["done_files"] == copied_first and r["remaining_files"] == 20 - copied_first
+
+        # Pokračování se stejným nastavením: už zkopírované se přeskočí i bez „přeskakovat duplicity“
+        job2.start(r["dest_root"], layout=r["layout"], skip_duplicates=r["skip_duplicates"], folders=r["folders"],
+                   scan_root=str(env["disk"]))
+        st = _wait(job2)
+        assert st["stage"] == "done", st
+        assert st["skipped_known"] == copied_first and st["copied"] == 20 - copied_first
+        names = sorted(p.name for p in dest.rglob("*.jpg"))
+        assert len(names) == 20 and not any("(2)" in n for n in names)
+
+        # Hotovo → nic se už nenabízí
+        job2.reset()
+        job2.scan({"kind": "fs", "path": str(phone), "device_name": "Pixel"})
+        assert _wait(job2)["resume"] is None
+    finally:
+        job2.shutdown()
