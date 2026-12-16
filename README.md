@@ -168,9 +168,25 @@ analýza konkrétního videa spustit hned tlačítkem **Analyzovat**.
 - **Hledání podle zvuku a řeči:** pole **Zvuk** — *potlesk, smích, hudba, motor, vítr, déšť, siréna,
   pípání, ticho…* Funguje i v běžném dotazu („start rakety motor“). Řeč se hledá podle přepisu (Whisper).
 - **Akce (události):** fotky a videa se samy seskupí podle data a místa („Výlet Krkonoše, 12.–14. 7.“).
-  Akci jde přejmenovat a kliknutím zobrazit všechno z ní. Záložka **Akce & kolekce**.
-- **Kolekce a uložená hledání:** v přehrávači **Do kolekce** (klávesa `K`) uloží záběr i s in/out.
-  Nad výsledky **Uložit hledání** (dotaz + všechny filtry). Obojí vidí i AI agent.
+  Akci jde přejmenovat a kliknutím zobrazit všechno z ní. Záložka **Akce & alba**.
+- **Alba (vlastní výběry, třeba podklady pro jedno video):**
+  - Nad výsledky v Galerii vyberte **cílové album** (nebo *+ Nové album…*). **Hvězdička** na kartě pak fotku/video
+    jedním klikem přidá do alba nebo z něj odebere (karty v albu mají hvězdičku stále zvýrazněnou).
+  - **Vybrat do alba** zapne hromadný výběr: klik vybírá, Shift+klik rozsah, *Vybrat zobrazené*,
+    *Přidat všechny vyfiltrované* (celé hledání), *Odebrat z alba*. V zobrazení **Záběry z videí** se uloží i in/out úseku.
+  - V přehrávači **Do alba** (klávesa `K`) uloží záběr i s vybraným in/out.
+  - **Složka pro DaVinci…** (záložka Akce & alba) vytvoří z alba **skutečnou složku v počítači**, kterou v DaVinci Resolve
+    naimportujete do Media Poolu (*Import Media Folder…* nebo přetažením):
+    - **Odkazy na originály** — nezabírají místo, DaVinci čte soubory přímo z archivu (disk musí být připojený).
+      Ve Windows symbolické odkazy vyžadují *Nastavení → Systém → Pro vývojáře → Režim pro vývojáře*; bez něj Findex
+      použije pevný odkaz (jen když cíl leží na stejném disku jako archiv) a jinak soubor zkopíruje — v dialogu to uvidíte.
+    - **Kopie souborů** — samostatná složka (např. na rychlém SSD), funguje i bez archivu.
+    - Volitelně podsložky **Fotky / Videa** (v DaVinci dva biny). Vedle je `_findex_album.txt` se seznamem souborů,
+      označenými úseky videí a poznámkami.
+    - Když album doplníte, stačí kliknout znovu (**Aktualizovat složku**): přidá jen nové soubory, nic nezdvojí a odebere
+      jen to, co tam dřív dal Findex a co už v albu není (`.findex_album.json`). Cizí soubory ve složce zůstanou.
+    - Do složky se zdroji archivu Findex nezapisuje; originály se jen čtou (odkaz obsah ani umístění originálu nemění).
+- **Uložená hledání:** nad výsledky **Uložit hledání** (dotaz + všechny filtry). Alba i uložená hledání vidí i AI agent.
 - **Hudba a střih do rytmu (záložka Střih):** nahrajte hudbu (MP3/WAV/M4A…). Findex najde tempo a doby
   (BPM) a ukáže je nad časovou osou. **Střih do rytmu** zarovná konce záběrů na nejbližší doby (volitelně
   jen na začátky taktů) a hudbu posune, aby první záběr začínal na dobu. ♪ u záběru = konec sedí na dobu. Režim zvuku: *mix* (hudba + zvuk klipů),

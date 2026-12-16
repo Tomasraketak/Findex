@@ -367,6 +367,17 @@ class CollectionItemsAdd(BaseModel):
     items: List[CollectionItemIn] = Field(default_factory=list)
 
 
+class CollectionMediaRemove(BaseModel):
+    media_ids: List[int] = Field(..., min_length=1, max_length=100000)
+
+
+class CollectionFolderRequest(BaseModel):
+    dest_root: str = ""       # nadřazená složka; uvnitř vznikne podsložka s názvem alba
+    mode: str = "link"        # link (odkazy, nezabírá místo) | folder (kopie)
+    layout: str = "by_type"   # by_type (Fotky/Videa) | flat
+    prune: bool = True        # odebrat ze složky, co už v albu není (jen co tam dal Findex)
+
+
 class SavedSearchCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     params: Dict[str, Any] = Field(default_factory=dict)
@@ -644,7 +655,7 @@ def create_app(
     geo_jobs = geo_mod.GeoJobManager(cfg, db, get_vectors=visual_store.get_vectors,
                                      on_finished=lambda _res: _rebuild_events())
     cut_job = ClipExportJob(cfg)
-    from findex.file_export import ExportError, FileExportJob
+    from findex.file_export import ExportError, FileExportJob, safe_folder_name
 
     file_export_job = FileExportJob(cfg, db)
     preview_job = video_render.RenderJob(cfg, db, default_quality="preview")
@@ -2207,6 +2218,37 @@ def create_app(
         except KeyError:
             raise HTTPException(status_code=404, detail="Kolekce nebyla nalezena.")
         return {"added": added, "collection": _collection_or_404(collection_id)}
+
+    @app.post("/api/collections/{collection_id}/remove-media")
+    def api_collection_remove_media(collection_id: int, payload: CollectionMediaRemove) -> Dict[str, Any]:
+        _collection_or_404(collection_id)
+        removed = db.remove_collection_media(collection_id, payload.media_ids)
+        return {"removed": removed, "collection": _collection_or_404(collection_id)}
+
+    @app.get("/api/collections/{collection_id}/media-ids")
+    def api_collection_media_ids(collection_id: int) -> Dict[str, Any]:
+        _collection_or_404(collection_id)
+        return {"media_ids": db.collection_media_ids(collection_id)}
+
+    @app.post("/api/collections/{collection_id}/folder")
+    def api_collection_folder(collection_id: int, payload: CollectionFolderRequest) -> Dict[str, Any]:
+        """Skutečná složka z alba (např. Media Pool pro DaVinci Resolve): odkazy na originály nebo kopie."""
+        col = _collection_or_404(collection_id)
+        if payload.mode not in ("link", "folder") or payload.layout not in ("by_type", "flat"):
+            raise HTTPException(status_code=400, detail="Neznámý způsob vytvoření složky.")
+        if not col["items"]:
+            raise HTTPException(status_code=409, detail="Album je prázdné.")
+        root = payload.dest_root.strip().strip('"')
+        root_path = Path(os.path.abspath(os.path.expanduser(root))) if root else cfg.data_path / "alba"
+        dest = root_path / safe_folder_name(col["name"])
+        items = list(reversed(col["items"]))  # v pořadí přidání
+        try:
+            return file_export_job.start(
+                [it["media_id"] for it in items], str(dest), mode=payload.mode, layout=payload.layout,
+                album={"name": col["name"], "items": items, "prune": payload.prune},
+            )
+        except ExportError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
 
     @app.delete("/api/collection-items/{item_id}")
     def api_collection_item_delete(item_id: int) -> Dict[str, Any]:
