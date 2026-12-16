@@ -5670,3 +5670,20 @@ kbd {
 .af-warn { color: var(--color-accent-soft); margin: 6px 0 0; word-break: normal; }
 .af-bar { height: 6px; border-radius: 3px; background: var(--color-line-strong); overflow: hidden; margin-bottom: 6px; }
 .af-bar span { display: block; height: 100%; background: var(--color-accent); transition: width 0.3s ease; }
+
+/* Import z telefonu: pokračování nedokončeného importu */
+.ph-resume {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 165, 28, 0.5);
+  background: rgba(245, 165, 28, 0.08);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.ph-resume.hidden { display: none; }
+.ph-resume .btn-primary { flex-shrink: 0; }

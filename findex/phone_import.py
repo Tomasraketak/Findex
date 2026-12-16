@@ -545,6 +545,14 @@ class MtpBackend:
         self.helper.close()
 
 
+def _path_inside(child: Path, parent: Path) -> bool:
+    try:
+        Path(os.path.abspath(child)).relative_to(Path(os.path.abspath(parent)))
+        return True
+    except ValueError:
+        return False
+
+
 def _unlink_quiet(p: Path) -> None:
     try:
         p.unlink()
@@ -692,9 +700,53 @@ CREATE INDEX IF NOT EXISTS idx_pif_import ON phone_import_files(import_id, statu
 """
 
 
+RESUMABLE_STATUSES = ("interrupted", "stopped", "error")
+
+
 def ensure_schema(db: FindexDB) -> None:
     with db.transaction() as conn:
         conn.executescript(IMPORT_SCHEMA)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(phone_imports)").fetchall()}
+        if "folders_json" not in cols:
+            # Vybrané složky z telefonu (NULL = všechny) — kvůli „Pokračovat v importu“
+            conn.execute("ALTER TABLE phone_imports ADD COLUMN folders_json TEXT")
+
+
+def recover_interrupted(db: FindexDB) -> int:
+    """
+    Po pádu nebo zavření Findexu uprostřed importu: import označí jako přerušený a uklidí jeho
+    rozkopírované dočasné soubory (jen ve skryté ``.findex-import-tmp/<id>`` — nic jiného).
+    Hotové soubory zůstávají a díky záznamům v ``phone_import_files`` se příště přeskočí.
+    """
+    ensure_schema(db)
+    with db.transaction() as conn:
+        rows = conn.execute("SELECT id, dest_root FROM phone_imports WHERE status='running'").fetchall()
+        for r in rows:
+            n = conn.execute(
+                "SELECT COUNT(*) FROM phone_import_files WHERE import_id=? AND status='copied'", (int(r["id"]),)
+            ).fetchone()[0]
+            conn.execute(
+                "UPDATE phone_imports SET status='interrupted', finished_at=?, message=?, stats_json=? WHERE id=?",
+                (utc_now_iso(), "Import se přerušil (odpojený telefon nebo zavřený Findex). Co se zkopírovalo, zůstává.",
+                 json.dumps({"copied": int(n)}), int(r["id"])),
+            )
+    for r in rows:
+        if not r["dest_root"]:
+            continue
+        staging = Path(str(r["dest_root"])) / STAGING_DIR_NAME / str(int(r["id"]))
+        try:
+            if staging.is_dir():
+                for f in staging.iterdir():
+                    if f.is_file() or f.is_symlink():
+                        _unlink_quiet(f)
+                for d in (staging, staging.parent):
+                    try:
+                        d.rmdir()
+                    except OSError:
+                        pass
+        except OSError as exc:
+            logger.warning("Úklid dočasné složky importu selhal: %s", exc)
+    return len(rows)
 
 
 def list_imports(db: FindexDB, limit: int = 20) -> List[Dict[str, Any]]:
@@ -920,6 +972,10 @@ class PhoneImportJob:
         self._device: Dict[str, Any] = {}
         self._state: Dict[str, Any] = self._blank()
         ensure_schema(db)
+        try:
+            recover_interrupted(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Kontrola přerušených importů selhala: %s", exc)
 
     # --- stav ---
 
@@ -934,7 +990,7 @@ class PhoneImportJob:
             "copied": 0, "skipped_duplicates": 0, "skipped_known": 0, "errors": 0, "error_list": [],
             "duplicates_after": 0, "safe_to_disconnect": False, "import_id": None,
             "index_started": False, "index_source_id": None, "speed_bps": 0, "eta_sec": None,
-            "free_bytes": None, "started_at": None, "finished_at": None,
+            "free_bytes": None, "started_at": None, "finished_at": None, "resume": None,
         }
 
     def _set(self, **kw: Any) -> None:
@@ -998,7 +1054,7 @@ class PhoneImportJob:
             files.sort(key=lambda f: (copy_priority(f.rel_path), f.rel_path.lower()))
             self._files = files
             self._set(stage="ready", running=False, found=len(files), summary=self._summary(files),
-                      folders=self._folder_summary(files))
+                      folders=self._folder_summary(files), resume=self._resume_info(files))
         except ImportStopped:
             self._close_backend()
             self._set(stage="stopped", running=False)
@@ -1035,6 +1091,34 @@ class PhoneImportJob:
         except OSError:
             return None
         return None
+
+    def _resume_info(self, files: List[PhoneFile]) -> Optional[Dict[str, Any]]:
+        """Nedokončený poslední import z tohoto telefonu → co zbývá a s jakým nastavením pokračovat."""
+        conn = self.db._get_conn()
+        r = conn.execute(
+            "SELECT * FROM phone_imports WHERE device=? AND storage=? ORDER BY id DESC LIMIT 1",
+            (self._device.get("name", ""), self._device.get("storage", "")),
+        ).fetchone()
+        if r is None or str(r["status"]) not in RESUMABLE_STATUSES:
+            return None
+        folders: Optional[List[str]] = None
+        try:
+            raw = r["folders_json"]
+            folders = json.loads(raw) if raw else None
+        except (ValueError, IndexError, KeyError):
+            folders = None
+        chosen = [f for f in files if folders is None or f.folder in set(folders)]
+        known = self._known_map()
+        remaining = [f for f in chosen if not self._is_known(f, known)]
+        if not remaining:
+            return None
+        return {
+            "import_id": int(r["id"]), "status": str(r["status"]), "started_at": r["started_at"],
+            "dest_root": str(r["dest_root"]), "layout": str(r["layout"]), "skip_duplicates": bool(r["skip_duplicates"]),
+            "folders": folders, "done_files": len(chosen) - len(remaining), "remaining_files": len(remaining),
+            "remaining_bytes": sum(max(0, f.size) for f in remaining),
+            "remaining_human": format_bytes_human(sum(max(0, f.size) for f in remaining)),
+        }
 
     def _summary(self, files: List[PhoneFile]) -> Dict[str, Any]:
         photos = sum(1 for f in files if media_kind(f.name) == "photo")
@@ -1097,7 +1181,8 @@ class PhoneImportJob:
             self._set(stage="disk_scan", running=True, error=None, dest_root=str(dest), total=len(chosen),
                       done=0, bytes_total=sum(max(0, f.size) for f in chosen), bytes_done=0,
                       free_bytes=shutil.disk_usage(dest).free)
-            args = (dest, layout, bool(skip_duplicates), chosen, bool(index_after), scan_root)
+            folders_json = json.dumps(sorted(set(folders))) if folders is not None else None
+            args = (dest, layout, bool(skip_duplicates), chosen, bool(index_after), scan_root, folders_json)
             self._thread = threading.Thread(target=self._run_import, args=args, daemon=True, name="findex-phone-import")
             self._thread.start()
         return self.status()
@@ -1149,13 +1234,14 @@ class PhoneImportJob:
 
     def _run_import(
         self, dest: Path, layout: str, skip_dup: bool, files: List[PhoneFile], index_after: bool,
-        scan_root: Optional[str],
+        scan_root: Optional[str], folders_json: Optional[str] = None,
     ) -> None:
         with self.db.transaction() as conn:
             cur = conn.execute(
-                "INSERT INTO phone_imports(started_at, device, storage, dest_root, layout, skip_duplicates, status) "
-                "VALUES (?,?,?,?,?,?, 'running')",
-                (utc_now_iso(), self._device.get("name", ""), self._device.get("storage", ""), str(dest), layout, int(skip_dup)),
+                "INSERT INTO phone_imports(started_at, device, storage, dest_root, layout, skip_duplicates, status, folders_json) "
+                "VALUES (?,?,?,?,?,?, 'running', ?)",
+                (utc_now_iso(), self._device.get("name", ""), self._device.get("storage", ""), str(dest), layout,
+                 int(skip_dup), folders_json),
             )
             import_id = int(cur.lastrowid)
         self._set(import_id=import_id)
@@ -1183,7 +1269,9 @@ class PhoneImportJob:
                 if self._stop.is_set():
                     raise ImportStopped()
                 self._set(current=f.rel_path, done=i)
-                where = self._is_known(f, known) if skip_dup else None
+                where = self._is_known(f, known)
+                if where and not skip_dup and not _path_inside(Path(where), dest):
+                    where = None  # bez přeskakování duplicit se nepřeskočí kopie v jiné složce — jen v této
                 if where:
                     self._record(import_id, f, "known", dup_of=Path(where))
                     with self._lock:
