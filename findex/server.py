@@ -790,6 +790,21 @@ def create_app(
                 finally:
                     db.close()
             threading.Thread(target=_clean_old_transcripts, name="findex-clean-transcripts", daemon=True).start()
+        if not mock_ai and db.get_meta("portrait_video_thumbs_fixed", "0") != "1":
+            def _repair_portrait_videos() -> None:
+                try:
+                    from findex.metadata import repair_portrait_video_thumbnails
+
+                    res = repair_portrait_video_thumbnails(db, cfg)
+                    if res.get("repaired"):
+                        logger.info("Opraveno %d roztažených náhledů videí na výšku", res["repaired"])
+                    if res.get("offline", 0) == 0:
+                        db.set_meta("portrait_video_thumbs_fixed", "1")
+                except Exception:
+                    logger.debug("Oprava náhledů videí na výšku selhala", exc_info=True)
+                finally:
+                    db.close()
+            threading.Thread(target=_repair_portrait_videos, name="findex-repair-portrait-thumbs", daemon=True).start()
         if not mock_ai:
             # Dohledat polohu u už zaindexovaného archivu (nové zdroje polohy, oprava času videí z telefonu)
             geo_timer = threading.Timer(20.0, lambda: geo_jobs.start())
@@ -2391,6 +2406,14 @@ def create_app(
     def api_facets() -> Dict[str, Any]:
         return db.get_facets()
 
+    def _cams(values: Optional[List[str]]) -> List[str]:
+        out: List[str] = []
+        for raw in values or []:
+            c = str(raw or "").strip()
+            if c and c not in out:
+                out.append(c)
+        return out
+
     @app.get("/api/search")
     def api_search(
         q: str = Query(default=""),
@@ -2401,7 +2424,7 @@ def create_app(
         time_from: Optional[str] = Query(default=None),
         time_to: Optional[str] = Query(default=None),
         location: Optional[str] = Query(default=None),
-        camera: Optional[str] = Query(default=None),
+        camera: Optional[List[str]] = Query(default=None),
         objects: Optional[str] = Query(default=None, description="Čárkou oddělené štítky předmětů (EN nebo CZ)"),
         person_ids: Optional[str] = Query(default=None, description="Čárkou oddělená ID osob"),
         custom_object_ids: Optional[str] = Query(default=None, description="Čárkou oddělená ID vlastních předmětů"),
@@ -2445,7 +2468,7 @@ def create_app(
             time_from=time_from or None,
             time_to=time_to or None,
             location=location or None,
-            camera=camera or None,
+            cameras=_cams(camera),
             objects=obj_list,
             person_ids=pid_list,
             folder=folder or None,
@@ -2484,7 +2507,7 @@ def create_app(
         time_from: Optional[str] = Query(default=None),
         time_to: Optional[str] = Query(default=None),
         location: Optional[str] = Query(default=None),
-        camera: Optional[str] = Query(default=None),
+        camera: Optional[List[str]] = Query(default=None),
         objects: Optional[str] = Query(default=None),
         person_ids: Optional[str] = Query(default=None),
         custom_object_ids: Optional[str] = Query(default=None),
@@ -2516,6 +2539,7 @@ def create_app(
         obj_list = [o.strip() for o in (objects or "").split(",") if o.strip()]
         pid_list = [int(x) for x in (person_ids or "").split(",") if x.strip().isdigit()]
         co_list = [int(x) for x in (custom_object_ids or "").split(",") if x.strip().isdigit()]
+        cam_list = _cams(camera)
 
         def _make_sq(offset: int, limit: int) -> SearchQuery:
             sq_page = SearchQuery(
@@ -2529,7 +2553,7 @@ def create_app(
                 time_from=time_from or None,
                 time_to=time_to or None,
                 location=location or None,
-                camera=camera or None,
+                cameras=cam_list,
                 objects=obj_list,
                 person_ids=pid_list,
                 folder=folder or None,
@@ -2583,8 +2607,8 @@ def create_app(
             note_parts.append(f"datum: {date_from or '…'}–{date_to or '…'}")
         if location:
             note_parts.append(f"místo: {location}")
-        if camera:
-            note_parts.append(f"zařízení: {camera}")
+        if cam_list:
+            note_parts.append(f"zařízení: {', '.join(cam_list)}")
         if folder:
             note_parts.append(f"složka: {folder}")
         if sound:
@@ -2613,6 +2637,7 @@ def create_app(
         media_id: int = Query(...),
         t: Optional[float] = Query(default=None, ge=0, description="Čas ve videu (s)"),
         media_type: str = Query(default="all"),
+        camera: Optional[List[str]] = Query(default=None),
         source_ids: Optional[str] = Query(default=None),
         view: str = Query(default="files"),
         orientation: Optional[str] = Query(default=None),
@@ -2624,6 +2649,7 @@ def create_app(
         """Vizuálně podobné fotky / záběry k fotce nebo k danému místu ve videu."""
         sq = SearchQuery(
             media_type=media_type,
+            cameras=_cams(camera),
             source_ids=_ids(source_ids),
             view=view,
             orientation=orientation or None,
@@ -2648,7 +2674,7 @@ def create_app(
         time_from: Optional[str] = Query(default=None),
         time_to: Optional[str] = Query(default=None),
         location: Optional[str] = Query(default=None),
-        camera: Optional[str] = Query(default=None),
+        camera: Optional[List[str]] = Query(default=None),
         objects: Optional[str] = Query(default=None),
         person_ids: Optional[str] = Query(default=None),
         custom_object_ids: Optional[str] = Query(default=None),
@@ -2671,7 +2697,7 @@ def create_app(
             time_from=time_from or None,
             time_to=time_to or None,
             location=location or None,
-            camera=camera or None,
+            cameras=_cams(camera),
             objects=[o.strip() for o in (objects or "").split(",") if o.strip()],
             person_ids=[int(x) for x in (person_ids or "").split(",") if x.strip().isdigit()],
             custom_object_ids=[int(x) for x in (custom_object_ids or "").split(",") if x.strip().isdigit()],

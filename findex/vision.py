@@ -580,6 +580,7 @@ def _iter_pyav_1fps(
     fps: float,
 ) -> Iterator[Tuple[float, Image.Image]]:
     import av  # type: ignore
+    from findex.metadata import _rotation_from_pyav_frame, apply_video_rotation
 
     step = 1.0 / max(0.01, float(fps))
     next_ts = 0.0
@@ -588,13 +589,26 @@ def _iter_pyav_1fps(
             return
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
+        st_meta = {str(k).lower(): str(v) for k, v in (stream.metadata or {}).items()}
+        rotation = 0
+        if "rotate" in st_meta:
+            try:
+                rotation = int(st_meta["rotate"])
+            except Exception:
+                rotation = 0
+        rot_checked = rotation != 0
         for frame in container.decode(stream):
+            if not rot_checked:
+                rotation = _rotation_from_pyav_frame(frame)
+                rot_checked = True
             if frame.time is None:
                 continue
             t = float(frame.time)
             if t + 1e-3 < next_ts:
                 continue
             img = frame.to_image().convert("RGB")
+            if rotation:
+                img = apply_video_rotation(img, rotation)
             if max(img.size) > max_side:
                 img.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
             yield round(next_ts, 3), img

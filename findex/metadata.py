@@ -514,6 +514,48 @@ def _parse_iso6709_location(loc_str: str) -> Tuple[Optional[float], Optional[flo
     return None, None
 
 
+def _rotation_from_pyav_frame(frame: Any) -> int:
+    """Přečte úhel rotace (ve stupních) z DISPLAYMATRIX side data dekódovaného snímku PyAV."""
+    side_data = getattr(frame, "side_data", None)
+    if not side_data:
+        return 0
+    items = side_data.items() if hasattr(side_data, "items") else [(getattr(sd, "type", None), sd) for sd in side_data]
+    for key, sd in items:
+        key_name = getattr(key, "name", str(key or "")).upper()
+        if "DISPLAYMATRIX" not in key_name:
+            continue
+        try:
+            raw = bytes(sd)
+            if len(raw) >= 36:
+                vals = struct.unpack("<9i", raw[:36])
+                a = vals[0] / 65536.0
+                b = vals[1] / 65536.0
+                if a != 0.0 or b != 0.0:
+                    return int(round(-math.degrees(math.atan2(b, a))))
+        except Exception:
+            pass
+    return 0
+
+
+def _parse_ffmpeg_rotation(stderr: str) -> int:
+    """Vyčte úhel rotace z výstupu `ffmpeg -i` (Display Matrix nebo starší tag rotate)."""
+    if not stderr:
+        return 0
+    m = re.search(r"display\s*matrix:\s*rotation\s+of\s+(-?\d+(?:\.\d+)?)\s+degrees", stderr, re.IGNORECASE)
+    if m:
+        try:
+            return int(round(float(m.group(1))))
+        except Exception:
+            pass
+    m2 = re.search(r"^\s*rotate\s*:\s*(-?\d+)", stderr, re.IGNORECASE | re.MULTILINE)
+    if m2:
+        try:
+            return int(m2.group(1))
+        except Exception:
+            pass
+    return 0
+
+
 def extract_video_metadata(
     abs_path: Path | str,
     filename: str,
@@ -646,6 +688,14 @@ def extract_video_metadata(
                             rotation = int(st_meta["rotate"])
                         except Exception:
                             pass
+                    if rotation == 0:
+                        # Moderní telefony ukládají rotaci do DISPLAYMATRIX side data (ne do tagu rotate)
+                        try:
+                            for first_frame in container.decode(vs):
+                                rotation = _rotation_from_pyav_frame(first_frame)
+                                break
+                        except Exception:
+                            pass
                 if container.streams.audio:
                     exif_summary["audio_codec"] = str(container.streams.audio[0].codec_context.name or "")
                 probed = True
@@ -676,10 +726,11 @@ def extract_video_metadata(
                 m_fps = re.search(r"(\d+(?:\.\d+)?)\s*fps", stderr)
                 if m_fps:
                     fps = round(float(m_fps.group(1)), 3)
+                rotation = _parse_ffmpeg_rotation(stderr)
             except Exception:
                 pass
 
-    if abs(rotation) in (90, 270) and width and height:
+    if abs(rotation) % 180 == 90 and width and height:
         width, height = height, width
 
     if not taken_at:
@@ -786,12 +837,25 @@ def _to_rgb(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
+def apply_video_rotation(img: Image.Image, rotation: int) -> Image.Image:
+    """Otočí dekódovaný snímek videa podle úhlu z Display Matrix / rotate tagu (stupně proti směru hodin)."""
+    norm = int(round(rotation)) % 360
+    if norm == 270:  # -90° = otočit o 90° po směru hodin
+        return img.transpose(Image.Transpose.ROTATE_270)
+    if norm == 90:   # +90° = otočit o 90° proti směru hodin
+        return img.transpose(Image.Transpose.ROTATE_90)
+    if norm == 180:
+        return img.transpose(Image.Transpose.ROTATE_180)
+    return img
+
+
 def save_webp_thumbnail(
     img: Image.Image,
     thumbs_dir: Path,
     key_seed: str,
     max_size: int = 360,
     quality: int = 75,
+    overwrite: bool = False,
 ) -> str:
     """
     Uloží offline WebP náhled (max ``max_size`` px delší strana) do sharded podsložky na SSD
@@ -801,7 +865,7 @@ def save_webp_thumbnail(
     sub = digest[:2]
     rel = f"{sub}/{digest}.webp"
     dest = thumbs_dir / sub / f"{digest}.webp"
-    if dest.is_file() and dest.stat().st_size > 0:
+    if not overwrite and dest.is_file() and dest.stat().st_size > 0:
         return rel
     dest.parent.mkdir(parents=True, exist_ok=True)
 
@@ -809,6 +873,239 @@ def save_webp_thumbnail(
     thumb.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     thumb.save(dest, format="WEBP", quality=quality, method=2)
     return rel
+
+
+def _probe_video_display_dims(abs_path: Path) -> Tuple[Optional[int], Optional[int], int]:
+    """Rychle zjistí skutečné zobrazované rozlišení videa (šířka, výška, rotace) včetně Display Matrix."""
+    width: Optional[int] = None
+    height: Optional[int] = None
+    rotation = 0
+
+    ffprobe_exe = find_ffprobe_executable()
+    if ffprobe_exe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_exe, "-v", "quiet", "-print_format", "json",
+                    "-select_streams", "v:0", "-show_streams", str(abs_path),
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=CREATE_NO_WINDOW, timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                streams = (json.loads(proc.stdout) or {}).get("streams") or []
+                if streams:
+                    st = streams[0]
+                    width = int(st.get("width") or 0) or None
+                    height = int(st.get("height") or 0) or None
+                    st_tags = {str(k).lower(): str(v) for k, v in (st.get("tags") or {}).items()}
+                    if "rotate" in st_tags:
+                        try:
+                            rotation = int(st_tags["rotate"])
+                        except Exception:
+                            pass
+                    for side in st.get("side_data_list") or []:
+                        if "rotation" in side:
+                            try:
+                                rotation = int(round(float(side["rotation"])))
+                            except Exception:
+                                pass
+        except Exception:
+            width = height = None
+
+    if width is None or height is None:
+        try:
+            import av  # type: ignore
+
+            with av.open(str(abs_path)) as container:
+                if container.streams.video:
+                    vs = container.streams.video[0]
+                    width = int(vs.codec_context.width or 0) or None
+                    height = int(vs.codec_context.height or 0) or None
+                    st_meta = {str(k).lower(): str(v) for k, v in (vs.metadata or {}).items()}
+                    if "rotate" in st_meta:
+                        try:
+                            rotation = int(st_meta["rotate"])
+                        except Exception:
+                            pass
+                    if rotation == 0:
+                        for first_frame in container.decode(vs):
+                            rotation = _rotation_from_pyav_frame(first_frame)
+                            break
+        except Exception:
+            width = height = None
+
+    if width is None or height is None:
+        ffmpeg_exe = find_ffmpeg_executable()
+        if ffmpeg_exe:
+            try:
+                proc = subprocess.run(
+                    [ffmpeg_exe, "-hide_banner", "-i", str(abs_path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    creationflags=CREATE_NO_WINDOW, timeout=10,
+                )
+                stderr = proc.stderr or ""
+                m_res = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})", stderr)
+                if m_res:
+                    width, height = int(m_res.group(1)), int(m_res.group(2))
+                rotation = _parse_ffmpeg_rotation(stderr)
+            except Exception:
+                pass
+
+    if abs(rotation) % 180 == 90 and width and height:
+        width, height = height, width
+    return width, height, rotation
+
+
+def _extract_video_frame_for_thumb(
+    abs_path: Path, timestamp_sec: float, rotation: int, ffmpeg_exe: Optional[str]
+) -> Optional[Image.Image]:
+    """Vytáhne jeden správně otočený snímek z videa pro regeneraci náhledu."""
+    t = max(0.0, float(timestamp_sec))
+    if ffmpeg_exe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-nostdin",
+                    "-ss", f"{t:.3f}", "-i", str(abs_path),
+                    "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "-",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW, timeout=20,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                with Image.open(io.BytesIO(proc.stdout)) as im:
+                    return im.convert("RGB")
+        except Exception:
+            pass
+    try:
+        import av  # type: ignore
+
+        with av.open(str(abs_path)) as container:
+            if not container.streams.video:
+                return None
+            vs = container.streams.video[0]
+            if t > 0:
+                try:
+                    container.seek(int(t * av.time_base), any_frame=False, backward=True)
+                except Exception:
+                    pass
+            for frame in container.decode(vs):
+                img = frame.to_image().convert("RGB")
+                rot = rotation or _rotation_from_pyav_frame(frame)
+                return apply_video_rotation(img, rot)
+    except Exception:
+        pass
+    return None
+
+
+def _thumb_is_landscape(path: Path) -> bool:
+    """Vrátí True, pokud existující WebP náhled má šířku větší než výšku."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    try:
+        with Image.open(path) as im:
+            w, h = im.size
+            return w > h
+    except Exception:
+        return False
+
+
+def repair_portrait_video_thumbnails(db: Any, config: Any) -> Dict[str, int]:
+    """
+    Opraví dříve zaindexovaná videa na výšku, u kterých chyběla detekce Display Matrix rotace
+    (v DB měly prohozené width/height a na SSD roztažený širokoúhlý WebP náhled).
+    """
+    from findex.config import resolve_media_abs_path
+
+    conn = db._get_conn()
+    rows = conn.execute(
+        """
+        SELECT id, source_id, rel_path, width, height, duration_sec, thumb_rel_path
+        FROM media_files
+        WHERE media_type = 'video' AND status = 'ok'
+        """
+    ).fetchall()
+
+    checked = 0
+    repaired = 0
+    offline = 0
+    ffmpeg_exe = find_ffmpeg_executable()
+    max_size = int(getattr(config, "thumb_max_size", 360) or 360)
+    quality = int(getattr(config, "thumb_quality", 75) or 75)
+    thumbs_dir = Path(config.thumbs_dir)
+
+    for r in rows:
+        abs_path = resolve_media_abs_path(config, str(r["rel_path"]), r["source_id"])
+        if not abs_path or not abs_path.is_file():
+            offline += 1
+            continue
+        checked += 1
+        db_w = int(r["width"] or 0)
+        db_h = int(r["height"] or 0)
+        cover_rel = r["thumb_rel_path"]
+        cover_path = (thumbs_dir / cover_rel) if cover_rel else None
+        # Rychlý filtr: pokud DB už má portrét a náhled je portrét, není třeba otevírat video
+        if db_h > db_w and (cover_path is None or not _thumb_is_landscape(cover_path)):
+            continue
+
+        true_w, true_h, rot = _probe_video_display_dims(abs_path)
+        if not true_w or not true_h or true_h <= true_w:
+            continue
+
+        need_db_fix = (db_w != true_w or db_h != true_h)
+        need_cover_fix = bool(cover_path and _thumb_is_landscape(cover_path))
+        frames = conn.execute(
+            "SELECT timestamp_sec, thumb_rel_path FROM video_frames WHERE media_id = ? AND thumb_rel_path IS NOT NULL",
+            (int(r["id"]),),
+        ).fetchall()
+
+        # Mapovat každé unikátní thumb_rel_path -> čas snímku
+        thumb_ts: Dict[str, float] = {}
+        for fr in frames:
+            t_rel = str(fr["thumb_rel_path"])
+            if t_rel not in thumb_ts:
+                thumb_ts[t_rel] = float(fr["timestamp_sec"] or 0.0)
+
+        targets: List[Tuple[str, float]] = []
+        seen_rel = set()
+        if cover_rel and need_cover_fix:
+            dur = float(r["duration_sec"] or 0.0)
+            ts = thumb_ts.get(str(cover_rel), min(1.0, dur / 2.0) if dur > 0 else 0.0)
+            targets.append((str(cover_rel), ts))
+            seen_rel.add(str(cover_rel))
+        for t_rel, ts in thumb_ts.items():
+            if t_rel in seen_rel:
+                continue
+            if _thumb_is_landscape(thumbs_dir / t_rel):
+                targets.append((t_rel, ts))
+                seen_rel.add(t_rel)
+
+        if not need_db_fix and not targets:
+            continue
+
+        if need_db_fix:
+            with db._write_lock:
+                conn.execute(
+                    "UPDATE media_files SET width = ?, height = ? WHERE id = ?",
+                    (int(true_w), int(true_h), int(r["id"])),
+                )
+                conn.commit()
+
+        for t_rel, ts in targets:
+            im = _extract_video_frame_for_thumb(abs_path, ts, rot, ffmpeg_exe)
+            if im is None:
+                continue
+            dest = thumbs_dir / t_rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            thumb = _to_rgb(im).copy()
+            thumb.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+            thumb.save(dest, format="WEBP", quality=quality, method=2)
+
+        repaired += 1
+
+    return {"checked": checked, "repaired": repaired, "offline": offline}
+
 
 
 class OcrEngine:

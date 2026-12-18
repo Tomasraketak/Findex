@@ -54,6 +54,7 @@
     <symbol id="i-split" viewBox="0 0 20 20"><rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="M7.5 4v12M12.5 4v12"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 20 20"><path d="M3 6h14M3 10h14M3 14h14"/><circle cx="7" cy="6" r="1.8"/><circle cx="13" cy="10" r="1.8"/><circle cx="8" cy="14" r="1.8"/></symbol>
     <symbol id="i-spark" viewBox="0 0 20 20"><path d="M10 2.5l1.8 4.7 4.7 1.8-4.7 1.8L10 15.5l-1.8-4.7L3.5 9l4.7-1.8z"/></symbol>
+    <symbol id="i-bw" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><path d="M10 3a7 7 0 010 14z" fill="currentColor" stroke="none"/></symbol>
   </svg>
   <!-- Horní lišta -->
   <header class="topbar">
@@ -260,10 +261,13 @@
         </div>
 
         <div class="filter-group">
-          <label class="filter-label" for="filter-camera">Zařízení / Fotoaparát</label>
-          <select id="filter-camera" class="select-sm">
-            <option value="">Všechna zařízení</option>
-          </select>
+          <div class="filter-label-row">
+            <label class="filter-label">Zařízení / Fotoaparát</label>
+            <span class="muted-xs">lze zaklikávat</span>
+          </div>
+          <div class="camera-list" id="filter-cameras" role="group" aria-label="Zařízení a fotoaparáty">
+            <div class="muted-xs">Zatím žádná zařízení</div>
+          </div>
         </div>
 
         <div class="filter-group hidden" id="filter-sources-group">
@@ -1187,6 +1191,9 @@
         </button>
         <button type="button" class="lb-tool-btn hidden" id="lb-faces-btn" aria-pressed="false" title="Ukázat rámečky obličejů a jména osob na obrázku (F)">
           <svg class="icon"><use href="#i-user"/></svg><span>Ukázat obličeje</span>
+        </button>
+        <button type="button" class="lb-tool-btn" id="lb-bw-btn" aria-pressed="false" title="Náhled v černobílé (B)">
+          <svg class="icon"><use href="#i-bw"/></svg><span>Černobíle</span>
         </button>
         <span class="lb-edit-tools" id="lb-edit-tools">
           <span class="lb-io hidden" id="lb-io">

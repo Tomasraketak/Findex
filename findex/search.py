@@ -52,7 +52,8 @@ class SearchQuery:
     time_from: Optional[str] = None  # "HH:MM" (denní doba od)
     time_to: Optional[str] = None    # "HH:MM" (denní doba do; při time_from > time_to přes půlnoc)
     location: Optional[str] = None
-    camera: Optional[str] = None     # název zařízení / fotoaparátu nebo "__unknown__"
+    camera: Optional[str] = None     # název zařízení / fotoaparátu nebo "__unknown__" (zpětná kompatibilita)
+    cameras: List[str] = field(default_factory=list)  # vybraná zařízení / fotoaparáty (OR)
     objects: List[str] = field(default_factory=list)
     person_ids: List[int] = field(default_factory=list)
     custom_object_ids: List[int] = field(default_factory=list)
@@ -313,13 +314,24 @@ class SearchEngine:
                 clauses.append("(LOWER(COALESCE(m.city, '')) LIKE LOWER(?) OR LOWER(COALESCE(m.country, '')) LIKE LOWER(?))")
                 params.extend([f"%{loc}%", f"%{loc}%"])
 
-        if sq.camera:
-            cam = sq.camera.strip()
-            if cam == "__unknown__":
-                clauses.append("COALESCE(m.camera_model, '') = ''")
-            else:
-                clauses.append("LOWER(COALESCE(m.camera_model, '')) = LOWER(?)")
-                params.append(cam)
+        cam_list: List[str] = []
+        if sq.camera and sq.camera.strip():
+            cam_list.append(sq.camera.strip())
+        for c in sq.cameras or []:
+            c_clean = str(c).strip()
+            if c_clean and c_clean not in cam_list:
+                cam_list.append(c_clean)
+        if cam_list:
+            want_unknown = "__unknown__" in cam_list
+            named = [c for c in cam_list if c != "__unknown__"]
+            sub_clauses: List[str] = []
+            if want_unknown:
+                sub_clauses.append("COALESCE(m.camera_model, '') = ''")
+            if named:
+                ph = ",".join("?" for _ in named)
+                sub_clauses.append(f"LOWER(COALESCE(m.camera_model, '')) IN ({ph})")
+                params.extend([c.lower() for c in named])
+            clauses.append(f"({' OR '.join(sub_clauses)})" if len(sub_clauses) > 1 else sub_clauses[0])
 
         # Délka / snímková frekvence se týkají jen videí
         if sq.min_duration is not None or sq.max_duration is not None or sq.min_fps:
@@ -594,6 +606,7 @@ class SearchEngine:
             or sq.time_to
             or sq.location
             or sq.camera
+            or sq.cameras
             or sq.objects
             or sq.person_ids
             or sq.custom_object_ids

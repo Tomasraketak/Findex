@@ -18,7 +18,7 @@
       time_from: "",
       time_to: "",
       location: "",
-      camera: "",
+      cameras: [],
       folder: "",
       objects: [],
       person_ids: [],
@@ -57,6 +57,7 @@
     },
     lightboxIndex: -1,
     lightboxDetail: null,
+    lightboxBw: false,
   };
 
   // --- Pomocné funkce ---
@@ -430,28 +431,7 @@
     }
     locSel.value = prevLoc;
 
-    // Zařízení / Fotoaparát
-    const camSel = $("#filter-camera");
-    if (camSel) {
-      const prevCam = state.search.camera;
-      camSel.innerHTML = '<option value="">Všechna zařízení</option>';
-      const cams = state.facets.cameras || [];
-      for (const cam of cams) {
-        const opt = document.createElement("option");
-        opt.value = cam.camera;
-        opt.textContent = `${cam.camera} (${cam.count.toLocaleString("cs-CZ")})`;
-        camSel.appendChild(opt);
-      }
-      const unkCnt = Number(state.facets.unknown_camera_count || 0);
-      if (unkCnt > 0 && cams.length > 0) {
-        const opt = document.createElement("option");
-        opt.value = "__unknown__";
-        opt.textContent = `Bez údaje o zařízení (${unkCnt.toLocaleString("cs-CZ")})`;
-        camSel.appendChild(opt);
-      }
-      camSel.value = prevCam;
-    }
-
+    renderSidebarCameras();
     renderSidebarSources();
 
     // Složky
@@ -667,11 +647,11 @@
         runSearch(true);
       });
     }
-    if (state.search.camera) {
-      const camLabel = state.search.camera === "__unknown__" ? "Bez údaje o zařízení" : state.search.camera;
+    for (const cam of state.search.cameras) {
+      const camLabel = cam === "__unknown__" ? "Bez údaje o zařízení" : cam;
       addChip(`Zařízení: ${camLabel}`, () => {
-        state.search.camera = "";
-        $("#filter-camera").value = "";
+        state.search.cameras = state.search.cameras.filter((x) => x !== cam);
+        renderSidebarCameras();
         runSearch(true);
       });
     }
@@ -738,7 +718,7 @@
     if (state.search.time_from) params.set("time_from", state.search.time_from);
     if (state.search.time_to) params.set("time_to", state.search.time_to);
     if (state.search.location) params.set("location", state.search.location);
-    if (state.search.camera) params.set("camera", state.search.camera);
+    for (const cam of state.search.cameras) params.append("camera", cam);
     if (state.search.folder) params.set("folder", state.search.folder);
     if (state.search.objects.length) params.set("objects", state.search.objects.join(","));
     if (state.search.person_ids.length) params.set("person_ids", state.search.person_ids.join(","));
@@ -843,6 +823,7 @@
       if (sim.t != null) sp.set("t", String(sim.t));
       sp.set("media_type", state.search.media_type);
       if (state.search.source_ids.length) sp.set("source_ids", state.search.source_ids.join(","));
+      for (const cam of state.search.cameras) sp.append("camera", cam);
       appendVideoFilterParams(sp);
       sp.delete("min_duration");
       sp.delete("max_duration");
@@ -2639,8 +2620,20 @@
 
   }
 
+  function setLightboxBw(on) {
+    state.lightboxBw = Boolean(on);
+    const stage = $("#lb-stage");
+    if (stage) stage.classList.toggle("lb-bw", state.lightboxBw);
+    const btn = $("#lb-bw-btn");
+    if (btn) {
+      btn.classList.toggle("active", state.lightboxBw);
+      btn.setAttribute("aria-pressed", state.lightboxBw ? "true" : "false");
+    }
+  }
+
   function closeLightbox() {
     teardownAnnotations();
+    setLightboxBw(false);
     const vp = $("#lb-video-player");
     if (vp) vp.pause();
     $("#lightbox-modal").classList.add("hidden");
@@ -2664,9 +2657,8 @@
   }
 
   function filterByCamera(camera) {
-    state.search.camera = camera;
-    const sel = $("#filter-camera");
-    if (sel) sel.value = camera;
+    state.search.cameras = camera ? [camera] : [];
+    renderSidebarCameras();
     switchTab("gallery");
     runSearch(true);
   }
@@ -3752,6 +3744,10 @@
     if (facesBtn) {
       facesBtn.addEventListener("click", () => setShowFaces(!mark.showFaces));
     }
+    const bwBtn = $("#lb-bw-btn");
+    if (bwBtn) {
+      bwBtn.addEventListener("click", () => setLightboxBw(!state.lightboxBw));
+    }
     $("#co-back").addEventListener("click", closeCoDetail);
     $("#co-show-gallery").addEventListener("click", () => co.current && filterByCustomObject(co.current.id));
     $("#co-rename").addEventListener("click", renameCoCurrent);
@@ -3844,6 +3840,9 @@
         } else if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey && mark.detail && (mark.detail.face_boxes || []).length) {
           e.preventDefault();
           setShowFaces(!mark.showFaces);
+        } else if ((e.key === "b" || e.key === "B") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          setLightboxBw(!state.lightboxBw);
         } else if (!e.ctrlKey && !e.metaKey && !e.altKey && !mark.active && lbClip.detail) {
           const k = e.key.toLowerCase();
           if (k === "i" && lbClip.isVideo) { e.preventDefault(); markLbPoint("in"); }
@@ -4858,6 +4857,50 @@
         showToast(e.message, "err");
       }
     });
+  }
+
+  function renderSidebarCameras() {
+    const wrap = $("#filter-cameras");
+    if (!wrap) return;
+    const cams = (state.facets && state.facets.cameras) || [];
+    const unkCnt = Number((state.facets && state.facets.unknown_camera_count) || 0);
+    wrap.innerHTML = "";
+    if (!cams.length && !unkCnt) {
+      wrap.innerHTML = '<div class="muted-xs">Zatím žádná zařízení</div>';
+      return;
+    }
+
+    const selected = state.search.cameras || [];
+    const totalCount = cams.reduce((acc, c) => acc + Number(c.count || 0), 0) + unkCnt;
+
+    const addItem = (value, label, count, active) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `camera-item${active ? " active" : ""}`;
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+      btn.title = label;
+      btn.innerHTML = `<span class="camera-check" aria-hidden="true">${icon("check")}</span><span class="camera-name">${escHtml(label)}</span><span class="chip-count">${Number(count || 0).toLocaleString("cs-CZ")}</span>`;
+      btn.onclick = () => {
+        if (value === "") {
+          if (!state.search.cameras.length) return;
+          state.search.cameras = [];
+        } else {
+          const cur = state.search.cameras;
+          state.search.cameras = cur.includes(value) ? cur.filter((x) => x !== value) : [...cur, value];
+        }
+        renderSidebarCameras();
+        runSearch(true);
+      };
+      wrap.appendChild(btn);
+    };
+
+    addItem("", "Všechna zařízení", totalCount, selected.length === 0);
+    for (const cam of cams) {
+      addItem(cam.camera, cam.camera, cam.count, selected.includes(cam.camera));
+    }
+    if (unkCnt > 0 && cams.length > 0) {
+      addItem("__unknown__", "Bez údaje o zařízení", unkCnt, selected.includes("__unknown__"));
+    }
   }
 
   function renderSidebarSources() {
@@ -6344,7 +6387,7 @@
     const q = state.search;
     return Boolean(
       q.q || q.media_type !== "all" || q.date_from || q.date_to || q.time_from || q.time_to || q.location ||
-        q.camera || q.folder || q.objects.length || q.person_ids.length || q.custom_object_ids.length || q.source_ids.length ||
+        q.cameras.length || q.folder || q.objects.length || q.person_ids.length || q.custom_object_ids.length || q.source_ids.length ||
         q.similar || Object.values(q.vf).some(Boolean)
     );
   }
@@ -8662,13 +8705,6 @@
       state.search.location = e.target.value;
       runSearch(true);
     });
-    const camSel = $("#filter-camera");
-    if (camSel) {
-      camSel.addEventListener("change", (e) => {
-        state.search.camera = e.target.value;
-        runSearch(true);
-      });
-    }
     $("#filter-folder").addEventListener("change", (e) => {
       state.search.folder = e.target.value;
       runSearch(true);
@@ -8727,7 +8763,7 @@
       state.search.time_from = "";
       state.search.time_to = "";
       state.search.location = "";
-      state.search.camera = "";
+      state.search.cameras = [];
       state.search.folder = "";
       state.search.objects = [];
       state.search.person_ids = [];
@@ -8754,11 +8790,12 @@
       $("#filter-time-from").value = "";
       $("#filter-time-to").value = "";
       $("#filter-location").value = "";
-      if ($("#filter-camera")) $("#filter-camera").value = "";
       $("#filter-folder").value = "";
       syncTimePresetChips();
       $$("#media-type-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.type === "all"));
       $$("#search-mode-toggle .mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === "all"));
+      renderSidebarCameras();
+      renderSidebarSources();
       renderSidebarPersons();
       renderSidebarCustomObjects();
       renderSidebarObjects();
@@ -9553,7 +9590,7 @@
     return {
       q: s.q, mode: s.mode !== "all" ? s.mode : "", media_type: s.media_type !== "all" ? s.media_type : "",
       date_from: s.date_from, date_to: s.date_to, time_from: s.time_from, time_to: s.time_to,
-      location: s.location, camera: s.camera, folder: s.folder, objects: s.objects, person_ids: s.person_ids,
+      location: s.location, cameras: s.cameras, folder: s.folder, objects: s.objects, person_ids: s.person_ids,
       custom_object_ids: s.custom_object_ids, source_ids: s.source_ids, view: s.view !== "files" ? s.view : "",
       vf: Object.values(s.vf).some(Boolean) ? s.vf : null, usable_only: s.usable_only, sound: s.sound,
       shot_type: s.shot_type, event_id: s.event_id, collection_id: s.collection_id, sort: s.sort !== "relevance" ? s.sort : "",
@@ -9568,6 +9605,8 @@
     if (p.sound) bits.push(`zvuk: ${p.sound}`);
     if (p.shot_type) bits.push(p.shot_type);
     if (p.location) bits.push(p.location);
+    const savedCams = Array.isArray(p.cameras) ? p.cameras : (p.camera ? [p.camera] : []);
+    if (savedCams.length) bits.push(savedCams.map((c) => (c === "__unknown__" ? "bez zařízení" : c)).join(", "));
     if (p.date_from || p.date_to) bits.push(`${p.date_from || "…"} – ${p.date_to || "…"}`);
     if ((p.person_ids || []).length) bits.push(plural(p.person_ids.length, "osoba", "osoby", "osob"));
     if ((p.objects || []).length) bits.push(p.objects.join(", "));
@@ -9590,10 +9629,11 @@
   function applySavedSearch(x) {
     const p = x.params || {};
     const s = state.search;
+    const savedCams = Array.isArray(p.cameras) ? p.cameras : (p.camera ? [p.camera] : []);
     Object.assign(s, {
       q: p.q || "", mode: p.mode || "all", media_type: p.media_type || "all",
       date_from: p.date_from || "", date_to: p.date_to || "", time_from: p.time_from || "", time_to: p.time_to || "",
-      location: p.location || "", camera: p.camera || "", folder: p.folder || "", objects: p.objects || [],
+      location: p.location || "", cameras: savedCams, folder: p.folder || "", objects: p.objects || [],
       person_ids: p.person_ids || [], custom_object_ids: p.custom_object_ids || [], source_ids: p.source_ids || [],
       view: p.view || "files", vf: p.vf || { duration: "", orientation: "", resolution: "", fps: "" },
       usable_only: Boolean(p.usable_only), sound: p.sound || "", shot_type: p.shot_type || "",
@@ -9607,7 +9647,7 @@
     $("#filter-time-from").value = s.time_from;
     $("#filter-time-to").value = s.time_to;
     $("#filter-location").value = s.location;
-    if ($("#filter-camera")) $("#filter-camera").value = s.camera;
+    renderSidebarCameras();
     $("#filter-folder").value = s.folder;
     $("#sort-select").value = s.sort;
     $("#vf-duration").value = s.vf.duration || "";
