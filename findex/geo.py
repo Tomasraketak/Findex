@@ -4,8 +4,12 @@ Poloha fotek a videí — dohledání a odhad tam, kde soubor sám GPS nemá.
 Fotoaparáty bez GPS, drony, akční kamery a stažené kopie fotek polohu často nemají. Findex ji
 zkouší zjistit postupně (od nejspolehlivějšího):
 
-1. **Ze souboru a souborů vedle něj** (``probe``): XMP sidecar (Lightroom, darktable…), JSON z
+1. **Ze souboru a souborů vedle něj** (``probe``): hlavička souboru (EXIF i XMP, tolerantně —
+   ``gps_reader``), XMP sidecar (Lightroom, darktable…), JSON z
    Google Fotek (Takeout), DJI ``.SRT`` titulky, Sony ``M01.XML``, telemetrie GoPro (GPMF).
+   Když je v archivu táž fotka vícekrát (WhatsApp, upravená verze, starší kopie), převezme kopie
+   bez polohy polohu od té, která ji má (``copy``). Z připojeného telefonu ji umí doplnit
+   ``phone_geo`` (``phone``).
 2. **Z importované trasy** (``geo_tracks``): GPX ze Stravy/Garminu, historie polohy Google
    (staré Records.json i Semantic Location History, nový Timeline.json z Androidu i iPhonu), KML.
 3. **Z ostatních fotek a videí se stejným časem** (``infer``): když telefon s GPS fotil ve
@@ -44,7 +48,9 @@ import numpy as np
 from findex.config import FindexConfig, resolve_media_abs_path
 from findex.db import FindexDB, utc_now_iso
 from findex.env_check import CREATE_NO_WINDOW, find_ffmpeg_executable, find_ffprobe_executable
+from findex.gps_reader import hash_distance, image_file_hash, read_photo_gps
 from findex.metadata import (
+    gps_from_video_tags,
     local_tz_offset_min,
     reverse_geocode_offline,
     valid_gps,
@@ -55,20 +61,24 @@ logger = logging.getLogger(__name__)
 
 # Zdroje polohy: ze souboru (nikdy se nepřepisují) / odvozené (přepočítávají se)
 FILE_SOURCES = ("exif", "sidecar", "gopro")
-ANCHOR_SOURCES = FILE_SOURCES + ("manual",)
-DERIVED_SOURCES = ("track", "nearby", "area")
+# „phone“ = přečteno z originálu v telefonu; na rozdíl od polohy ze souboru jde ručně opravit
+ANCHOR_SOURCES = FILE_SOURCES + ("phone", "manual")
+DERIVED_SOURCES = ("copy", "track", "nearby", "area")
+_NOT_ANCHOR_SQL = "COALESCE(gps_source, '') NOT IN (" + ", ".join(f"'{s}'" for s in ANCHOR_SOURCES) + ")"
 
 SOURCE_LABELS = {
     "exif": "ze souboru (GPS)",
     "sidecar": "z doprovodného souboru",
     "gopro": "z telemetrie kamery",
+    "phone": "z originálu v telefonu",
+    "copy": "z jiné kopie téže fotky",
     "manual": "zadáno ručně",
     "track": "podle importované trasy",
     "nearby": "podle fotek ze stejné doby",
     "area": "přibližně podle okolních fotek",
 }
 
-PROBE_VERSION = 1
+PROBE_VERSION = 2  # 2 = čte se znovu i hlavička fotky a všechny značky videa
 
 # Odhad podle okolních záběrů
 NEARBY_MAX_GAP_SEC = 30 * 60      # soused s GPS nejvýš 30 min od záběru
@@ -264,6 +274,37 @@ def _read_text(path: Path, limit: int = 4 * 1024 * 1024) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
+_COPY_NO_RE = re.compile(r"\((\d+)\)$")
+_EDITED_RE = re.compile(r"-(?:edited|upraveno|upravené|bearbeitet|modifié|editado)$")
+
+
+def _takeout_matches(low_name: str, low_json: str) -> bool:
+    """
+    Patří JSON z Google Takeoutu k souboru? Google názvy mění: zkracuje je na 46 znaků, číslo kopie
+    přesouvá za příponu (``IMG_1(1).jpg`` ↔ ``IMG_1.jpg(1).json``) a upravené verzi JSON nedá.
+    """
+    base = low_json[:-5]
+    if base == low_name or base.startswith(low_name + "."):
+        return True
+    stem, ext = os.path.splitext(low_name)
+
+    def split_no(text: str) -> Tuple[str, str]:
+        m = _COPY_NO_RE.search(text)
+        return (text[: m.start()], m.group(1)) if m else (text, "")
+
+    stem, n_photo = split_no(stem)
+    stem = _EDITED_RE.sub("", stem)
+    if not n_photo:
+        stem, n_photo = split_no(stem)
+    base, n_json = split_no(base)
+    if n_photo != n_json or not stem:
+        return False
+    core = stem + ext
+    if base in (core, stem) or (base.startswith(core + ".") and "supplemental-metadata".startswith(base[len(core) + 1:])):
+        return True
+    return len(base) >= 40 and f"{core}.supplemental-metadata".startswith(base)
+
+
 def sidecar_candidates(filename: str, siblings: Iterable[str]) -> List[Tuple[str, str]]:
     """Soubory vedle fotky/videa, které můžou nést polohu: [(název, druh)]."""
     stem, _ext = os.path.splitext(filename)
@@ -276,8 +317,7 @@ def sidecar_candidates(filename: str, siblings: Iterable[str]) -> List[Tuple[str
             continue
         if ls in (f"{low_name}.xmp", f"{low_stem}.xmp"):
             out.append((sib, "xmp"))
-        elif ls.endswith(".json") and (ls.startswith(low_name + ".") or ls == f"{low_stem}.json"
-                                       or (len(low_name) > 40 and ls.startswith(low_name[:40]) and "supplement" in ls)):
+        elif ls.endswith(".json") and _takeout_matches(low_name, ls):
             out.append((sib, "takeout"))
         elif ls == f"{low_stem}.srt":
             out.append((sib, "srt"))
@@ -435,6 +475,30 @@ def _ffprobe(path: Path) -> Optional[Dict[str, Any]]:
     except Exception:
         logger.debug("ffprobe selhal: %s", path, exc_info=True)
     return None
+
+
+def _probe_tags(probe: Dict[str, Any]) -> Dict[str, str]:
+    tags = {str(k).lower(): str(v) for k, v in ((probe.get("format") or {}).get("tags") or {}).items()}
+    for st in probe.get("streams") or []:
+        for k, v in (st.get("tags") or {}).items():
+            tags.setdefault(str(k).lower(), str(v))
+    return tags
+
+
+def _pyav_tags(path: Path) -> Optional[Dict[str, str]]:
+    try:
+        import av  # type: ignore
+
+        with av.open(str(path)) as c:
+            return {str(k).lower(): str(v) for k, v in (c.metadata or {}).items()}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def read_video_tags(path: Path) -> Optional[Dict[str, str]]:
+    """Značky videa přes ffprobe, bez něj přes PyAV; ``None`` = video nejde otevřít."""
+    probe = _ffprobe(path)
+    return _probe_tags(probe) if probe else _pyav_tags(path)
 
 
 def gopro_gps(path: Path, probe: Dict[str, Any]) -> Tuple[Optional[float], Optional[float], Optional[float]]:
@@ -1007,18 +1071,98 @@ def _place_fields(lat: float, lon: float) -> Dict[str, Any]:
     }
 
 
+_CHAT_NAME_RE = re.compile(r"-WA\d{4}|^FB_IMG_|^received_|^signal-", re.I)
+COPY_MIN_COS = 0.90      # předvýběr podle AI vektoru, rozhoduje otisk náhledu
+COPY_MAX_HASH_DIST = 5   # z 64 bitů
+DAY_AREA_MAX_KM = 15.0
+
+
+def find_copy_locations(
+    targets: Sequence[Dict[str, Any]],
+    anchors: Sequence[Dict[str, Any]],
+    get_vectors: Callable[[Sequence[int]], np.ndarray],
+    thumbs_dir: Path,
+    progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> Dict[int, Tuple[float, float, str, Optional[float], str]]:
+    """Táž fotka v archivu podruhé (WhatsApp, zmenšená, upravená): kopie bez polohy ji převezme od originálu."""
+    out: Dict[int, Tuple[float, float, str, Optional[float], str]] = {}
+    if not targets or not anchors:
+        return out
+
+    def unit(rows: Sequence[Dict[str, Any]]) -> np.ndarray:
+        v = np.asarray(get_vectors([int(r["embedding_idx"]) for r in rows]), dtype=np.float32)
+        return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
+
+    hashes: Dict[str, Tuple[Optional[int], Optional[float]]] = {}
+
+    def thumb_hash(r: Dict[str, Any]) -> Tuple[Optional[int], Optional[float]]:
+        rel = str(r["thumb_rel_path"])
+        if rel not in hashes:
+            hashes[rel] = image_file_hash(Path(thumbs_dir) / rel)
+        return hashes[rel]
+
+    a_vec = unit(anchors)
+    for i in range(0, len(targets), 512):
+        if stop_event is not None and stop_event.is_set():
+            break
+        if progress:
+            progress({"stage": "copies", "done": i, "total": len(targets)})
+        part = targets[i : i + 512]
+        sims = unit(part) @ a_vec.T
+        k = min(3, sims.shape[1])
+        top = np.argpartition(-sims, k - 1, axis=1)[:, :k]
+        for row, t in enumerate(part):
+            for j in sorted(top[row], key=lambda x: -sims[row, x]):
+                if sims[row, j] < COPY_MIN_COS:
+                    break
+                a = anchors[int(j)]
+                (h1, r1), (h2, r2) = thumb_hash(t), thumb_hash(a)
+                dist = hash_distance(h1, h2)
+                if dist is not None and dist <= COPY_MAX_HASH_DIST and abs((r1 or 0) / (r2 or 1) - 1) <= 0.03:
+                    out[int(t["id"])] = (float(a["gps_lat"]), float(a["gps_lon"]), "copy", a["gps_accuracy_m"],
+                                         f"stejná fotka jako {a['filename']}")
+                    break
+    return out
+
+
+def _day_area(
+    targets: Sequence[Dict[str, Any]], anchors: Sequence[Dict[str, Any]]
+) -> Dict[int, Tuple[float, float, str, Optional[float], str]]:
+    """Soubor, u kterého je znám jen den: přibližná oblast, pokud se ten den fotilo na jednom místě."""
+    by_day: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+    if targets:
+        for a in anchors:
+            by_day[str(a["taken_at"])[:10]].append((float(a["gps_lat"]), float(a["gps_lon"])))
+    out: Dict[int, Tuple[float, float, str, Optional[float], str]] = {}
+    for t in targets:
+        pts = by_day.get(str(t["taken_at"])[:10]) or []
+        if len(pts) < 2:
+            continue
+        c = (float(np.median([p[0] for p in pts])), float(np.median([p[1] for p in pts])))
+        spread = max(km_between(c, p) for p in pts)
+        if spread <= DAY_AREA_MAX_KM:
+            out[int(t["id"])] = (round(c[0], 6), round(c[1], 6), "area", round(max(500.0, spread * 1000.0), 0),
+                                 f"oblast fotek s GPS z téhož dne ({len(pts)})")
+    return out
+
+
 def infer_locations(
     db: FindexDB,
     get_vectors: Optional[Callable[[Sequence[int]], np.ndarray]] = None,
     progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    thumbs_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Přepočítá odvozené polohy celého archivu. Vrací souhrn po zdrojích."""
+    """
+    Přepočítá odvozené polohy celého archivu. Vrací souhrn po zdrojích.
+    Se ``thumbs_dir`` hledá i kopie téže fotky; bez něj ponechá dřív nalezené.
+    """
     conn = db._get_conn()
     rows = conn.execute(
         """
         SELECT id, source_id, folder, filename, taken_at, taken_at_source, camera_model, gps_lat, gps_lon,
-               gps_source, gps_accuracy_m, gps_note, embedding_idx, tz_offset_min
+               gps_source, gps_accuracy_m, gps_note, embedding_idx, tz_offset_min, media_type, thumb_rel_path
         FROM media_files WHERE status = 'ok'
         """
     ).fetchall()
@@ -1027,11 +1171,16 @@ def infer_locations(
     targets: List[Dict[str, Any]] = []
     current: Dict[int, Tuple[Any, ...]] = {}
     skipped_no_time = 0
+    copy_from: List[Dict[str, Any]] = []
+    copy_to: List[Dict[str, Any]] = []
+    day_targets: List[Dict[str, Any]] = []
     for r in rows:
         d = dict(r)
         local = parse_local(d["taken_at"])
         src = d["gps_source"]
         has_file_gps = d["gps_lat"] is not None and d["gps_lon"] is not None and (src in ANCHOR_SOURCES or src is None)
+        if d["media_type"] == "photo" and d["embedding_idx"] is not None and d["thumb_rel_path"]:
+            (copy_from if has_file_gps else copy_to).append(d)
         if has_file_gps:
             if local is not None and d["taken_at_source"] != "mtime":
                 d["t"] = local_to_epoch(local)
@@ -1043,6 +1192,13 @@ def infer_locations(
             skipped_no_time += 1  # čas z data souboru (kopírování) — nedá se mu věřit
             continue
         d["t"] = local_to_epoch(local)
+        if d["taken_at_source"] == "filename" and str(d["taken_at"]).endswith("00:00:00"):
+            # V názvu je jen den. Přijaté fotky z WhatsAppu mohl vyfotit kdokoli kdekoli.
+            if not _CHAT_NAME_RE.search(str(d["filename"])):
+                day_targets.append(d)
+            else:
+                skipped_no_time += 1
+            continue
         d["utc"] = local_to_utc_epoch(local, d["tz_offset_min"])
         targets.append(d)
 
@@ -1058,13 +1214,26 @@ def infer_locations(
     track_line = _AnchorLine([_Anchor(float(p["t_utc"]), float(p["lat"]), float(p["lon"]),
                                       float(p["acc_m"] or 30.0)) for p in tp])
 
-    desired: Dict[int, Optional[Tuple[float, float, str, float, str]]] = {}
+    desired: Dict[int, Optional[Tuple[float, float, str, Optional[float], str]]] = {}
     counts: Dict[str, int] = defaultdict(int)
+    if thumbs_dir is not None and get_vectors is not None:
+        copies = find_copy_locations(copy_to, copy_from, get_vectors, thumbs_dir, progress, stop_event)
+    else:
+        copies = {m: (float(c[0]), float(c[1]), "copy", c[3], c[4]) for m, c in current.items()
+                  if c[2] == "copy" and c[0] is not None}
+    desired.update(copies)
+    counts["copy"] = len(copies)
+    for mid, est_day in _day_area(day_targets, anchors).items():
+        if mid not in desired:
+            desired[mid] = est_day
+            counts["area"] += 1
     for k, r in enumerate(targets):
         if stop_event is not None and stop_event.is_set():
             break
         if progress and k % 500 == 0:
             progress({"stage": "infer", "done": k, "total": len(targets)})
+        if int(r["id"]) in copies:
+            continue
         off, votes = offsets.get(int(r["id"]), (0.0, 0))
         t = r["t"] + off
         candidates: List[Tuple[str, Dict[str, Any]]] = []
@@ -1123,17 +1292,18 @@ def infer_locations(
     with db.transaction() as tx:
         if updates:
             tx.executemany(
-                """
+                f"""
                 UPDATE media_files SET gps_lat=?, gps_lon=?, gps_source=?, gps_accuracy_m=?, gps_note=?,
-                       city=?, admin1=?, country_code=?, country=? WHERE id=?
+                       city=?, admin1=?, country_code=?, country=? WHERE id=? AND {_NOT_ANCHOR_SQL}
                 """,
                 updates,
             )
         if clears:
             tx.executemany(
-                """
+                f"""
                 UPDATE media_files SET gps_lat=NULL, gps_lon=NULL, gps_source=NULL, gps_accuracy_m=NULL,
-                       gps_note=NULL, city=NULL, admin1=NULL, country_code=NULL, country=NULL WHERE id=?
+                       gps_note=NULL, city=NULL, admin1=NULL, country_code=NULL, country=NULL
+                WHERE id=? AND {_NOT_ANCHOR_SQL}
                 """,
                 [(m,) for m in clears],
             )
@@ -1175,18 +1345,19 @@ def probe_files(
         (PROBE_VERSION,),
     ).fetchall()
     total = len(rows)
-    found = {"sidecar": 0, "gopro": 0}
+    found = {"exif": 0, "sidecar": 0, "gopro": 0}
     time_fixed = 0
     unavailable = 0
     listing: Dict[str, Optional[List[str]]] = {}
-    done_ids: List[Tuple[int, int, float, str]] = []
+    done_ids: List[Tuple[int, int, float, str, Optional[str]]] = []
 
     def flush() -> None:
         if done_ids:
             with db.transaction() as tx:
                 tx.executemany(
-                    "INSERT INTO media_geo_probe(media_id, version, mtime, probed_at) VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(media_id) DO UPDATE SET version=excluded.version, mtime=excluded.mtime, probed_at=excluded.probed_at",
+                    "INSERT INTO media_geo_probe(media_id, version, mtime, probed_at, gps_state) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(media_id) DO UPDATE SET version=excluded.version, mtime=excluded.mtime, "
+                    "probed_at=excluded.probed_at, gps_state=excluded.gps_state",
                     done_ids,
                 )
             done_ids.clear()
@@ -1199,7 +1370,8 @@ def probe_files(
         has_file_gps = r["gps_lat"] is not None and r["gps_source"] in ANCHOR_SOURCES
         is_video = r["media_type"] == "video"
         if has_file_gps and not is_video:
-            done_ids.append((int(r["id"]), PROBE_VERSION, r["mtime"], utc_now_iso()))
+            done_ids.append((int(r["id"]), PROBE_VERSION, r["mtime"], utc_now_iso(),
+                             "found" if r["gps_source"] in FILE_SOURCES else None))
             continue
         try:
             abs_path = resolve_media_abs_path(config, str(r["rel_path"]), r["source_id"])
@@ -1209,11 +1381,22 @@ def probe_files(
             unavailable += 1  # zkusí se znovu, až bude disk / soubor k dispozici
             continue
         upd: Dict[str, Any] = {}
-        if not has_file_gps:
+        state: Optional[str] = "found" if has_file_gps else "none"
+        if not is_video:
+            got = read_photo_gps(abs_path)
+            state = got.state
+            if got.lat is not None:
+                upd.update(gps_lat=got.lat, gps_lon=got.lon, gps_source="exif", gps_accuracy_m=None, gps_note=None)
+                found["exif"] += 1
+            if got.taken_at and r["taken_at_source"] == "mtime":
+                upd.update(taken_at=got.taken_at, taken_at_source="exif")
+                time_fixed += 1
+        if not has_file_gps and "gps_lat" not in upd:
             key = str(abs_path.parent)
             if key not in listing:
                 try:
-                    listing[key] = os.listdir(abs_path.parent)
+                    listing[key] = [n for n in os.listdir(abs_path.parent)
+                                    if n.lower().endswith((".xmp", ".json", ".srt", ".xml"))]
                 except OSError:
                     listing[key] = None
             sibs = listing[key] or []
@@ -1224,11 +1407,8 @@ def probe_files(
                 found["sidecar"] += 1
         if is_video:
             probe = _ffprobe(abs_path)
-            if probe:
-                tags = {str(k2).lower(): str(v) for k2, v in ((probe.get("format") or {}).get("tags") or {}).items()}
-                for st in probe.get("streams") or []:
-                    for k2, v in (st.get("tags") or {}).items():
-                        tags.setdefault(str(k2).lower(), str(v))
+            tags = _probe_tags(probe) if probe else _pyav_tags(abs_path)
+            if tags is not None:
                 if r["taken_at_source"] == "video_meta":
                     new_t, tz = video_local_time(tags, str(r["filename"]))
                     if new_t and (new_t != r["taken_at"] or tz != r["tz_offset_min"]):
@@ -1236,11 +1416,18 @@ def probe_files(
                         if new_t != r["taken_at"]:
                             time_fixed += 1
                 if not has_file_gps and "gps_lat" not in upd:
+                    lat, lon = gps_from_video_tags(tags)
+                    if lat is not None:
+                        upd.update(gps_lat=lat, gps_lon=lon, gps_source="exif", gps_accuracy_m=None, gps_note=None)
+                        found["exif"] += 1
+                if probe and not has_file_gps and "gps_lat" not in upd:
                     lat, lon, _utc = gopro_gps(abs_path, probe)
                     if lat is not None:
                         upd.update(gps_lat=lat, gps_lon=lon, gps_source="gopro", gps_accuracy_m=None,
                                    gps_note="z GPS telemetrie kamery")
                         found["gopro"] += 1
+            else:
+                state = "error"
         if upd:
             if "gps_lat" in upd:
                 upd.update(_place_fields(upd["gps_lat"], upd["gps_lon"]))
@@ -1249,7 +1436,9 @@ def probe_files(
                 tx.execute(f"UPDATE media_files SET {cols} WHERE id = ?", (*upd.values(), int(r["id"])))
             if "gps_lat" in upd:
                 db.sync_fts_for_media_ids([int(r["id"])])
-        done_ids.append((int(r["id"]), PROBE_VERSION, r["mtime"], utc_now_iso()))
+        if upd.get("gps_lat") is not None:
+            state = "found"
+        done_ids.append((int(r["id"]), PROBE_VERSION, r["mtime"], utc_now_iso(), state))
         if len(done_ids) >= 200:
             flush()
     flush()
@@ -1333,10 +1522,62 @@ def location_totals(db: FindexDB) -> Dict[str, int]:
         "media": total,
         "with_location": total - out.get("none", 0),
         "from_file": sum(out.get(s, 0) for s in FILE_SOURCES),
+        "from_phone": out.get("phone", 0),
         "manual": out.get("manual", 0),
         "derived": sum(out.get(s, 0) for s in DERIVED_SOURCES),
         "without": out.get("none", 0),
         "by_source": out,
+    }
+
+
+# Proč soubor nemá polohu (pořadí = pořadí v přehledu)
+MISSING_REASONS = {
+    "screenshot": "Snímky obrazovky – polohu nikdy nemají",
+    "chat": "Z WhatsAppu, Messengeru apod. – aplikace polohu při odeslání maže",
+    "wiped": "Pole pro polohu je v souboru prázdné – telefon neměl signál GPS, nebo ji cestou vymazala jiná aplikace",
+    "empty": "Uložené bez souřadnic – ve fotoaparátu nejspíš bylo vypnuté ukládání polohy",
+    "none": "V souboru o poloze není nic",
+    "error": "Soubor se nepodařilo přečíst",
+    "unchecked": "Ještě nezkontrolováno (odpojený disk nebo dohledávání neproběhlo)",
+}
+_SCREENSHOT_RE = re.compile(r"screen[-_ ]?shot|screen[-_ ]?record|sn[ií]m(?:ek|ky)[-_ ]obrazovky|screenrecorder", re.I)
+
+
+def location_diagnosis(db: FindexDB) -> Dict[str, Any]:
+    """Proč část archivu nemá polohu: počty podle příčiny a podle přístroje (kolik fotek jím pořízených ji má)."""
+    reasons: Dict[str, int] = defaultdict(int)
+    cams: Dict[str, Dict[str, int]] = {}
+    for r in db._get_conn().execute(
+        """
+        SELECT m.filename, m.folder, m.camera_model, m.gps_lat, m.gps_source, p.gps_state, p.version
+        FROM media_files m LEFT JOIN media_geo_probe p ON p.media_id = m.id WHERE m.status = 'ok'
+        """
+    ):
+        exact = r["gps_lat"] is not None and (r["gps_source"] or "exif") in ANCHOR_SOURCES + ("copy",)
+        name = str(r["filename"])
+        if r["camera_model"]:
+            c = cams.setdefault(str(r["camera_model"]), {"total": 0, "exact": 0, "wiped": 0, "empty": 0, "none": 0})
+            c["total"] += 1
+            c["exact"] += int(exact)
+            if not exact and r["gps_state"] in ("wiped", "empty", "none"):
+                c[str(r["gps_state"])] += 1
+        if exact:
+            continue
+        path = f"{r['folder'] or ''}/{name}"
+        if _SCREENSHOT_RE.search(path):
+            why = "screenshot"
+        elif _CHAT_NAME_RE.search(name) or "whatsapp" in path.lower():
+            why = "chat"
+        elif r["version"] is None or int(r["version"]) < PROBE_VERSION:
+            why = "unchecked"
+        else:
+            why = str(r["gps_state"] or "none")
+            why = why if why in MISSING_REASONS else "none"
+        reasons[why] += 1
+    return {
+        "missing": sum(reasons.values()),
+        "reasons": [{"id": k, "label": v, "count": reasons[k]} for k, v in MISSING_REASONS.items() if reasons.get(k)],
+        "cameras": sorted(({"camera": k, **v} for k, v in cams.items()), key=lambda c: -(c["total"] - c["exact"]))[:12],
     }
 
 
@@ -1347,7 +1588,8 @@ def location_totals(db: FindexDB) -> Dict[str, int]:
 
 GEO_STAGE_LABELS = {
     "starting": "Připravuji…",
-    "probe": "Hledám polohu v souborech vedle fotek a v telemetrii kamer",
+    "probe": "Čtu polohu ze souborů a z dat vedle nich",
+    "copies": "Hledám kopie týchž fotek s polohou",
     "offsets": "Porovnávám hodiny fotoaparátů s telefonem",
     "infer": "Dopočítávám polohu podle času",
     "saving": "Ukládám",
@@ -1440,7 +1682,8 @@ class GeoJobManager:
                 result["probe"] = probe_files(self.db, self.config, progress=self._progress, stop_event=self._stop)
             if not self._stop.is_set():
                 result["infer"] = infer_locations(self.db, self.get_vectors, progress=self._progress,
-                                                  stop_event=self._stop)
+                                                  stop_event=self._stop,
+                                                  thumbs_dir=self.config.thumbs_dir if probe else None)
             final = "stopped" if self._stop.is_set() else "done"
             with self._lock:
                 self._state.update(stage=final, stage_label=GEO_STAGE_LABELS[final], result=result)

@@ -63,7 +63,8 @@ indexované soubory.
 | `Ctrl+Z` `Ctrl+Y` | Střih | zpět / znovu |
 
 **Když něco nefunguje:** pomalá indexace → okno **Indexovat** ukáže, zda běží grafická karta (**Opravit automaticky**).
-Neotevře se originál → disk je odpojený. Prázdná mapa → fotky nemají polohu, doplníte ji v **Indexovat → Poloha**.
+Neotevře se originál → disk je odpojený. Prázdná mapa → fotky nemají polohu, viz
+[Když fotkám chybí poloha](#-když-fotkám-chybí-poloha).
 Jiná chyba → **Export diagnostiky** v okně složek.
 
 ---
@@ -195,6 +196,27 @@ Tlačítko **Z telefonu** v horní liště (nebo *Importovat z telefonu…* v ok
   (kolik je hotovo a kolik zbývá) a tlačítko **Pokračovat v importu** obnoví stejný cíl, uspořádání i vybrané
   složky. Už zkopírované soubory se přeskočí bez přenášení (i když je vypnuté přeskakování duplicit), rozkopírovaný
   soubor se po restartu z dočasné složky uklidí a zkopíruje znovu celý.
+
+**Doplnit jen polohy**
+- Fotky už v archivu máte, ale bez polohy, a originály jsou ještě v telefonu? Po načtení telefonu se nad výběrem složek
+  ukáže **Doplnit jen polohy**. Findex najde originály podle názvu a času, přečte z nich polohu a zapíše ji do své databáze.
+  Na disk nic nekopíruje a soubory na disku ani v telefonu nemění.
+- Shodu ověřuje i podle vzhledu, takže se nespletou dvě různé fotky se stejným názvem. Videa jsou volitelná (čtou se celá).
+- Přerušené doplňování příště naváže. Ručně zadanou polohu nepřepíše.
+
+## 📍 Když fotkám chybí poloha
+
+Okno **Indexovat → Poloha → Proč některé soubory polohu nemají** ukáže příčiny a u každého telefonu, kolik jeho fotek
+polohu má. Co s tím:
+
+| Příčina | Co pomůže |
+|---|---|
+| Pole pro polohu je prázdné | Kopii mohla vymazat jiná aplikace. Připojte telefon a zvolte **Doplnit jen polohy**. |
+| Uložené bez souřadnic | Ve fotoaparátu telefonu zapněte ukládání polohy (Nastavení fotoaparátu) a povolte mu přesnou polohu. |
+| WhatsApp, Messenger | Pokud je v archivu i originál, kopie polohu převezme sama. |
+| V souboru není nic | Naimportujte časovou osu Google nebo trasu GPX, případně polohu zadejte ručně. |
+
+Po aktualizaci Findex sám znovu projde hlavičky souborů bez polohy (disk musí být připojený). Nic se nepřeindexovává.
 
 ## ✂️ Střih videa — hledání záběrů a export do Premiere / DaVinci
 

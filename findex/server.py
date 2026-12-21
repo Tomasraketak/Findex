@@ -180,6 +180,10 @@ class PhoneImportStart(BaseModel):
     folders: Optional[List[str]] = None
 
 
+class PhoneLocations(BaseModel):
+    videos: bool = False
+
+
 class PhoneDuplicatesDelete(BaseModel):
     file_ids: List[int] = Field(default_factory=list)
 
@@ -746,6 +750,9 @@ def create_app(
         ensure_source=_ensure_import_source,
         start_index=_start_index_after_import,
         skip_paths=lambda: [cfg.data_path],
+        thumbs_dir=cfg.thumbs_dir,
+        temp_dir=cfg.data_path / "tmp",
+        on_locations=lambda: geo_jobs.start(),  # nové pevné body: dopočítat okolní záběry a kopie
     )
     ai_jobs.paused_by_user = db.get_meta("ai_text_paused", "0") == "1"
     analysis_jobs.paused_by_user = db.get_meta("analysis_paused", "0") == "1"
@@ -1257,6 +1264,11 @@ def create_app(
         cfg.import_index_after = bool(payload.index_after)
         cfg.save()
         return st
+
+    @app.post("/api/import/locations")
+    def api_import_locations(payload: PhoneLocations) -> Dict[str, Any]:
+        """Jen polohy: k fotkám archivu bez polohy ji přečte z originálů v telefonu."""
+        return _phone_call(phone_job.start_locations, payload.videos)
 
     @app.post("/api/import/stop")
     def api_import_stop() -> Dict[str, Any]:
@@ -2788,6 +2800,11 @@ def create_app(
     @app.get("/api/geo/status")
     def api_geo_status() -> Dict[str, Any]:
         return geo_jobs.status()
+
+    @app.get("/api/geo/diagnosis")
+    def api_geo_diagnosis() -> Dict[str, Any]:
+        """Proč soubory nemají polohu — podle příčiny a podle přístroje."""
+        return geo_mod.location_diagnosis(db)
 
     @app.post("/api/geo/run")
     def api_geo_run() -> Dict[str, Any]:
