@@ -304,7 +304,8 @@ class YoloObjectDetector:
                     device=0 if self.device == "cuda" else "cpu",
                     half=(self.device == "cuda"),
                     verbose=False,
-                    imgsz=640,
+                    # Fotky se dekódují na 1024 px: ve zmenšení na 640 by malé předměty zmizely. Snímky videa 640 px mají.
+                    imgsz=640 if max(max(im.size) for im in batch) <= 700 else 960,
                 )
                 for img_obj, res in zip(batch, results):
                     w, h = img_obj.size

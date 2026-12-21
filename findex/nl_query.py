@@ -20,12 +20,9 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from findex.coco_cz import strip_diacritics
+from findex.czech import word_matches
+from findex.place_names import czech_city, czech_region
 
-# Koncovky českých pádů (bez diakritiky) — „Pepa“ → pepou, pepy, pepovi; „Praha“ → praze; „Brno“ → brne, brnem
-_ENDINGS = (
-    "", "a", "e", "i", "o", "u", "y", "ou", "em", "ovi", "um", "ech", "ami", "ach", "ove", "ova", "ovou", "ii",
-    "ie", "iich", "ich", "im", "ym", "ych", "ho", "mu",
-)
 _PLACE_PREPS = {"v", "ve", "na", "u", "z", "ze", "do", "kolem", "okoli", "pobliz", "blizko", "pres", "k", "ke", "in", "at"}
 _PERSON_PREPS = {"s", "se", "a", "i", "s", "with", "od", "pro", "k", "ke"}
 _PERIOD_PREPS = {"v", "ve", "o", "na", "z", "ze", "od", "do", "behem", "pres", "in"}
@@ -118,34 +115,6 @@ def _fold(s: str) -> str:
     return strip_diacritics(s or "").lower()
 
 
-def _stems(word: str) -> List[str]:
-    """Kmeny pro skloňování (bez diakritiky): pepa → pep; praha → prah, praz; marek → mark; pavel → pavl."""
-    w = _fold(word)
-    out = {w}
-    if len(w) >= 3 and w[-1] in "aeiouy":
-        base = w[:-1]
-        if w.endswith("ie") and len(w) >= 5:  # Itálie → itali (+i), Francie → franci
-            base = w[:-1]
-        out.add(base)
-        alt = {"h": "z", "k": "c", "g": "z", "ch": "s", "r": "r"}
-        for a, b in alt.items():
-            if base.endswith(a) and len(base) > len(a) + 1:
-                out.add(base[: -len(a)] + b)
-    if len(w) >= 4 and w.endswith(("ek", "el", "ec", "en")):  # Marek → Markem, Pavel → Pavla, Plzeň → Plzni
-        out.add(w[:-2] + w[-1])
-    return [s for s in out if len(s) >= 2]
-
-
-def word_matches(word: str, token_fold: str) -> bool:
-    """Je ``token`` tvarem slova ``word`` (Pepa / Pepou, Praha / Praze, Chorvatsko / Chorvatsku)?"""
-    if not token_fold:
-        return False
-    for st in _stems(word):
-        if token_fold.startswith(st) and token_fold[len(st):] in _ENDINGS:
-            return True
-    return False
-
-
 def _tokenize(text: str) -> List[Token]:
     return [Token(raw=m.group(0), fold=_fold(m.group(0))) for m in re.finditer(r"[\w][\w.\-/]*", text or "", flags=re.UNICODE)]
 
@@ -180,18 +149,23 @@ class QueryParser:
             if words:
                 persons.append((int(r["id"]), str(r["name"]), words))
         places: Dict[str, List[str]] = {}
+        all_names: set = set()
         for r in conn.execute(
             "SELECT DISTINCT city AS p FROM media_files WHERE COALESCE(city, '') != '' "
-            "UNION SELECT DISTINCT country FROM media_files WHERE COALESCE(country, '') != ''"
+            "UNION SELECT DISTINCT country FROM media_files WHERE COALESCE(country, '') != '' "
+            "UNION SELECT DISTINCT admin1 FROM media_files WHERE COALESCE(admin1, '') != ''"
         ):
-            name = str(r["p"]).strip()
+            found = str(r["p"]).strip()
+            names = {found, czech_city(found), czech_region(found)} - {""}  # „Prague“ → i „Praha“
+            all_names |= names
+        for name in all_names:
             words = [w for w in re.findall(r"\w+", name, flags=re.UNICODE) if len(w) >= 2]
             if words and len(_fold(name)) >= 3:
                 places[name] = words
         with self._lock:
             self._sig = sig
             self._persons = persons
-            self._places = sorted(places.items(), key=lambda kv: -len(kv[1]))  # víceslovná místa první
+            self._places = sorted(places.items(), key=lambda kv: (-len(kv[1]), kv[0]))  # víceslovná místa první
 
     # ------------------------------------------------------------------
     def parse(self, text: str, today: Optional[_dt.date] = None) -> Understood:

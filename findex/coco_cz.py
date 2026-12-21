@@ -178,43 +178,14 @@ def translate_coco_label(label_en: str) -> str:
     return COCO_EN_TO_CZ.get(key, key)
 
 
-def _build_reverse_lookup() -> Dict[str, Set[str]]:
-    lookup: Dict[str, Set[str]] = {}
-    for en, cz in COCO_EN_TO_CZ.items():
-        tokens = {strip_diacritics(en), strip_diacritics(cz)}
-        for alias in COCO_SEARCH_ALIASES.get(en, []):
-            tokens.add(strip_diacritics(alias))
-        for tok in tokens:
-            if tok:
-                lookup.setdefault(tok, set()).add(en)
-    return lookup
-
-
-_REVERSE_LOOKUP = _build_reverse_lookup()
-
-
 def match_query_to_coco_labels(query: str) -> List[str]:
     """
-    Rozpozná v uživatelském dotazu české nebo anglické názvy COCO předmětů
-    (např. ``pes na kole`` -> ``['dog', 'bicycle']``).
+    Rozpozná v uživatelském dotazu české nebo anglické názvy COCO předmětů, i skloňované
+    (např. ``se psem na kole`` -> ``['bicycle', 'dog']``).
     """
-    norm_q = strip_diacritics(query)
-    if not norm_q:
-        return []
-    matched: Set[str] = set()
-    # Přesná shoda na celý dotaz nebo více slov
-    if norm_q in _REVERSE_LOOKUP:
-        matched.update(_REVERSE_LOOKUP[norm_q])
-    words = [w for w in norm_q.replace(",", " ").replace("+", " ").split() if w]
-    for w in words:
-        if w in _REVERSE_LOOKUP:
-            matched.update(_REVERSE_LOOKUP[w])
-    # Dvousegmentové fráze (např. "nakladni auto", "cell phone")
-    for i in range(len(words) - 1):
-        bigram = f"{words[i]} {words[i + 1]}"
-        if bigram in _REVERSE_LOOKUP:
-            matched.update(_REVERSE_LOOKUP[bigram])
-    return sorted(matched)
+    from findex.czech import match_coco_spans  # czech.py staví na slovnících z tohoto souboru
+
+    return sorted({label for _, _, label in match_coco_spans(query)})
 
 
 def country_name_cz(country_code: Optional[str]) -> str:

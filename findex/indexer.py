@@ -63,6 +63,9 @@ from findex.vision import (
 
 logger = logging.getLogger(__name__)
 
+PHOTO_AI_SIDE = 1024      # rozlišení pro SigLIP, detekci předmětů a náhled
+PHOTO_DETAIL_SIDE = 1600  # rozlišení pro čtení textu
+
 _SENTINEL = object()
 # Systémové, odpadkové a vývojářské složky, které při indexaci celého disku nikdy nechceme procházet
 _IGNORED_DIRS_LOWER = frozenset(
@@ -291,7 +294,7 @@ class ArchiveIndexer:
 
         self.geocoder = OfflineGeocoder()
         ocr_pool = max(1, min(4, max(1, int(config.cpu_workers or 8) // 2)))
-        self.ocr = OcrEngine(gpu_pool_size=ocr_pool) if config.enable_ocr else None
+        self.ocr = OcrEngine(gpu_pool_size=ocr_pool, models_cache=config.models_cache_path) if config.enable_ocr else None
         self.vision = VisionPipeline(config, mock_ai=mock_ai)
         self.faces = FaceEngine(config, mock_ai=mock_ai)
         self.stop_event = threading.Event()
@@ -526,7 +529,12 @@ class ArchiveIndexer:
             content_hash = compute_partial_hash_from_bytes(
                 raw_bytes, chunk_kb=self.config.duplicate_partial_hash_kb
             )
-            orig_img, rgb_img, (full_w, full_h) = open_image_for_indexing(raw_bytes, max_side=1024)
+            # Jedno dekódování ve vyšším rozlišení: z něj čte OCR (drobné písmo), ostatní AI dostane 1024 px
+            orig_img, detail_img, (full_w, full_h) = open_image_for_indexing(raw_bytes, max_side=PHOTO_DETAIL_SIDE)
+            rgb_img = detail_img
+            if max(detail_img.size) > PHOTO_AI_SIDE:
+                rgb_img = detail_img.copy()
+                rgb_img.thumbnail((PHOTO_AI_SIDE, PHOTO_AI_SIDE), Image.Resampling.BILINEAR)
             meta = extract_photo_metadata(
                 orig_img, filename=cand.filename, mtime=cand.mtime, geocoder=self.geocoder
             )
@@ -543,7 +551,7 @@ class ArchiveIndexer:
 
             ocr_text = ""
             if self.ocr is not None and self.config.enable_ocr:
-                ocr_text = self.ocr.extract_text(rgb_img)
+                ocr_text = self.ocr.extract_text(detail_img)
 
             try:
                 orig_img.close()
@@ -612,11 +620,14 @@ class ArchiveIndexer:
         if ok_items and self.config.enable_faces:
             for idx, p in enumerate(ok_items):
                 assert p.rgb_image is not None
+                # Druhý, podrobný průchod jen tam, kde detekce předmětů vidí člověka (nebo je vypnutá)
+                people = not self.config.enable_objects or any(d.get("label_en") == "person" for d in batch_dets[idx])
                 try:
                     batch_faces[idx] = self.faces.detect_faces(
                         p.rgb_image,
                         crop_key_prefix=f"photo:{p.candidate.key}",
                         save_crops=True,
+                        thorough=people,
                     )
                 except Exception as exc:
                     logger.warning("InsightFace selhal pro %s: %s", p.candidate.rel_path, exc)

@@ -3663,6 +3663,9 @@ kbd {
 .map-toolbar .segmented { grid-template-columns: repeat(3, auto); }
 .map-toolbar .seg-btn { padding: 0 10px; }
 .map-toolbar .select-sm { width: auto; }
+.map-toolbar { flex-wrap: wrap; max-width: calc(100% - 76px); }
+.map-toolbar #map-place { width: 150px; }
+.map-toolbar .btn-ghost.active { background: var(--accent-tint-strong); color: var(--color-accent-soft); }
 .map-offline, .map-empty {
   position: absolute;
   z-index: 500;
@@ -4556,7 +4559,7 @@ kbd {
 
 .edit-item {
   display: grid;
-  grid-template-columns: 26px 128px minmax(0, 1fr) auto;
+  grid-template-columns: 18px 22px 128px minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
   padding: 8px 10px 8px 8px;
@@ -4822,7 +4825,7 @@ kbd {
 
 @media (max-width: 640px) {
   .edit-item {
-    grid-template-columns: 96px minmax(0, 1fr);
+    grid-template-columns: 18px 96px minmax(0, 1fr);
   }
   .edit-num {
     display: none;
@@ -5497,6 +5500,37 @@ kbd {
   background: var(--color-accent); border: 1px solid #0b0d14; z-index: 4; pointer-events: none;
 }
 
+.tl-scroll { overflow-x: auto; overflow-y: hidden; padding: 3px 0; scrollbar-width: thin; }
+.tl-label { position: sticky; left: 0; z-index: 7; background: #10121c; align-self: stretch; display: flex; align-items: center; }
+.tl-tools { display: inline-flex; gap: 6px; }
+.tl-tools .icon { width: 13px; height: 13px; }
+.tl-zoom { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.tl-zoom input { width: 110px; }
+.tl-hint { margin: 6px 0 0; }
+.tl-name { overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+.tl-trim {
+  position: absolute; top: 0; bottom: 0; width: 9px; cursor: ew-resize; touch-action: none; z-index: 5;
+  background: var(--color-accent); opacity: 0.85;
+}
+.tl-trim.in { left: 0; border-radius: 4px 0 0 4px; }
+.tl-trim.out { right: 0; border-radius: 0 4px 4px 0; }
+.tl-trim:hover { opacity: 1; }
+.tl-block.text { cursor: grab; touch-action: none; }
+.tl-block.text:active { cursor: grabbing; }
+.ef-check { align-self: end; padding: 0 0 6px; font-size: 13px; }
+
+/* Kontrola střihu před renderem */
+.project-check { font-size: 13px; }
+.project-check > .btn-link { color: var(--color-positive); text-align: left; }
+.project-check.bad > .btn-link { color: var(--color-accent-soft); }
+.project-check > .btn-link:disabled { opacity: 1; text-decoration: none; cursor: default; }
+.project-check-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 8px; max-height: 260px; overflow: auto; }
+.project-check-list li { padding-left: 10px; border-left: 2px solid var(--color-line-strong); }
+.project-check-list li.error { border-color: var(--color-danger); }
+.project-check-list li.warning { border-color: var(--color-accent); }
+.project-check-list .btn-link { text-align: left; white-space: normal; }
+.project-check-list .muted-xs { display: block; }
+
 /* Inspektor vybraného klipu */
 .edit-inspector {
   margin: 12px 0; padding: 12px 14px; border-radius: var(--radius-md);
@@ -5780,3 +5814,60 @@ kbd {
 }
 .ph-resume.hidden { display: none; }
 .ph-resume .btn-primary { flex-shrink: 0; }
+
+
+input[type="range"] { accent-color: var(--color-accent); }
+select { text-overflow: ellipsis; }
+
+/* ==========================================================================
+   Nápověda a zpřesnění starších souborů
+   ========================================================================== */
+.help-dialog {
+  width: min(760px, 94vw);
+  height: min(780px, 90vh);
+  padding: 0;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  box-shadow: var(--shadow);
+}
+.help-dialog[open] { display: flex; flex-direction: column; }
+.help-dialog:modal { overscroll-behavior: contain; }
+.help-dialog::backdrop { background: rgba(12, 13, 22, 0.82); overflow: hidden; overscroll-behavior: contain; }
+.help-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 20px 24px 12px; }
+.help-head h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.015em; }
+.help-dialog > input { margin: 0 24px 14px; width: auto; }
+.help-body { flex: 1; min-height: 0; overflow: auto; padding: 0 24px 24px; border-top: 1px solid var(--color-line); }
+.help-sec { border-bottom: 1px solid var(--color-line); }
+.help-sec > summary { padding: 14px 0; font-size: 15px; font-weight: 500; cursor: pointer; }
+.help-sec > summary:hover { color: var(--color-accent-soft); }
+.help-text { padding: 0 0 18px 18px; max-width: 66ch; font-size: 14px; line-height: 1.6; color: var(--color-muted); }
+.help-text b { color: var(--color-text); font-weight: 600; }
+.help-text p { margin: 10px 0 0; }
+.help-text p:first-child { margin-top: 0; }
+.help-text ol, .help-text ul { margin: 8px 0 0; padding-left: 20px; display: grid; gap: 7px; }
+.help-keys { margin: 0; display: grid; gap: 8px; }
+.help-keys > div { display: grid; grid-template-columns: 150px 1fr; gap: 14px; align-items: baseline; }
+.help-keys dd { margin: 0; }
+
+.improve-panel > summary { cursor: pointer; font-size: 13.5px; font-weight: 500; }
+.improve-list { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 12px; }
+.improve-list li { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.improve-list li.hidden { display: none; }
+.improve-list li > div { min-width: 0; display: grid; gap: 2px; font-size: 13px; }
+.improve-list .btn-xs { flex: none; }
+
+/* Úzké okno: záložky mají vlastní řádek pod lištou, jinak je zakrývají tlačítka vpravo */
+@media (max-width: 1020px) {
+  :root { --topbar-h: 98px; }
+  .topbar { flex-wrap: wrap; align-content: flex-start; row-gap: 0; padding-top: 8px; }
+  .topbar-left { display: contents; }
+  .main-nav { order: 3; flex: 1 0 100%; min-width: 0; height: 52px; justify-content: space-between; overflow-x: auto; scrollbar-width: none; }
+  .nav-tab { flex: 1 0 auto; justify-content: center; }
+}
+@media (max-width: 560px) {
+  .nav-tab .nav-badge { display: none; }
+  .topbar-right { gap: 4px; }
+  #btn-export-catalog { display: none; }
+}

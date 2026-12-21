@@ -144,6 +144,39 @@ def frame_sharpness(g: np.ndarray) -> float:
     return max(abs_sc, rel_sc)
 
 
+def photo_sharpness(g: np.ndarray) -> float:
+    """
+    Ostrost fotky (šedotónový snímek, delší strana ~640 px) → 0..1.
+
+    Snímek se ještě rozostří a měří se, o kolik hrany zeslábly: ostrá hrana hodně, už rozmazaná skoro vůbec.
+    Nezáleží tak na kontrastu, světle ani námětu. Měří se ve čtyřech směrech a platí nejhorší z nich (pohybové
+    rozmazání maže hrany jen v jednom), a bere se nejostřejší osmina plochy — portrét s rozostřeným pozadím
+    rozmazaný není.
+    """
+    import cv2
+
+    n = 8
+    th, tw = g.shape[0] // n, g.shape[1] // n
+    if min(th, tw) < 8:
+        return frame_sharpness(g)
+    f = g.astype(np.float32)
+
+    def edges(sigma: float) -> List[np.ndarray]:
+        x = cv2.GaussianBlur(f, (0, 0), sigma)
+        gx, gy = cv2.Sobel(x, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(x, cv2.CV_32F, 0, 1, ksize=3)
+        return [e[: th * n, : tw * n].reshape(n, th, n, tw).mean((1, 3)).ravel()
+                for e in (gx * gx, gy * gy, (gx + gy) ** 2 / 2, (gx - gy) ** 2 / 2)]
+
+    ratios = []
+    for a, b in zip(edges(1.0), edges(2.0)):
+        ok = b > 4.0  # dlaždice bez kresby (nebe, zeď) o ostrosti nic neříkají
+        if int(ok.sum()) >= 3:
+            ratios.append(float(np.percentile(a[ok] / b[ok], 88)))
+    if not ratios:
+        return frame_sharpness(g)
+    return _clamp((min(ratios) - 1.3) / 1.7)
+
+
 def exposure_score(brightness: float, clip_hi: float, clip_lo: float) -> float:
     off = max(0.0, abs(brightness - 0.47) - 0.2) / 0.25
     return _clamp(1.0 - off - max(0.0, clip_hi - 0.02) * 2.5 - max(0.0, clip_lo - 0.05) * 1.5)
@@ -579,6 +612,30 @@ class ShotAnalyzer:
             (ANALYSIS_VERSION,),
         ).fetchone()[0])
 
+    PHOTO_METHOD = "2"  # způsob měření ostrosti fotek; starší výsledky platí, dokud je uživatel nenechá přeměřit
+
+    def old_photo_count(self) -> int:
+        """Kolik fotek má ostrost změřenou starým, hrubším způsobem."""
+        if self.db.get_meta("photo_sharpness_method", "") == self.PHOTO_METHOD:
+            return 0
+        n = int(self.db._get_conn().execute(
+            "SELECT COUNT(*) FROM media_analysis a JOIN media_files m ON m.id = a.media_id "
+            "WHERE m.media_type != 'video' AND a.analyzed_at IS NOT NULL"
+        ).fetchone()[0])
+        if n == 0:  # čistý index: všechno se změří rovnou nově
+            self.db.set_meta("photo_sharpness_method", self.PHOTO_METHOD)
+        return n
+
+    def queue_photos_again(self) -> int:
+        """Zařadí fotky k přeměření. Dosavadní hodnocení zůstává, dokud nevznikne nové."""
+        with self.db.transaction() as tx:
+            n = int(tx.execute(
+                "UPDATE media_analysis SET version = 0 WHERE analyzed_at IS NOT NULL "
+                "AND media_id IN (SELECT id FROM media_files WHERE media_type != 'video')"
+            ).rowcount)
+        self.db.set_meta("photo_sharpness_method", self.PHOTO_METHOD)
+        return n
+
     def pending_workload(self) -> Dict[str, float]:
         if not self.config.enable_shot_analysis:
             return {"photos": 0, "videos": 0, "video_sec": 0.0}
@@ -663,6 +720,7 @@ class ShotAnalyzer:
             scale = FRAME_W / max(1, arr.shape[1])
             g = cv2.resize(arr, (FRAME_W, max(1, int(arr.shape[0] * scale))), interpolation=cv2.INTER_AREA)
             sec = measure_gray_frames([g], 1.0)[0]
+            sec["sharpness"] = round(photo_sharpness(arr), 3)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
         summary = summarize([sec])

@@ -1108,9 +1108,91 @@ def repair_portrait_video_thumbnails(db: Any, config: Any) -> Dict[str, int]:
 
 
 
+def ocr_installed() -> bool:
+    """Je nainstalované RapidOCR (starší balíček do Pythonu 3.12, nebo ``rapidocr`` 3.x)?"""
+    import sys
+    from importlib.util import find_spec
+
+    names = ("rapidocr_onnxruntime", "rapidocr")
+    return any(sys.modules.get(n) is not None for n in names) or any(
+        n not in sys.modules and find_spec(n) is not None for n in names
+    )
+
+
+# Rozpoznávač latinky PP-OCRv5 (Apache 2.0, 7,9 MB). Výchozí model RapidOCR je čínsko-anglický a písmena
+# ě š č ř ž ů vůbec nezná: na českých nápisech četl správně 32 % slov, tenhle 93 % (měření v docs/AUDIT.md).
+OCR_LATIN_REPO = "monkt/paddleocr-onnx"
+OCR_LATIN_REVISION = "7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65"
+OCR_LATIN_FILES = {
+    "languages/latin/rec.onnx": "614ffc2d6d3902d360fad7f1b0dd455ee45e877069d14c4e51a99dc4ef144409",
+    "languages/latin/dict.txt": "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff",
+}
+
+
+def ensure_latin_ocr_model(cache_dir: Optional[Path]) -> Optional[Tuple[str, str]]:
+    """
+    Cesty ``(rec.onnx, dict.txt)`` k modelu latinky; při prvním použití ho stáhne a ověří otisk.
+    ``None`` = nejde stáhnout (offline) → OCR poběží s výchozím modelem, jen bez české diakritiky.
+    """
+    if cache_dir is None:
+        return None
+    target = Path(cache_dir) / "ocr_latin"
+    out: List[str] = []
+    for remote, digest in OCR_LATIN_FILES.items():
+        dest = target / Path(remote).name
+        if not dest.is_file():
+            try:
+                from huggingface_hub import hf_hub_download
+
+                src = hf_hub_download(
+                    OCR_LATIN_REPO, remote, revision=OCR_LATIN_REVISION, cache_dir=str(Path(cache_dir) / "huggingface")
+                )
+                data = Path(src).read_bytes()
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError(f"nesedí otisk souboru {remote}")
+                target.mkdir(parents=True, exist_ok=True)
+                tmp = dest.with_suffix(dest.suffix + f".{os.getpid()}.tmp")
+                tmp.write_bytes(data)
+                os.replace(tmp, dest)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Model OCR pro češtinu se nepodařilo stáhnout (%s) — texty budou bez háčků a čárek.", exc)
+                return None
+        out.append(str(dest))
+    return out[0], out[1]
+
+
+class _RapidOcr3:
+    """``rapidocr`` 3.x (Python 3.13+) s rozhraním staršího ``rapidocr-onnxruntime``."""
+
+    def __init__(self, use_cuda: bool = False, rec_model_path: Optional[str] = None, rec_keys_path: Optional[str] = None) -> None:
+        from rapidocr import RapidOCR  # type: ignore
+
+        params: Dict[str, Any] = {
+            "Global.use_cls": False, "Global.log_level": "error",
+            "EngineConfig.onnxruntime.use_cuda": bool(use_cuda),
+            "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+        }
+        if rec_model_path:
+            params.update({"Rec.model_path": rec_model_path, "Rec.rec_keys_path": rec_keys_path})
+        self._eng = RapidOCR(params=params)
+
+    def __call__(self, arr: Any, use_cls: bool = False) -> Tuple[List[Any], None]:
+        res = self._eng(arr, use_cls=use_cls)
+        txts = getattr(res, "txts", None) or ()
+        scores = getattr(res, "scores", None) or ()
+        boxes = getattr(res, "boxes", None)
+        boxes = boxes if boxes is not None else [None] * len(txts)
+        return [[b, t, c] for b, t, c in zip(boxes, txts, scores)], None
+
+
 class OcrEngine:
     """
-    RapidOCR (``rapidocr-onnxruntime``) pro extrakci textu z fotek a klíčových snímků videí.
+    RapidOCR (``rapidocr-onnxruntime``, na Pythonu 3.13+ ``rapidocr``) pro text z fotek a klíčových snímků videí.
+
+    * Čte latinku včetně české diakritiky (model PP-OCRv5 latin, stáhne se při prvním použití).
+    * Dvě kola: v prvním se na zmenšené fotce jen zjistí, jestli na ní nějaký text je; teprve pak se čte
+      ve vyšším rozlišení (``max_side``). Fotky bez textu, tedy většina, proto nejsou pomalejší.
 
     * Je-li k dispozici ``onnxruntime-gpu`` s funkčním CUDA, běží OCR na grafické kartě přes
       pool souběžných instancí (výchozí ``gpu_pool_size=4``, omezená VRAM aréna na session a
@@ -1123,10 +1205,17 @@ class OcrEngine:
     def __init__(
         self,
         min_confidence: float = 0.50,
-        max_side: int = 1024,
+        max_side: int = 1600,
         use_gpu: bool = True,
         gpu_pool_size: int = 4,
+        models_cache: Optional[Path] = None,
+        probe_side: int = 1024,
     ) -> None:
+        self.models_cache = Path(models_cache) if models_cache else None
+        self.probe_side = int(probe_side)
+        self._latin: Optional[Tuple[str, str]] = None
+        self._latin_checked = False
+        self._error_logged = False
         self.min_confidence = min_confidence
         self.max_side = max_side
         self.use_gpu = use_gpu
@@ -1139,6 +1228,40 @@ class OcrEngine:
         self._available: Optional[bool] = None
         self.active_device = "cpu"
         self._mode: Optional[str] = None  # "gpu" | "cpu"
+
+    @property
+    def available(self) -> bool:
+        """Je v prostředí nainstalovaná některá verze RapidOCR?"""
+        return self._ensure_initialized()
+
+    @property
+    def reads_czech(self) -> bool:
+        return self._latin is not None
+
+    def _rec_kwargs(self) -> Dict[str, str]:
+        if not self._latin_checked:
+            self._latin = ensure_latin_ocr_model(self.models_cache)
+            self._latin_checked = True
+        if self._latin is None:
+            return {}
+        return {"rec_model_path": self._latin[0], "rec_keys_path": self._latin[1]}
+
+    def _build(self, **kwargs: Any) -> Any:
+        """Vytvoří instanci RapidOCR; když latinka selže, zkusí výchozí model."""
+        rec = self._rec_kwargs()
+        for extra in ([rec, {}] if rec else [{}]):
+            try:
+                try:
+                    from rapidocr_onnxruntime import RapidOCR  # type: ignore
+                except ImportError:
+                    return _RapidOcr3(use_cuda=bool(kwargs.get("det_use_cuda")), **extra)
+                return RapidOCR(**kwargs, **extra)
+            except Exception:
+                if not extra:
+                    raise
+                logger.warning("Model OCR pro češtinu nejde spustit, použiji výchozí", exc_info=True)
+                self._latin = None
+        return None
 
     @staticmethod
     def _patch_rapidocr_for_gpu() -> None:
@@ -1180,19 +1303,14 @@ class OcrEngine:
             return None
         try:
             self._patch_rapidocr_for_gpu()
-            from rapidocr_onnxruntime import RapidOCR  # type: ignore
-
-            try:
-                eng = RapidOCR(
-                    det_use_cuda=True,
-                    cls_use_cuda=False,
-                    rec_use_cuda=True,
-                    use_cls=False,
-                    intra_op_num_threads=2,
-                    inter_op_num_threads=1,
-                )
-            except TypeError:
-                eng = RapidOCR(det_use_cuda=True, cls_use_cuda=False, rec_use_cuda=True)
+            eng = self._build(
+                det_use_cuda=True,
+                cls_use_cuda=False,
+                rec_use_cuda=True,
+                use_cls=False,
+                intra_op_num_threads=2,
+                inter_op_num_threads=1,
+            )
         except Exception:
             logger.warning("RapidOCR na GPU se nepodařilo spustit, OCR poběží na procesoru", exc_info=True)
             return None
@@ -1219,10 +1337,9 @@ class OcrEngine:
                 return False
             if self._mode is not None:
                 return True
-            try:
-                from rapidocr_onnxruntime import RapidOCR  # type: ignore  # noqa: F401
-            except Exception:
+            if not ocr_installed():
                 self._available = False
+                logger.warning("OCR je vypnuté: chybí balíček RapidOCR (spusťte znovu setup.bat)")
                 return False
             first_gpu = self._create_gpu_engine()
             if first_gpu is not None:
@@ -1271,15 +1388,11 @@ class OcrEngine:
             return eng
         try:
             with self._init_lock:
-                from rapidocr_onnxruntime import RapidOCR  # type: ignore
-
-            try:
-                eng = RapidOCR(use_cls=False, intra_op_num_threads=2, inter_op_num_threads=1)
-            except TypeError:
-                eng = RapidOCR()
+                eng = self._build(use_cls=False, intra_op_num_threads=2, inter_op_num_threads=1)
             self._local.engine = eng
             return eng
         except Exception:
+            logger.warning("OCR se nepodařilo spustit", exc_info=True)
             self._available = False
             return None
 
@@ -1303,39 +1416,46 @@ class OcrEngine:
             if self._mode == "gpu":
                 self._mode = None
 
+    def _run(self, rgb: Image.Image, side: int) -> List[Any]:
+        if max(rgb.size) > side:
+            rgb = rgb.copy()
+            rgb.thumbnail((side, side), Image.Resampling.LANCZOS)
+        arr = np.asarray(rgb)
+        if self._mode == "gpu":
+            eng = self._acquire_gpu_engine()
+            try:
+                result, _ = self._invoke_engine(eng, arr)
+            finally:
+                self._gpu_pool.put(eng)
+        else:
+            eng = self._get_cpu_engine()
+            if eng is None:
+                return []
+            result, _ = self._invoke_engine(eng, arr)
+        return [it for it in (result or []) if it and len(it) >= 3]
+
     def extract_text(self, img: Image.Image) -> str:
         if not self._ensure_initialized():
             return ""
         try:
             rgb = _to_rgb(img)
-            if max(rgb.size) > self.max_side:
-                rgb = rgb.copy()
-                rgb.thumbnail((self.max_side, self.max_side), Image.Resampling.BILINEAR)
-            arr = np.asarray(rgb)
-            if self._mode == "gpu":
-                eng = self._acquire_gpu_engine()
-                try:
-                    result, _ = self._invoke_engine(eng, arr)
-                finally:
-                    self._gpu_pool.put(eng)
-            else:
-                eng = self._get_cpu_engine()
-                if eng is None:
-                    return ""
-                result, _ = self._invoke_engine(eng, arr)
-            if not result:
-                return ""
+            result = self._run(rgb, min(self.probe_side, self.max_side))
+            if result and max(rgb.size) > self.probe_side * 1.15 and self.max_side > self.probe_side:
+                # Na fotce text je → přečíst ho znovu ostřeji (drobné písmo: 84 % → 95 % správných slov)
+                result = self._run(rgb, self.max_side) or result
             lines: List[str] = []
             for item in result:
-                if not item or len(item) < 3:
-                    continue
                 text = str(item[1] or "").strip()
                 try:
                     conf = float(item[2])
                 except Exception:
                     conf = 1.0
                 if text and conf >= self.min_confidence:
-                    lines.append(text)
+                    lines.append(text.replace("ū", "ů").replace("Ū", "Ů"))  # čeština ū nemá, model si je plete
             return "\n".join(lines).strip()
         except Exception:
+            # Jedna vadná fotka nesmí zastavit indexaci, ale chyba se nesmí ztratit beze stopy
+            if not self._error_logged:
+                self._error_logged = True
+                logger.warning("OCR selhalo (další stejné chyby už nevypisuji)", exc_info=True)
             return ""

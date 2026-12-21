@@ -6,20 +6,21 @@ import tempfile
 from pathlib import Path
 
 from findex.config import FindexConfig
+from findex.czech import name_in_query
 from findex.db import FindexDB
-from findex.search import SearchEngine, SearchQuery, _person_name_matches
+from findex.search import SearchEngine, SearchQuery
 from findex.vectors import VectorStore
 
 
 def test_person_name_matching_is_word_based():
-    assert _person_name_matches(["tomas"], ["tomas"])
-    assert _person_name_matches(["tomas"], ["tomas", "u", "more"])
-    assert _person_name_matches(["tomas", "novak"], ["novak", "tomas"])
-    assert _person_name_matches(["tomas"], ["tom"])  # prefix >= 3 znaky
+    assert name_in_query(["tomas"], ["tomas"])
+    assert name_in_query(["tomas"], ["tomas", "u", "more"])
+    assert name_in_query(["tomas", "novak"], ["novak", "tomas"])
+    assert name_in_query(["tomas"], ["tom"])  # prefix >= 3 znaky
     # Dříve: jakýkoli podřetězec v obou směrech -> „a“ trefilo každé jméno
-    assert not _person_name_matches(["jana"], ["a"])
-    assert not _person_name_matches(["tomas"], ["to"])
-    assert not _person_name_matches(["eva"], ["pes", "na", "kole"])
+    assert not name_in_query(["jana"], ["a"])
+    assert not name_in_query(["tomas"], ["to"])
+    assert not name_in_query(["eva"], ["pes", "na", "kole"])
 
 
 def _insert(db: FindexDB, rel_path: str, folder: str) -> None:

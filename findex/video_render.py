@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from findex.config import FindexConfig
 from findex.edit_export import resolve_item_path, safe_filename, sequence_size
@@ -62,7 +62,18 @@ VALID_TRANSITIONS = (
     "smoothright",
     "circleopen",
     "zoomin",
+    "circleclose",
+    "slideup",
+    "slidedown",
+    "smoothup",
+    "smoothdown",
+    "radial",
+    "hblur",
+    "pixelize",
+    "fadegrays",
 )
+VALID_ROTATIONS = (0, 90, 180, 270)
+MAX_REVERSE_SEC = 15.0  # ffmpeg drží celý obrácený záběr v paměti
 
 ASPECT_DIMENSIONS_1080: Dict[str, Tuple[int, int]] = {
     "9:16": (1080, 1920),
@@ -84,6 +95,9 @@ DEFAULT_PROJECT_SETTINGS: Dict[str, Any] = {
     "subtitle_color": "#FFFFFF",
     "subtitle_highlight": "#FFE135",
     "subtitle_size": 56,
+    "fade_out_sec": 0.0,
+    "normalize_audio": False,
+    "music_loop": True,
 }
 
 DEFAULT_CLIP_EFFECTS: Dict[str, Any] = {
@@ -102,6 +116,15 @@ DEFAULT_CLIP_EFFECTS: Dict[str, Any] = {
     "saturation": 1.0,
     "volume": 1.0,
     "muted": False,
+    "rotate": 0,
+    "flip_h": False,
+    "reverse": False,
+    "stabilize": False,
+    "denoise": False,
+    "sharpen": 0.0,
+    "vignette": False,
+    "audio_fade_in": 0.0,
+    "audio_fade_out": 0.0,
     "panels": [],
 }
 
@@ -173,6 +196,9 @@ def normalize_project_settings(raw: Any) -> Dict[str, Any]:
     out["subtitle_color"] = _clean_hex(src.get("subtitle_color"), out["subtitle_color"])
     out["subtitle_highlight"] = _clean_hex(src.get("subtitle_highlight"), out["subtitle_highlight"])
     out["subtitle_size"] = int(_clamp(_to_int(src.get("subtitle_size"), out["subtitle_size"]), 24, 120))
+    out["fade_out_sec"] = round(_clamp(_to_float(src.get("fade_out_sec"), 0.0), 0.0, 5.0), 2)
+    out["normalize_audio"] = bool(src.get("normalize_audio", False))
+    out["music_loop"] = bool(src.get("music_loop", True))
     return out
 
 
@@ -244,6 +270,13 @@ def normalize_clip_effects(raw: Any) -> Dict[str, Any]:
     out["saturation"] = round(_clamp(_to_float(src.get("saturation"), 1.0), 0.0, 2.5), 3)
     out["volume"] = round(_clamp(_to_float(src.get("volume"), 1.0), 0.0, 2.0), 2)
     out["muted"] = bool(src.get("muted", False))
+    rot = _to_int(src.get("rotate"), 0) % 360
+    out["rotate"] = rot if rot in VALID_ROTATIONS else 0
+    for key in ("flip_h", "reverse", "stabilize", "denoise", "vignette"):
+        out[key] = bool(src.get(key, False))
+    out["sharpen"] = round(_clamp(_to_float(src.get("sharpen"), 0.0), 0.0, 1.0), 2)
+    out["audio_fade_in"] = round(_clamp(_to_float(src.get("audio_fade_in"), 0.0), 0.0, 5.0), 2)
+    out["audio_fade_out"] = round(_clamp(_to_float(src.get("audio_fade_out"), 0.0), 0.0, 5.0), 2)
 
     panels: List[Dict[str, Any]] = []
     if isinstance(src.get("panels"), list):
@@ -351,6 +384,23 @@ def clip_timeline_positions(items: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[
     return positions, round(cursor, 3)
 
 
+def frame_plan(items: Sequence[Dict[str, Any]], fps: int) -> List[Tuple[int, int]]:
+    """
+    ``[(délka, překryv s předchozím)]`` v celých snímcích. Zaokrouhlují se hranice na ose, ne délky, takže se
+    chyba u dlouhého střihu nesčítá a střihy zůstanou na beatu i pod titulky.
+    """
+    positions, _ = clip_timeline_positions(items)
+    out: List[Tuple[int, int]] = []
+    prev_end = 0
+    for i, p in enumerate(positions):
+        start, end = int(round(p["start_sec"] * fps)), int(round(p["end_sec"] * fps))
+        overlap = max(0, prev_end - start) if i and p["overlap_sec"] > 0 else 0
+        end = max(end, prev_end - overlap + max(2, overlap + 1))
+        out.append((end - (prev_end - overlap), overlap))
+        prev_end = end
+    return out
+
+
 def effective_project_duration(items: Sequence[Dict[str, Any]]) -> float:
     _, total = clip_timeline_positions(items)
     return total
@@ -402,22 +452,65 @@ def resolve_canvas_size(
 
 
 def detect_face_crop_x(db: Any, media_id: int, in_sec: float = 0.0, out_sec: Optional[float] = None) -> Optional[float]:
-    """Průměrná vodorovná pozice obličeje v daném úseku (0..1) pro chytrý 9:16 ořez."""
+    """Vodorovný střed obličejů v daném úseku (0..1 šířky záběru)."""
+    focus = detect_face_focus(db, media_id, in_sec, out_sec)
+    return round(_clamp(focus[0], 0.12, 0.88), 3) if focus else None
+
+
+def focus_to_crop(focus: float, size: float, window: float, anchor: float = 0.5) -> float:
+    """
+    Poloha bodu v záběru → podíl posunu ořezu (0 = okraj vlevo/nahoře, 1 = vpravo/dole), aby bod skončil
+    na ``anchor`` výřezu. Není to totéž číslo: obličej v 70 % šířky vyžaduje jiný posun podle toho, kolik se ořezává.
+    """
+    if size - window < 1:
+        return 0.5
+    return _clamp((focus * size - anchor * window) / (size - window), 0.0, 1.0)
+
+
+def face_crop_position(
+    focus: Tuple[float, float], src_size: Tuple[int, int], w: int, h: int, zoom: float = 1.0,
+    rotate: int = 0, flip_h: bool = False,
+) -> Tuple[float, float]:
+    """``(crop_x, crop_y)`` pro vyplnění ``w×h`` tak, aby obličej byl vodorovně uprostřed a svisle v horní polovině."""
+    fx, fy = focus
+    sw, sh = src_size
+    if rotate == 90:
+        fx, fy, sw, sh = 1 - fy, fx, sh, sw
+    elif rotate == 180:
+        fx, fy = 1 - fx, 1 - fy
+    elif rotate == 270:
+        fx, fy, sw, sh = fy, 1 - fx, sh, sw
+    if flip_h:
+        fx = 1 - fx
+    if sw <= 0 or sh <= 0:
+        return round(fx, 3), round(fy, 3)
+    k = max(w * zoom / sw, h * zoom / sh)
+    return (
+        round(focus_to_crop(fx, sw * k, w), 3),
+        round(focus_to_crop(fy, sh * k, h, anchor=0.42), 3),
+    )
+
+
+def detect_face_focus(
+    db: Any, media_id: int, in_sec: float = 0.0, out_sec: Optional[float] = None
+) -> Optional[Tuple[float, float]]:
+    """Střed obličejů ``(x, y)`` v úseku jako podíl rozměrů; větší obličeje váží víc než lidé v pozadí."""
     if db is None:
         return None
     try:
         conn = db._get_conn()
-        m = conn.execute("SELECT width, media_type FROM media_files WHERE id = ?", (int(media_id),)).fetchone()
+        m = conn.execute("SELECT width, height, media_type FROM media_files WHERE id = ?", (int(media_id),)).fetchone()
         if not m:
             return None
-        w = float(m["width"] or 0.0)
+        w, h = float(m["width"] or 0.0), float(m["height"] or 0.0)
         rows = conn.execute(
-            "SELECT timestamp_sec, bbox_json, det_score FROM faces WHERE media_id = ? ORDER BY det_score DESC LIMIT 40",
+            "SELECT timestamp_sec, bbox_json, det_score FROM faces WHERE media_id = ? AND not_face = 0 "
+            "ORDER BY det_score DESC LIMIT 400",
             (int(media_id),),
         ).fetchall()
     except Exception:
         return None
-    xs: List[float] = []
+    pts: List[Tuple[float, float, float]] = []
     for r in rows:
         ts = r["timestamp_sec"]
         if m["media_type"] == "video" and ts is not None and out_sec is not None:
@@ -426,17 +519,18 @@ def detect_face_crop_x(db: Any, media_id: int, in_sec: float = 0.0, out_sec: Opt
         try:
             box = json.loads(r["bbox_json"] or "[]")
             if len(box) >= 4:
-                x1, _, x2, _ = float(box[0]), float(box[1]), float(box[2]), float(box[3])
-                cx = (x1 + x2) / 2.0
-                if cx > 1.5 and w > 0:
-                    cx /= w
-                if 0.0 <= cx <= 1.0:
-                    xs.append(cx)
+                x1, y1, x2, y2 = (float(v) for v in box[:4])
+                if max(x2, y2) > 1.5 and w > 0 and h > 0:
+                    x1, x2, y1, y2 = x1 / w, x2 / w, y1 / h, y2 / h
+                cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                if 0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0:
+                    pts.append((cx, cy, max(1e-6, (x2 - x1) * (y2 - y1))))
         except Exception:
             continue
-    if not xs:
+    if not pts:
         return None
-    return round(_clamp(sum(xs) / len(xs), 0.12, 0.88), 3)
+    total = sum(p[2] for p in pts)
+    return sum(p[0] * p[2] for p in pts) / total, sum(p[1] * p[2] for p in pts) / total
 
 
 # ==============================================================================
@@ -501,7 +595,15 @@ def video_codec_args(ffmpeg: str, quality: str = "preview") -> List[str]:
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "27", "-threads", "2", "-pix_fmt", "yuv420p"]
 
 
-def _has_audio(ffmpeg: str, src: str) -> bool:
+def _probe(ffmpeg: str, src: str) -> Dict[str, Any]:
+    """Zvuk a barevný prostor zdroje: ``{"audio": bool, "transfer": "hlg" | "pq" | None, "tagged": bool}``."""
+    try:
+        key = f"probe:{src}:{os.stat(src).st_mtime_ns}"
+    except OSError:
+        key = f"probe:{src}"
+    if key in _CAPS:
+        return _CAPS[key]
+    out: Dict[str, Any] = {"audio": False, "transfer": None, "tagged": False}
     try:
         res = subprocess.run(
             [ffmpeg, "-hide_banner", "-nostdin", "-i", src],
@@ -514,8 +616,23 @@ def _has_audio(ffmpeg: str, src: str) -> bool:
             creationflags=CREATE_NO_WINDOW,
         )
     except Exception:
-        return False
-    return " Audio:" in (res.stderr or "")
+        return out
+    err = res.stderr or ""
+    out["audio"] = " Audio:" in err
+    video = next((ln for ln in err.splitlines() if " Video:" in ln), "")
+    if "arib-std-b67" in video:
+        out["transfer"] = "hlg"
+    elif "smpte2084" in video:
+        out["transfer"] = "pq"
+    out["tagged"] = bool(re.search(r"\b(bt709|bt470bg|smpte170m|bt2020)", video))
+    if len(_CAPS) > 4000:
+        _CAPS.clear()
+    _CAPS[key] = out
+    return out
+
+
+def _has_audio(ffmpeg: str, src: str) -> bool:
+    return bool(_probe(ffmpeg, src)["audio"])
 
 
 def probe_audio_duration(path: str) -> Optional[float]:
@@ -553,18 +670,33 @@ def probe_audio_duration(path: str) -> Optional[float]:
     return None
 
 
-def _run(cmd: List[str], cwd: Optional[str] = None, timeout: int = 1800) -> subprocess.CompletedProcess:
-    return subprocess.run(
+def _run(
+    cmd: List[str], cwd: Optional[str] = None, timeout: int = 6 * 3600, stop: Optional[threading.Event] = None
+) -> subprocess.CompletedProcess:
+    """Spustí ffmpeg; po ``stop`` ho hned ukončí (dřív „Zastavit“ čekalo, až běžící záběr doběhne)."""
+    proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
         creationflags=CREATE_NO_WINDOW,
         cwd=cwd,
     )
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            out, err = proc.communicate(timeout=0.25)
+            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            stopped = stop is not None and stop.is_set()
+            if stopped or time.monotonic() > deadline:
+                proc.kill()
+                proc.communicate()
+                if stopped:
+                    raise InterruptedError("Render byl zastaven.") from None
+                raise
 
 
 def _last_err(res: subprocess.CompletedProcess, default: str) -> str:
@@ -629,6 +761,66 @@ def _color_filter_parts(effects: Dict[str, Any]) -> List[str]:
     if abs(br) > 0.005 or abs(ct - 1.0) > 0.005 or abs(sat - 1.0) > 0.005:
         parts.append(f"eq=brightness={br:.3f}:contrast={ct:.3f}:saturation={sat:.3f}")
     return parts
+
+
+COLOR_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+
+
+def _source_filters(ffmpeg: str, src: str, is_photo: bool, height: int, effects: Dict[str, Any]) -> List[str]:
+    """Úpravy zdroje před ořezem: HDR → SDR, otočení, zrcadlení, stabilizace, odšumění."""
+    parts: List[str] = []
+    info = _probe(ffmpeg, src)
+    if info["transfer"] and _ffmpeg_has(ffmpeg, "filters", "zscale") and _ffmpeg_has(ffmpeg, "filters", "tonemap"):
+        # Videa z iPhonu (HLG) a nových mobilů (PQ) by jinak vyšla vybledlá
+        parts.append(
+            "zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:param=0.5:desat=0,"
+            "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+        )
+    elif not is_photo and not info["tagged"] and height >= 720:
+        parts.append("setparams=colorspace=bt709")  # HD bez značky je bt709, ffmpeg by hádal bt601
+    if effects.get("stabilize") and not is_photo:
+        parts.append("deshake=rx=32:ry=32:edge=mirror")
+    if effects.get("denoise"):
+        parts.append("hqdn3d=3:2.5:5:4")
+    rot = int(effects.get("rotate") or 0)
+    if rot:
+        parts.append({90: "transpose=clock", 180: "hflip,vflip", 270: "transpose=cclock"}[rot])
+    if effects.get("flip_h"):
+        parts.append("hflip")
+    return parts
+
+
+def _finish_filters(effects: Dict[str, Any]) -> List[str]:
+    """Úpravy hotového výřezu: barvy, doostření, vinětace."""
+    parts = _color_filter_parts(effects)
+    sharp = float(effects.get("sharpen") or 0.0)
+    if sharp > 0.01:
+        parts.append(f"unsharp=5:5:{0.3 + 1.2 * sharp:.2f}:5:5:0")
+    if effects.get("vignette"):
+        parts.append("vignette=PI/4.5")
+    return parts
+
+
+def _audio_chain(length: float, speed: float, volume: float, effects: Optional[Dict[str, Any]] = None) -> str:
+    """Zvuk jednoho vstupu přesně na délku slotu (rychlost, pozpátku, hlasitost, náběh a doznění)."""
+    eff = effects or {}
+    ac: List[str] = []
+    if eff.get("reverse"):
+        ac.append("areverse")
+    tempo = _atempo_chain(speed)
+    if tempo:
+        ac.append(tempo)
+    if abs(volume - 1.0) > 0.01:
+        ac.append(f"volume={volume:.3f}")
+    ac += ["aresample=48000", "aformat=channel_layouts=stereo"]
+    fin = min(float(eff.get("audio_fade_in") or 0.0), length)
+    fout = min(float(eff.get("audio_fade_out") or 0.0), length)
+    if fin > 0.01:
+        ac.append(f"afade=t=in:st=0:d={fin:.3f}")
+    ac += [f"apad=whole_dur={length:.4f}", f"atrim=0:{length:.4f}", "asetpts=PTS-STARTPTS"]
+    if fout > 0.01:
+        ac.append(f"afade=t=out:st={length - fout:.3f}:d={fout:.3f}")
+    return ",".join(ac)
 
 
 def _cover_crop_filter(w: int, h: int, crop_x: float, crop_y: float, zoom: float = 1.0) -> str:
@@ -748,24 +940,38 @@ def _panel_video_chain(
     speed: float,
     color_parts: List[str],
     bg_hex: str,
-    pad_short: bool = False,
+    source_parts: Sequence[str] = (),
+    reverse: bool = False,
 ) -> List[str]:
-    """Vytvoří filter_complex řetězec pro jeden obrazový vstup (celý záběr nebo 1 panel split-screenu)."""
+    """
+    Vytvoří filter_complex řetězec pro jeden obrazový vstup (celý záběr nebo 1 panel split-screenu).
+    Výstup má vždy přesně ``round(length * fps)`` snímků: kratší zdroj podrží poslední snímek.
+    """
     filters: List[str] = []
+    frames = max(1, int(round(length * fps)))
+    exact = [f"trim=end_frame={frames}", "setpts=PTS-STARTPTS"]
+    exact_tail = ["setsar=1", *exact, "scale=out_color_matrix=bt709:out_range=tv", "format=yuv420p"]
     pre: List[str] = []
-    if not is_photo and abs(speed - 1.0) > 1e-3:
-        pre.append(f"setpts=PTS/{speed:.4f}")
-    if not is_photo and pad_short:
-        pre.append(f"tpad=stop_mode=clone:stop_duration={length:.3f}")
+    if is_photo:
+        if ken_burns == "none":
+            pre.append(f"fps={fps}")
+        pre += source_parts
+    else:
+        # Začátek na nule: proměnlivá frekvence z mobilu a první snímek až po bodu „in“ jinak posunou obraz proti zvuku
+        pre.append("setpts=PTS-STARTPTS" if abs(speed - 1.0) <= 1e-3 else f"setpts=(PTS-STARTPTS)/{speed:.4f}")
+        pre.append(f"fps={fps}")
+        pre += source_parts
+        if reverse:
+            box = f"{max(w, h) * 2}"
+            pre += [f"scale=w=min(iw\\,{box}):h=min(ih\\,{box}):force_original_aspect_ratio=decrease", "format=yuv420p", "reverse"]
+        pre.append(f"tpad=stop_mode=clone:stop_duration={length + 1:.3f}")
 
     if ken_burns != "none":
-        if not is_photo:
-            pre.append(f"fps={fps}")
         up_w, up_h = _ken_burns_upscale(w, h, is_photo)
         zp = _ken_burns_zoompan_filter(
             w, h, length, fps, ken_burns, is_photo=is_photo, zoom=zoom, crop_x=crop_x, crop_y=crop_y
         )
-        tail = [zp] + list(color_parts) + ["setsar=1", f"trim=duration={length:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"]
+        tail = [zp] + list(color_parts) + exact_tail
         if fit_mode == "blur_bg":
             pre_str = (",".join(pre) + ",") if pre else ""
             blur_r = max(12, min(48, int(round(24 * up_w / max(1, w)))))
@@ -792,7 +998,7 @@ def _panel_video_chain(
             _ken_burns_filter(
                 w, h, length, fps, ken_burns, is_photo=is_photo, zoom=zoom, crop_x=crop_x, crop_y=crop_y
             )
-        ] + list(color_parts) + ["setsar=1", f"trim=duration={length:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"]
+        ] + list(color_parts) + exact_tail
         filters.append(f"[{in_label}]{','.join(chain)}[{out_label}]")
         return filters
 
@@ -810,7 +1016,7 @@ def _panel_video_chain(
         )
         filters.append(
             f"[_bg2_{out_label}][_fg2_{out_label}]overlay=(W-w)/2:(H-h)/2:shortest=1{zoom_str},"
-            f"setsar=1,fps={fps},trim=duration={length:.3f},setpts=PTS-STARTPTS,format=yuv420p[{out_label}]"
+            f"{','.join(exact_tail)}[{out_label}]"
         )
         return filters
 
@@ -823,9 +1029,32 @@ def _panel_video_chain(
         if float(zoom) > 1.001:
             chain.append(_cover_crop_filter(w, h, crop_x, crop_y, zoom))
     chain.extend(color_parts)
-    chain.extend(["setsar=1", f"fps={fps}", f"trim=duration={length:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"])
+    chain.extend(exact_tail)
     filters.append(f"[{in_label}]{','.join(chain)}[{out_label}]")
     return filters
+
+
+def _photo_for_ffmpeg(src: str, folder: Path) -> str:
+    """
+    Fotka jako otočené RGB: ffmpeg neotáčí podle EXIF a HEIC ani RAW nepřečte.
+    Když ji neotevře ani Pillow, vrátí se původní cesta a chybu ohlásí ffmpeg.
+    """
+    try:
+        with Image.open(src) as im:
+            im.draft("RGB", (3840, 3840))
+            img = ImageOps.exif_transpose(im)
+            if img.mode in ("RGBA", "LA", "P"):
+                rgba = img.convert("RGBA")
+                img = Image.new("RGB", rgba.size, (0, 0, 0))
+                img.paste(rgba, mask=rgba.getchannel("A"))
+            img = img.convert("RGB")
+            img.thumbnail((4096, 4096), Image.Resampling.LANCZOS)
+            out = folder / f"photo_{uuid.uuid4().hex}.jpg"
+            img.save(out, "JPEG", quality=95, subsampling=0)
+        return str(out)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Fotku %s nelze připravit pro render: %s", src, exc)
+        return src
 
 
 def _build_slot_command(
@@ -838,6 +1067,7 @@ def _build_slot_command(
     size: Tuple[int, int],
     fps: int,
     quality: str,
+    frames: Optional[int] = None,
 ) -> Tuple[Optional[List[str]], Optional[str]]:
     """
     Sestaví FFmpeg příkaz pro jeden slot časové osy — buď klasický záběr, nebo
@@ -846,12 +1076,34 @@ def _build_slot_command(
     w, h = size
     eff = normalize_clip_effects(item.get("effects"))
     length = max(0.15, float(item.get("length_sec") or effective_clip_length(item["in_sec"], item["out_sec"], eff)))
+    frames = frames or max(2, int(round(length * fps)))
+    length = frames / fps
     bg_hex = str(settings.get("split_bg") or "#0b0d14")
-    audio_br = "192k" if quality == "final" else "96k"
+    # Mezisoubory mají zvuk bez komprese: AAC přidává na začátek i konec každého dílu ticho a obraz se rozjíždí
+    out_args = [
+        *video_codec_args(ffmpeg, quality), *COLOR_TAGS, "-video_track_timescale", "90000",
+        "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", "-frames:v", str(frames), dst,
+    ]
+
+    def position(spec: Dict[str, Any], e: Dict[str, Any], box: Tuple[int, int], t_in: float, t_out: float, use_face: bool) -> Tuple[float, float]:
+        cy = float(e["crop_y"])
+        if e["crop_x"] is not None:
+            return float(e["crop_x"]), cy
+        focus = detect_face_focus(db, int(spec["media_id"]), t_in, t_out) if use_face else None
+        if focus is None:
+            return 0.5, cy
+        dims = (int(spec.get("width") or 0), int(spec.get("height") or 0))
+        if not all(dims) and db is not None:
+            r = db._get_conn().execute("SELECT width, height FROM media_files WHERE id = ?", (int(spec["media_id"]),)).fetchone()
+            dims = (int(r["width"] or 0), int(r["height"] or 0)) if r else (0, 0)
+        x, y = face_crop_position(focus, dims, box[0], box[1], float(e["zoom"]), int(e["rotate"]), bool(e["flip_h"]))
+        return x, (y if abs(cy - 0.5) < 1e-3 else cy)
 
     src0, exists0 = resolve_item_path(config, item)
     if not exists0:
         return None, f"{item['filename']}: disk není připojený"
+    if item.get("media_type") == "photo":
+        src0 = _photo_for_ffmpeg(src0, Path(dst).parent)
 
     # Zkontroluj split-screen panely (1 nebo 2 další média vedle primárního) — zachovej obohacená metadata (rel_path, source_id…)
     raw_panels = ((item.get("effects") or {}).get("panels") if isinstance(item.get("effects"), dict) else None) or []
@@ -872,6 +1124,8 @@ def _build_slot_command(
                 merged_p.update(dict(row))
         p_src, p_ok = resolve_item_path(config, merged_p) if merged_p.get("rel_path") else ("", False)
         if p_ok:
+            if merged_p.get("media_type") == "photo":
+                p_src = _photo_for_ffmpeg(p_src, Path(dst).parent)
             resolved_panels.append((merged_p, p_src))
 
     is_split = len(resolved_panels) >= 1
@@ -883,18 +1137,19 @@ def _build_slot_command(
         speed = float(eff["speed"])
         raw_dur = max(0.15, float(item["out_sec"]) - float(item["in_sec"]))
         fit = eff["fit_mode"] if eff["fit_mode"] != "auto" else settings["fit_mode"]
-        cx = eff["crop_x"]
-        if cx is None and eff.get("auto_face_crop") and (fit == "cover" or float(eff["zoom"]) > 1.001 or eff["ken_burns"] in ("zoom_in", "zoom_out")):
-            cx = detect_face_crop_x(db, int(item["media_id"]), float(item["in_sec"]), float(item["out_sec"]))
-        cx = 0.5 if cx is None else float(cx)
-        cy = float(eff["crop_y"])
+        cx, cy = position(
+            item, eff, (w, h), float(item["in_sec"]), float(item["out_sec"]),
+            bool(eff.get("auto_face_crop")) and (fit == "cover" or float(eff["zoom"]) > 1.001 or eff["ken_burns"] in ("zoom_in", "zoom_out")),
+        )
+        reverse = bool(eff["reverse"]) and not is_photo and length <= MAX_REVERSE_SEC + 0.05
+        eff = {**eff, "reverse": reverse}
         has_a = (not is_photo) and (not eff["muted"]) and float(eff["volume"]) > 0.001 and _has_audio(ffmpeg, src0)
 
         if is_photo:
             if eff["ken_burns"] != "none":
                 cmd += ["-i", src0]
             else:
-                cmd += ["-loop", "1", "-t", f"{length:.3f}", "-i", src0]
+                cmd += ["-loop", "1", "-framerate", str(fps), "-i", src0]
         else:
             cmd += ["-ss", f"{float(item['in_sec']):.3f}", "-t", f"{raw_dur:.3f}", "-i", src0]
 
@@ -904,27 +1159,18 @@ def _build_slot_command(
         fc.extend(
             _panel_video_chain(
                 "0:v:0", "vout", w, h, length, fps, is_photo, fit, cx, cy, float(eff["zoom"]),
-                str(eff["ken_burns"]), speed, _color_filter_parts(eff), bg_hex,
+                str(eff["ken_burns"]), speed, _finish_filters(eff), bg_hex,
+                source_parts=_source_filters(ffmpeg, src0, is_photo, int(item.get("height") or 0), eff), reverse=reverse,
             )
         )
         if has_a:
-            ac: List[str] = []
-            at = _atempo_chain(speed)
-            if at:
-                ac.append(at)
-            if abs(float(eff["volume"]) - 1.0) > 0.01:
-                ac.append(f"volume={float(eff['volume']):.3f}")
-            ac.extend([f"aresample=48000", f"atrim=0:{length:.3f}", "asetpts=PTS-STARTPTS", f"apad=whole_dur={length:.3f}"])
-            fc.append(f"[0:a:0]{','.join(ac)}[aout]")
+            fc.append(f"[0:a:0]{_audio_chain(length, speed, float(eff['volume']), eff)}[aout]")
         else:
-            fc.append(f"[1:a:0]atrim=0:{length:.3f},asetpts=PTS-STARTPTS[aout]")
+            fc.append(f"[1:a:0]atrim=0:{length:.4f},asetpts=PTS-STARTPTS[aout]")
 
         cmd += [
             "-filter_complex", ";".join(fc),
-            "-map", "[vout]", "-map", "[aout]",
-            *video_codec_args(ffmpeg, quality),
-            "-c:a", "aac", "-b:a", audio_br, "-ar", "48000", "-ac", "2",
-            "-t", f"{length:.3f}", "-movflags", "+faststart", dst,
+            "-map", "[vout]", "-map", "[aout]", *out_args,
         ]
         return cmd, None
 
@@ -957,21 +1203,18 @@ def _build_slot_command(
             if p_eff["ken_burns"] != "none":
                 cmd += ["-i", p_src]
             else:
-                cmd += ["-loop", "1", "-t", f"{length:.3f}", "-i", p_src]
+                cmd += ["-loop", "1", "-framerate", str(fps), "-i", p_src]
         else:
             cmd += ["-ss", f"{p_in:.3f}", "-t", f"{p_trim:.3f}", "-i", p_src]
 
-        cx = p_eff["crop_x"]
-        if cx is None:
-            cx = detect_face_crop_x(db, int(spec["media_id"]), p_in, p_in + p_trim)
-        cx = 0.5 if cx is None else float(cx)
-        cy = float(p_eff["crop_y"])
+        cx, cy = position(spec, p_eff, (cell_w, cell_h), p_in, p_in + p_trim, True)
         # Uvnitř split-screen buňky vždy vyplnit buňku (cover), ať tam nejsou dvojité pruhy
         fc.extend(
             _panel_video_chain(
                 f"{idx}:v:0", f"p{idx}", cell_w, cell_h, length, fps, p_is_photo, "cover",
                 cx, cy, float(p_eff["zoom"]), str(p_eff["ken_burns"]), p_speed,
-                _color_filter_parts(p_eff), bg_hex, pad_short=True,
+                _finish_filters(p_eff), bg_hex,
+                source_parts=_source_filters(ffmpeg, p_src, p_is_photo, int(spec.get("height") or 0), p_eff),
             )
         )
 
@@ -988,38 +1231,23 @@ def _build_slot_command(
         nxt = "vout" if idx == k - 1 else f"canvas{idx + 1}"
         fc.append(f"[canvas{idx}][p{idx}]overlay=x={x}:y=0:shortest=1[{nxt}]")
 
+    fades = {k_: eff[k_] for k_ in ("audio_fade_in", "audio_fade_out")}
     if not audio_inputs:
         cmd += ["-f", "lavfi", "-t", f"{length:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
         fc.append(f"[{k}:a:0]atrim=0:{length:.3f},asetpts=PTS-STARTPTS[aout]")
     elif len(audio_inputs) == 1:
         a_idx, a_sp, a_vol = audio_inputs[0]
-        ac = []
-        at = _atempo_chain(a_sp)
-        if at:
-            ac.append(at)
-        if abs(a_vol - 1.0) > 0.01:
-            ac.append(f"volume={a_vol:.3f}")
-        ac.extend(["aresample=48000", f"atrim=0:{length:.3f}", "asetpts=PTS-STARTPTS", f"apad=whole_dur={length:.3f}"])
-        fc.append(f"[{a_idx}:a:0]{','.join(ac)}[aout]")
+        fc.append(f"[{a_idx}:a:0]{_audio_chain(length, a_sp, a_vol, fades)}[aout]")
     else:
         alabels: List[str] = []
         for j, (a_idx, a_sp, a_vol) in enumerate(audio_inputs):
-            ac = []
-            at = _atempo_chain(a_sp)
-            if at:
-                ac.append(at)
-            ac.append(f"volume={a_vol:.3f}")
-            ac.extend(["aresample=48000", f"atrim=0:{length:.3f}", "asetpts=PTS-STARTPTS", f"apad=whole_dur={length:.3f}"])
-            fc.append(f"[{a_idx}:a:0]{','.join(ac)}[pa{j}]")
+            fc.append(f"[{a_idx}:a:0]{_audio_chain(length, a_sp, a_vol, fades)}[pa{j}]")
             alabels.append(f"[pa{j}]")
         fc.append(f"{''.join(alabels)}amix=inputs={len(alabels)}:duration=first:normalize=0[aout]")
 
     cmd += [
         "-filter_complex", ";".join(fc),
-        "-map", "[vout]", "-map", "[aout]",
-        *video_codec_args(ffmpeg, quality),
-        "-c:a", "aac", "-b:a", audio_br, "-ar", "48000", "-ac", "2",
-        "-t", f"{length:.3f}", "-movflags", "+faststart", dst,
+        "-map", "[vout]", "-map", "[aout]", *out_args,
     ]
     return cmd, None
 
@@ -1035,6 +1263,10 @@ def _join_segments(
     out_path: Path,
     quality: str,
     tmp: Path,
+    overlaps: Optional[Sequence[float]] = None,
+    fade_out: float = 0.0,
+    fps: int = 30,
+    stop: Optional[threading.Event] = None,
 ) -> float:
     """
     Spojí vyrenderované sloty do jednoho videa.
@@ -1047,14 +1279,15 @@ def _join_segments(
     )
     first_fade = str(parts[0][2].get("transition") or "none") in ("fade", "fadeblack", "fadewhite")
 
-    if not has_xfade and not first_fade:
+    audio_br = "256k" if quality == "final" else "128k"
+    if not has_xfade and not first_fade and fade_out < 0.05:
         listing = tmp / "list.txt"
         listing.write_text("".join(f"file '{p.as_posix()}'\n" for p, _, _ in parts), encoding="utf-8")
         res = _run([
             ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-f", "concat", "-safe", "0", "-i", str(listing),
-            "-c", "copy", "-movflags", "+faststart", str(out_path),
-        ])
+            "-c:v", "copy", "-c:a", "aac", "-b:a", audio_br, "-movflags", "+faststart", str(out_path),
+        ], stop=stop)
         if res.returncode != 0 or not out_path.is_file():
             raise RuntimeError(_last_err(res, "ffmpeg selhal při spojování záběrů"))
         return round(sum(d for _, d, _ in parts), 3)
@@ -1079,32 +1312,41 @@ def _join_segments(
         _, seg_dur, eff = parts[i]
         tr = str(eff.get("transition") or "none")
         ov = 0.0
-        if tr != "none":
+        if overlaps is not None:
+            ov = float(overlaps[i])
+        elif tr != "none":
             max_ov = min(cur_dur, seg_dur) * 0.45
             wanted = float(eff.get("transition_sec") or 0.45)
             ov = round(min(wanted, max_ov), 3) if max_ov >= 0.08 else 0.0
 
         nv = f"vx{i}"
         na = f"ax{i}"
-        if ov >= 0.08 and _ffmpeg_has(ffmpeg, "filters", "xfade"):
-            offset = max(0.0, cur_dur - ov)
-            fc.append(f"[{cur_v}][{i}:v:0]xfade=transition={tr}:duration={ov:.3f}:offset={offset:.3f}[{nv}]")
-            fc.append(f"[{cur_a}][{i}:a:0]acrossfade=d={ov:.3f}:c1=tri:c2=tri[{na}]")
+        if ov >= 0.05 and tr != "none" and _ffmpeg_has(ffmpeg, "filters", "xfade"):
+            offset = max(0.0, cur_dur - ov - 0.002)  # těsně před hranicí snímku, ať zaokrouhlení nepřidá snímek
+            fc.append(f"[{cur_v}][{i}:v:0]xfade=transition={tr}:duration={ov:.6f}:offset={offset:.6f}[{nv}]")
+            fc.append(f"[{cur_a}][{i}:a:0]acrossfade=d={ov:.4f}:c1=tri:c2=tri[{na}]")
             cur_dur = cur_dur + seg_dur - ov
         else:
-            fc.append(f"[{cur_v}][{cur_a}][{i}:v:0][{i}:a:0]concat=n=2:v=1:a=1[{nv}][{na}]")
+            # concat mění časovou základnu a snímkovou frekvenci; bez srovnání by další xfade celý render shodil
+            fc.append(f"[{cur_v}][{cur_a}][{i}:v:0][{i}:a:0]concat=n=2:v=1:a=1[{nv}c][{na}]")
+            fc.append(f"[{nv}c]fps={fps},settb=1/90000[{nv}]")
             cur_dur = cur_dur + seg_dur
         cur_v, cur_a = nv, na
 
-    audio_br = "192k" if quality == "final" else "128k"
+    if fade_out >= 0.05:
+        fd = min(fade_out, cur_dur)
+        fc.append(f"[{cur_v}]fade=t=out:st={cur_dur - fd:.3f}:d={fd:.3f}[vend]")
+        fc.append(f"[{cur_a}]afade=t=out:st={cur_dur - fd:.3f}:d={fd:.3f}[aend]")
+        cur_v, cur_a = "vend", "aend"
+
     cmd += [
         "-filter_complex", ";".join(fc),
         "-map", f"[{cur_v}]", "-map", f"[{cur_a}]",
-        *video_codec_args(ffmpeg, quality),
+        *video_codec_args(ffmpeg, quality), *COLOR_TAGS,
         "-c:a", "aac", "-b:a", audio_br, "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", str(out_path),
     ]
-    res = _run(cmd)
+    res = _run(cmd, stop=stop)
     if res.returncode != 0 or not out_path.is_file():
         raise RuntimeError(_last_err(res, "ffmpeg selhal při přechodech mezi záběry"))
     return round(cur_dur, 3)
@@ -1135,9 +1377,23 @@ def _esc_ass(text: str) -> str:
     return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
 
 
-def _wrap_reels_lines(text: str, max_chars: int = 24) -> str:
-    lines = textwrap.wrap(text.strip(), max_chars) or [text.strip()]
-    return "\\N".join(lines[:3])
+def split_long_cues(cues: Sequence[Dict[str, Any]], max_chars: int, max_lines: int = 2) -> List[Dict[str, Any]]:
+    """Dlouhou větu rozdělí na víc titulků za sebou (čas podle počtu znaků); dřív se text za třetím řádkem ztratil."""
+    out: List[Dict[str, Any]] = []
+    for cue in cues:
+        text = " ".join(str(cue.get("text") or "").split())
+        lines = textwrap.wrap(text, max_chars)
+        if not lines:
+            continue
+        blocks = [lines[i : i + max_lines] for i in range(0, len(lines), max_lines)]
+        s, e = float(cue["start"]), float(cue["end"])
+        sizes = [sum(len(x) for x in b) for b in blocks]
+        t = s
+        for b, n in zip(blocks, sizes):
+            end = t + (e - s) * n / max(1, sum(sizes))
+            out.append({**cue, "start": t, "end": end, "lines": b, "text": " ".join(b)})
+            t = end
+    return out
 
 
 def build_ass_content(
@@ -1171,7 +1427,7 @@ def build_ass_content(
         "ScriptType: v4.00+",
         f"PlayResX: {width}",
         f"PlayResY: {height}",
-        "WrapStyle: 2",
+        "WrapStyle: 0",
         "ScaledBorderAndShadow: yes",
         "",
         "[V4+ Styles]",
@@ -1190,23 +1446,24 @@ def build_ass_content(
     lines = [header]
 
     # 1) Dynamické Reels titulky
-    max_chars = 22 if height > width else 38
-    for cue in subtitle_cues:
-        txt = str(cue.get("text") or "").strip()
-        if not txt:
-            continue
+    upper = sub_style == "reels_bold"
+    max_chars = int(_clamp((width - 2 * margin_h) / (sub_size * (0.74 if upper else 0.6)), 10, 42))
+    for cue in split_long_cues(subtitle_cues, max_chars):
         s = float(cue["start"])
         e = float(cue["end"])
         if e <= s + 0.05:
             continue
         if sub_style == "karaoke":
-            words = txt.split()
+            words = [w for ln in cue["lines"] for w in ln.split()]
+            breaks = {sum(len(ln.split()) for ln in cue["lines"][: k + 1]) for k in range(len(cue["lines"]) - 1)}
             if len(words) > 1:
                 # Zvýrazňování jednotlivých slov po krocích (funguje i v libass bez externích skriptů)
-                step = (e - s) / len(words)
+                # Delší slovo trvá déle: čas podle počtu písmen, ne rovným dílem
+                marks = [s]
+                for w_txt in words:
+                    marks.append(marks[-1] + (e - s) * (len(w_txt) + 1) / (sum(map(len, words)) + len(words)))
                 for wi in range(len(words)):
-                    ws = s + wi * step
-                    we = s + (wi + 1) * step if wi < len(words) - 1 else e
+                    ws, we = marks[wi], (marks[wi + 1] if wi < len(words) - 1 else e)
                     styled = []
                     for j, w_txt in enumerate(words):
                         ew = _esc_ass(w_txt)
@@ -1214,10 +1471,10 @@ def build_ass_content(
                             styled.append(f"{{\\c{sub_hi}\\fscx108\\fscy108}}{ew}{{\\c{sub_col}\\fscx100\\fscy100}}")
                         else:
                             styled.append(ew)
-                    joined_w = " ".join(styled)
+                    joined_w = "".join(("\\N" if j in breaks else " " if j else "") + t for j, t in enumerate(styled))
                     lines.append(f"Dialogue: 1,{_ass_ts(ws)},{_ass_ts(we)},ReelsSub,,0,0,0,,{joined_w}")
                 continue
-        body = _wrap_reels_lines(_esc_ass(txt.upper() if sub_style == "reels_bold" else txt), max_chars=max_chars)
+        body = "\\N".join(_esc_ass(ln.upper() if upper else ln) for ln in cue["lines"])
         tag = "{\\fad(80,80)}"
         lines.append(f"Dialogue: 1,{_ass_ts(s)},{_ass_ts(e)},ReelsSub,,0,0,0,,{tag}{body}")
 
@@ -1333,6 +1590,7 @@ def _final_mix_pass(
     subtitle_cues: List[Dict[str, Any]],
     quality: str,
     tmp: Path,
+    stop: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Přimíchá hudbu, voiceover(y) s auto-duckingem, textové vrstvy a Reels titulky."""
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(joined)]
@@ -1341,6 +1599,8 @@ def _final_mix_pass(
     music_idx: Optional[int] = None
     if music_info and Path(str(music_info.get("path") or "")).is_file():
         off = max(0.0, float(music_info.get("offset_sec") or 0.0))
+        if settings.get("music_loop", True):
+            cmd += ["-stream_loop", "-1"]  # skladba kratší než střih začne znovu, místo aby půlka videa byla potichu
         cmd += ["-ss", f"{off:.3f}", "-i", str(music_info["path"])]
         music_idx = next_idx
         next_idx += 1
@@ -1454,18 +1714,22 @@ def _final_mix_pass(
     if len(a_tracks) == 1:
         a_map = a_tracks[0]
     else:
-        lim = ",alimiter=limit=0.95" if _ffmpeg_has(ffmpeg, "filters", "alimiter") else ""
+        lim = ",alimiter=limit=0.95:level=disabled" if _ffmpeg_has(ffmpeg, "filters", "alimiter") else ""
         fc.append(f"{''.join(a_tracks)}amix=inputs={len(a_tracks)}:duration=first:normalize=0{lim}[aout]")
         a_map = "[aout]"
 
-    audio_br = "192k" if quality == "final" else "128k"
+    if settings.get("normalize_audio") and _ffmpeg_has(ffmpeg, "filters", "loudnorm"):
+        fc.append(f"{a_map}loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[anorm]")
+        a_map = "[anorm]"
+
+    audio_br = "256k" if quality == "final" else "128k"
     if fc:
         cmd += ["-filter_complex", ";".join(fc)]
     cmd += ["-map", v_map, "-map", a_map]
-    cmd += video_codec_args(ffmpeg, quality) if reencode_v else ["-c:v", "copy"]
+    cmd += [*video_codec_args(ffmpeg, quality), *COLOR_TAGS] if reencode_v else ["-c:v", "copy"]
     cmd += ["-c:a", "aac", "-b:a", audio_br, "-ar", "48000", "-ac", "2", "-t", f"{total:.3f}", "-movflags", "+faststart", str(out_path)]
 
-    res = _run(cmd, cwd=str(tmp))
+    res = _run(cmd, cwd=str(tmp), stop=stop)
     if res.returncode != 0 or not out_path.is_file():
         raise RuntimeError(_last_err(res, "ffmpeg selhal při míchání zvuku, textů a titulků"))
 
@@ -1534,6 +1798,7 @@ def render_project_video(
     if subtitles and settings.get("subtitle_source") != "none":
         sub_cues = subs_mod.project_cues(db, project, source=str(settings.get("subtitle_source") or "auto"))
 
+    plan = frame_plan(items, fps)
     steps = len(items) + 2
     done = [0]
     lock = threading.Lock()
@@ -1550,19 +1815,33 @@ def render_project_video(
         def render_one(n: int, it: Dict[str, Any]) -> Tuple[int, Optional[Path], float, Dict[str, Any], Optional[str]]:
             if stop_event.is_set():
                 return n, None, 0.0, {}, None
-            part = tmp / f"{n:04d}.mp4"
+            part = tmp / f"{n:04d}.mov"
             eff = normalize_clip_effects(it.get("effects"))
-            length = max(0.15, float(it.get("length_sec") or effective_clip_length(it["in_sec"], it["out_sec"], eff)))
-            cmd, err = _build_slot_command(ffmpeg, config, db, it, settings, str(part), size, fps, quality)
+            frames = plan[n - 1][0]
+            length = frames / fps
+            cmd, err = _build_slot_command(ffmpeg, config, db, it, settings, str(part), size, fps, quality, frames)
+            if cmd is not None and not err:
+                res = _run(cmd, stop=stop_event)
+                if res.returncode != 0 or not part.is_file() or part.stat().st_size == 0:
+                    err = f"{it['filename']}: {_last_err(res, 'ffmpeg selhal')}"
             if err or cmd is None:
+                # Černé místo stejné délky: kdyby záběr vypadl úplně, posunou se titulky, texty i střihy do hudby
+                res = _run([
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", f"color=c=black:s={size[0]}x{size[1]}:r={fps}",
+                    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{length:.4f}",
+                    *video_codec_args(ffmpeg, quality), *COLOR_TAGS, "-video_track_timescale", "90000",
+                    "-c:a", "pcm_s16le", "-frames:v", str(frames), str(part),
+                ], stop=stop_event)
                 tick(it["filename"])
-                return n, None, 0.0, eff, f"#{n} {err or 'nelze zpracovat'}"
-            res = _run(cmd)
+                ok = res.returncode == 0 and part.is_file()
+                return n, part if ok else None, length, eff, f"#{n} {err or 'nelze zpracovat'}"
             tick(it["filename"])
-            if res.returncode != 0 or not part.is_file() or part.stat().st_size == 0:
-                return n, None, 0.0, eff, f"#{n} {it['filename']}: {_last_err(res, 'ffmpeg selhal')}"
+            if eff["reverse"] and it.get("media_type") == "video" and length > MAX_REVERSE_SEC + 0.05:
+                notes.append(f"#{n} {it['filename']}: pozpátku jde nejvýš {MAX_REVERSE_SEC:.0f} s, záběr běží popředu")
             return n, part, length, eff, None
 
+        notes: List[str] = []
         with ThreadPoolExecutor(max_workers=render_workers(quality)) as pool:
             results = sorted(pool.map(lambda a: render_one(*a), enumerate(items, start=1)), key=lambda r: r[0])
 
@@ -1575,20 +1854,36 @@ def render_project_video(
                 skipped.append(err)
             if part is not None:
                 parts.append((part, seg_len, eff))
-        if not parts:
+        failed = sum(1 for r in results if r[4])
+        if failed == len(results) or len(parts) != len(results):
             raise RuntimeError("Žádný záběr se nepodařilo zpracovat: " + "; ".join(skipped))
 
         need_mix = bool(music_info) or bool(valid_vos) or bool(ov_list) or bool(sub_cues)
-        joined = (tmp / "joined.mp4") if need_mix else out_path
-        total = _join_segments(ffmpeg, parts, joined, quality=quality, tmp=tmp)
+        need_mix = need_mix or bool(settings["normalize_audio"])
+        # Hotové video se vymění až celé: zastavený nebo nepovedený render nesmí zničit to předchozí
+        part_out = out_path.with_name(out_path.stem + ".part.mp4")
+        joined = (tmp / "joined.mp4") if need_mix else part_out
+        try:
+            total = _join_segments(
+                ffmpeg, parts, joined, quality=quality, tmp=tmp, overlaps=[ov / fps for _n, ov in plan],
+                fade_out=float(settings["fade_out_sec"]), fps=fps, stop=stop_event,
+            )
+        except BaseException:
+            part_out.unlink(missing_ok=True)
+            raise
         tick("přechody a spojení")
 
         mix_meta: Dict[str, Any] = {"graphics": None, "voiceovers": 0, "ducking": False}
         if need_mix:
-            mix_meta = _final_mix_pass(
-                ffmpeg, joined, out_path.resolve(), total, size, settings,
-                music_info, valid_vos, ov_list, sub_cues, quality, tmp,
-            )
+            try:
+                mix_meta = _final_mix_pass(
+                    ffmpeg, joined, part_out.resolve(), total, size, settings,
+                    music_info, valid_vos, ov_list, sub_cues, quality, tmp, stop=stop_event,
+                )
+            except BaseException:
+                part_out.unlink(missing_ok=True)
+                raise
+        os.replace(part_out, out_path)
         tick("hotovo")
 
     split_count = sum(1 for it in items if len((it.get("effects") or {}).get("panels") or []) > 0)
@@ -1600,9 +1895,10 @@ def render_project_video(
         "height": size[1],
         "fps": fps,
         "aspect_ratio": settings["aspect_ratio"],
-        "clips": len(parts),
+        "clips": len(parts) - failed,
         "split_clips": split_count,
         "skipped": skipped,
+        "notes": notes,
         "music": music_info.get("name") if music_info else None,
         "audio_mode": music_info.get("audio_mode") if music_info else "original",
         "voiceovers": mix_meta["voiceovers"],
@@ -1769,6 +2065,10 @@ __all__ = [
     "VALID_TRANSITIONS",
     "build_ass_content",
     "clip_timeline_positions",
+    "detect_face_focus",
+    "face_crop_position",
+    "frame_plan",
+    "split_long_cues",
     "detect_face_crop_x",
     "effective_clip_length",
     "effective_project_duration",

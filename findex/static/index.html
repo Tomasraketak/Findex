@@ -120,6 +120,7 @@
         <svg class="icon"><use href="#i-spark"/></svg>
         <span>AI / MCP</span>
       </button>
+      <button type="button" class="icon-btn" data-help="" title="Nápověda (?)" aria-label="Nápověda">?</button>
       <button class="hdd-pill disconnected" id="hdd-status-btn" title="Klikněte pro nastavení cesty k externímu disku">
         <span class="hdd-dot" aria-hidden="true"></span>
         <span id="hdd-status-text">Kontroluji HDD…</span>
@@ -607,6 +608,10 @@
             <option value="streets">Ulice (OSM)</option>
             <option value="sat">Satelit</option>
           </select>
+          <select id="map-year" class="select-sm" aria-label="Rok"><option value="">Všechny roky</option></select>
+          <input type="search" id="map-place" class="input-xs" list="map-places" placeholder="Najít místo…" aria-label="Najít místo, kde jste fotili" autocomplete="off" />
+          <datalist id="map-places"></datalist>
+          <button type="button" class="btn-ghost btn-xs" id="map-route" aria-pressed="false" title="Spojí místa v pořadí, jak jste je fotili">Trasa</button>
           <button type="button" class="btn-secondary btn-xs" id="map-fit" title="Ukázat všechna místa">Celý archiv</button>
         </div>
         <div class="map-offline hidden" id="map-offline">Podklad mapy se nenačetl — chce to připojení k internetu. Místa fotek fungují i tak.</div>
@@ -649,7 +654,9 @@
           <div class="edit-project-row">
             <select id="edit-project-select" class="select-sm" aria-label="Projekt střihu"></select>
             <button type="button" class="btn-ghost btn-xs" id="edit-new">+ Nový</button>
+            <button type="button" class="btn-link" data-help="strih">Jak na střih</button>
             <button type="button" class="btn-ghost btn-xs" id="edit-rename">Přejmenovat</button>
+            <button type="button" class="btn-ghost btn-xs" id="edit-duplicate" title="Kopie střihu — zkuste jinou verzi a původní zůstane">Kopie</button>
             <button type="button" class="btn-ghost btn-xs danger" id="edit-delete">Smazat</button>
             <span class="edit-history">
               <button type="button" class="icon-btn btn-xs" id="edit-undo" title="Zpět (Ctrl+Z)" aria-label="Zpět"><svg class="icon"><use href="#i-undo"/></svg></button>
@@ -701,6 +708,22 @@
               <option value="none">Bez titulků</option>
             </select>
           </label>
+          <label class="ef-field"><span>Titulky kde</span>
+            <select id="edit-set-sub-pos" class="select-xs">
+              <option value="bottom">Dole</option>
+              <option value="center">Uprostřed</option>
+              <option value="top">Nahoře</option>
+            </select>
+          </label>
+          <label class="ef-field"><span>Závěr do černé</span>
+            <select id="edit-set-fadeout" class="select-xs">
+              <option value="0">Ne</option>
+              <option value="0.5">0,5 s</option>
+              <option value="1">1 s</option>
+              <option value="2">2 s</option>
+            </select>
+          </label>
+          <label class="checkbox-label ef-check"><input type="checkbox" id="edit-set-norm" /><span title="Srovná hlasitost celého videa na úroveň běžnou na Instagramu a YouTube">Srovnat hlasitost</span></label>
         </div>
 
         <div class="edit-preview hidden" id="edit-preview">
@@ -743,9 +766,15 @@
           <div class="tl-head">
             <strong>Časová osa</strong>
             <span class="muted-xs" id="tl-total-label"></span>
-            <span class="muted-xs">Kliknutím na blok upravíte efekty, přechod nebo text</span>
+            <span class="tl-tools" role="group" aria-label="Úpravy záběru">
+              <button type="button" class="btn-ghost btn-xs" id="tl-split" title="Rozdělí záběr v místě přehrávací hlavy (S)"><svg class="icon"><use href="#i-scissors"/></svg>Rozdělit</button>
+              <button type="button" class="btn-ghost btn-xs" id="tl-dup" title="Zdvojí vybraný záběr (D)"><svg class="icon"><use href="#i-copy"/></svg>Zdvojit</button>
+              <button type="button" class="btn-ghost btn-xs danger" id="tl-del" title="Odebere vybraný záběr ze střihu (Delete). Jde vrátit zpět."><svg class="icon"><use href="#i-trash"/></svg>Odebrat</button>
+            </span>
+            <label class="tl-zoom muted-xs">Zoom <input type="range" id="tl-zoom" min="1" max="12" step="0.5" value="1" aria-label="Přiblížení časové osy" /></label>
           </div>
-          <div class="tl-tracks" id="tl-tracks"></div>
+          <div class="tl-scroll" id="tl-scroll"><div class="tl-tracks" id="tl-tracks"></div></div>
+          <p class="muted-xs tl-hint">Kliknutím vyberete záběr, tažením za jeho okraj ho zkrátíte nebo prodloužíte. Texty jde tažením posouvat.</p>
         </div>
 
         <!-- Panel vlastností vybraného záběru (efekty, přechody, ořez, split-screen) -->
@@ -772,7 +801,18 @@
                 <option value="wipeleft">Stírání vlevo (wipeleft)</option>
                 <option value="wiperight">Stírání vpravo (wiperight)</option>
                 <option value="zoomin">Přiblížení (zoomin)</option>
-                <option value="circleopen">Kruh (circleopen)</option>
+                <option value="circleopen">Kruh otevírá (circleopen)</option>
+                <option value="circleclose">Kruh zavírá (circleclose)</option>
+                <option value="slideup">Posun nahoru (slideup)</option>
+                <option value="slidedown">Posun dolů (slidedown)</option>
+                <option value="smoothup">Hladký posun nahoru</option>
+                <option value="smoothdown">Hladký posun dolů</option>
+                <option value="wipeup">Stírání nahoru (wipeup)</option>
+                <option value="wipedown">Stírání dolů (wipedown)</option>
+                <option value="radial">Ciferník (radial)</option>
+                <option value="hblur">Rozmáznutí (hblur)</option>
+                <option value="pixelize">Pixelizace (pixelize)</option>
+                <option value="fadegrays">Přes černobílou (fadegrays)</option>
               </select>
             </label>
             <label class="ef-field"><span>Délka přechodu (s)</span>
@@ -836,6 +876,30 @@
             <label class="ef-field"><span>Hlasitost klipu (<span id="insp-vol-val">100</span> %)</span>
               <input type="range" id="insp-volume" min="0" max="2" step="0.05" value="1" />
             </label>
+            <label class="ef-field"><span>Otočení</span>
+              <select id="insp-rotate" class="select-xs">
+                <option value="0">Bez otočení</option>
+                <option value="90">90° doprava</option>
+                <option value="180">180°</option>
+                <option value="270">90° doleva</option>
+              </select>
+            </label>
+            <label class="ef-field"><span>Doostření (<span id="insp-sharp-val">0</span> %)</span>
+              <input type="range" id="insp-sharpen" min="0" max="1" step="0.05" value="0" />
+            </label>
+            <label class="ef-field"><span>Náběh zvuku (s)</span>
+              <input type="number" id="insp-fadein" class="input-xs" min="0" max="5" step="0.1" value="0" />
+            </label>
+            <label class="ef-field"><span>Doznění zvuku (s)</span>
+              <input type="number" id="insp-fadeout" class="input-xs" min="0" max="5" step="0.1" value="0" />
+            </label>
+          </div>
+          <div class="insp-row" id="insp-toggles">
+            <label class="checkbox-label"><input type="checkbox" data-fx="flip_h" /><span>Zrcadlit</span></label>
+            <label class="checkbox-label"><input type="checkbox" data-fx="reverse" /><span>Pozpátku</span></label>
+            <label class="checkbox-label"><input type="checkbox" data-fx="vignette" /><span>Ztmavit okraje</span></label>
+            <label class="checkbox-label"><input type="checkbox" data-fx="stabilize" /><span>Stabilizovat <span class="muted-xs">(jen v MP4)</span></span></label>
+            <label class="checkbox-label"><input type="checkbox" data-fx="denoise" /><span>Potlačit šum <span class="muted-xs">(jen v MP4)</span></span></label>
           </div>
           <div class="insp-row">
             <label class="checkbox-label"><input type="checkbox" id="insp-autoface" checked /><span>Automaticky centrovat ořez na obličej</span></label>
@@ -876,6 +940,10 @@
           <div class="edit-inline">
             <label class="checkbox-label"><input type="checkbox" id="edit-render-subs" checked /><span>Vypálit Reels titulky</span></label>
             <label class="checkbox-label"><input type="checkbox" id="edit-render-overlays" checked /><span>Texty</span></label>
+          </div>
+          <div class="project-check hidden" id="edit-check-box" aria-live="polite">
+            <button type="button" class="btn-link" id="edit-check-toggle" aria-expanded="false"></button>
+            <ul id="edit-check-list" class="project-check-list hidden"></ul>
           </div>
           <button type="button" class="btn-primary" id="edit-render-start"><svg class="icon"><use href="#i-film"/></svg>Vyrenderovat finální MP4</button>
           <div class="edit-cut-status hidden" id="edit-render-status">
@@ -991,6 +1059,7 @@
                 </select>
               </label>
             </div>
+            <label class="checkbox-label"><input type="checkbox" id="edit-music-loop" /><span>Kratší hudbu opakovat do konce videa</span></label>
             <label class="checkbox-label"><input type="checkbox" id="edit-fit-bars" /><span>Stříhat jen na začátky taktů</span></label>
             <button type="button" class="btn-primary" id="edit-fit-start"><svg class="icon"><use href="#i-bolt"/></svg>Střih do rytmu</button>
             <p class="muted-xs" id="edit-fit-info"></p>
@@ -1033,7 +1102,7 @@
 
         <div class="edit-keys muted-xs">
           <strong>Klávesy v přehrávači:</strong> <kbd>I</kbd> začátek · <kbd>O</kbd> konec · <kbd>P</kbd> přidat do střihu · <kbd>S</kbd> podobné záběry · <kbd>K</kbd> do alba<br />
-          <strong>Ve Střihu:</strong> <kbd>Ctrl</kbd>+<kbd>Z</kbd> zpět · <kbd>Ctrl</kbd>+<kbd>Y</kbd> znovu
+          <strong>Ve Střihu:</strong> <kbd>Mezerník</kbd> přehrát · <kbd>←</kbd> <kbd>→</kbd> po 0,1 s (se <kbd>Shift</kbd> po 1 s) · <kbd>,</kbd> <kbd>.</kbd> po snímku · <kbd>Home</kbd> <kbd>End</kbd> začátek a konec · <kbd>S</kbd> rozdělit · <kbd>D</kbd> zdvojit · <kbd>Delete</kbd> odebrat · <kbd>Ctrl</kbd>+<kbd>Z</kbd> zpět · <kbd>Ctrl</kbd>+<kbd>Y</kbd> znovu
         </div>
       </aside>
     </div>
@@ -1649,6 +1718,25 @@
           </details>
         </div>
 
+        <!-- Zpřesnění starších souborů bez nové indexace -->
+        <details class="accel-panel ai-panel improve-panel hidden" id="improve-panel">
+          <summary>Vylepšit starší soubory</summary>
+          <ul class="improve-list">
+            <li id="improve-ocr">
+              <div><strong>Texty na fotkách a ve videích</strong><span class="muted-xs" id="improve-ocr-line"></span></div>
+              <button type="button" class="btn-secondary btn-xs" id="improve-ocr-btn">Přečíst znovu</button>
+            </li>
+            <li id="improve-photos">
+              <div><strong>Ostrost fotek</strong><span class="muted-xs" id="improve-photos-line"></span></div>
+              <button type="button" class="btn-secondary btn-xs" id="improve-photos-btn">Přeměřit</button>
+            </li>
+            <li id="improve-speech">
+              <div><strong>Přepis řeči</strong><span class="muted-xs" id="improve-speech-line"></span></div>
+              <button type="button" class="btn-secondary btn-xs" id="improve-speech-btn">Přepsat znovu</button>
+            </li>
+          </ul>
+        </details>
+
         <!-- Připraveno ke spuštění -->
         <div id="index-idle">
           <p class="muted-sm">
@@ -1911,6 +1999,157 @@
       </div>
     </div>
   </div>
+
+  <!-- NÁPOVĚDA -->
+  <dialog id="help-dialog" class="help-dialog" aria-labelledby="help-title" closedby="any">
+    <div class="help-head">
+      <h1 id="help-title">Jak Findex používat</h1>
+      <form method="dialog"><button class="icon-btn" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button></form>
+    </div>
+    <input type="search" id="help-search" class="input-md" placeholder="Co hledáte? Třeba „titulky“ nebo „poloha“" aria-label="Hledat v nápovědě" autocomplete="off" autofocus />
+    <div class="help-body" id="help-body">
+        <details class="help-sec" id="help-zacatek">
+          <summary>Začínáme: první indexace</summary>
+          <div class="help-text">
+            <ol>
+              <li>Klikněte vpravo nahoře na stav disku a zvolte <b>Přidat složku nebo disk…</b> Pojmenujte ji třeba „Mobil“ nebo „Rakety“.</li>
+              <li>Klikněte na <b>Indexovat</b> a <b>Spustit indexaci</b>. Okno můžete zavřít, průběh uvidíte v horní liště.</li>
+              <li>Hledat jde hned, jak se objeví první fotky. Popisy, přepis řeči a hodnocení kvality se dopočítají potom na pozadí.</li>
+            </ol>
+            <p>Příště klikněte na <b>Indexovat</b> jen po přidání nových souborů. Hotové soubory se znovu nezpracovávají a odpojený disk jde dál prohledávat.</p>
+            <p>Originály Findex jen čte. Nic v nich nemění, nemaže ani nepřesouvá.</p>
+          </div>
+        </details>
+        <details class="help-sec" id="help-hledani">
+          <summary>Hledání: jak se ptát</summary>
+          <div class="help-text">
+            <p>Pište normální větou, česky a klidně bez háčků. Skloňování nevadí.</p>
+            <ul>
+              <li><b>Co je na fotce:</b> „západ slunce nad mořem“, „červené auto“, „pes a kočka“</li>
+              <li><b>Kdo, kde a kdy:</b> „Pepa se psem u moře v létě 2023“, „videa z Prahy loni večer“ (osobu nejdřív pojmenujte v záložce Lidé)</li>
+              <li><b>Text na fotce nebo řeč ve videu:</b> napište slovo z cedule nebo věty. U videa se otevře přesné místo.</li>
+              <li><b>Název složky nebo souboru:</b> „daidalos zážeh“</li>
+            </ul>
+            <p>Pod hledáním vidíte, co Findex z věty pochopil. Když se splete, zapněte <b>Hledat doslova</b>. Výsledky zúžíte filtry vlevo.</p>
+            <p>Tlačítko <b>Podobné</b> v detailu najde vizuálně podobné fotky a záběry.</p>
+          </div>
+        </details>
+        <details class="help-sec" id="help-lide">
+          <summary>Lidé a obličeje</summary>
+          <div class="help-text">
+            <ol>
+              <li>V záložce <b>Lidé</b> klikněte na neznámou osobu a napište jméno.</li>
+              <li>Stejnou osobu rozdělenou do víc karet spojte přes <b>Sloučit</b>. Návrhy najdete nahoře.</li>
+              <li>Cizí obličej z osoby odeberte, nesmysly označte <b>Tohle není obličej</b>. Findex se z toho učí.</li>
+            </ol>
+            <p>Nové fotky se k pojmenovaným osobám přiřazují samy. Jeden člověk se na jedné fotce přiřadí nejvýš jednou.</p>
+          </div>
+        </details>
+        <details class="help-sec" id="help-predmety">
+          <summary>Moje předměty: naučte Findex svoje věci</summary>
+          <div class="help-text">
+            <ol>
+              <li>V detailu fotky stiskněte <kbd>M</kbd> (Označit předmět), věc orámujte a pojmenujte.</li>
+              <li>Findex ji hned hledá v celém archivu. Nejisté nálezy čekají v záložce <b>Moje předměty</b>.</li>
+              <li>Odpovídejte v <b>Rychlé kontrole</b>: <kbd>A</kbd> ano, <kbd>N</kbd> ne, mezerník nevím.</li>
+            </ol>
+            <p>Přesnost nejvíc zvednou příklady z různých úhlů a pár odmítnutých omylů.</p>
+          </div>
+        </details>
+        <details class="help-sec" id="help-mapa">
+          <summary>Mapa</summary>
+          <div class="help-text">
+            <ul>
+              <li><b>Heatmapa</b> ukazuje, kde fotíte nejvíc. <b>Tečky</b> ukazují jednotlivá místa, <b>Obojí</b> je spojí.</li>
+              <li><b>Rok</b> omezí mapu na jeden rok, <b>Najít místo</b> skočí na město nebo stát z vašich fotek.</li>
+              <li><b>Trasa</b> spojí místa v pořadí, jak jste je fotili. Nejlepší je s vybraným rokem nebo akcí z galerie.</li>
+              <li>Vpravo jsou fotky z výřezu. <b>Zobrazit v galerii</b> otevře jen je.</li>
+            </ul>
+            <p>Na mapě platí i filtry z galerie. Fotkám bez polohy ji doplníte v okně <b>Indexovat → Poloha</b> (trasa z hodinek, historie polohy) nebo ručně v detailu fotky.</p>
+          </div>
+        </details>
+        <details class="help-sec" id="help-strih">
+          <summary>Střih videa krok za krokem</summary>
+          <div class="help-text">
+            <ol>
+              <li>V galerii přepněte na <b>Záběry z videí</b>, najděte záběr a klikněte na <b>+</b>. Přesný úsek vyberete v přehrávači klávesami <kbd>I</kbd> a <kbd>O</kbd>, do střihu ho přidá <kbd>P</kbd>.</li>
+              <li>V záložce <b>Střih</b> zvolte formát (9:16 pro Reels, 16:9 pro YouTube) a seřaďte záběry přetažením.</li>
+              <li>Na časové ose záběr vyberte a tažením za okraj ho zkraťte. <kbd>S</kbd> ho rozdělí v místě přehrávací hlavy, <kbd>D</kbd> zdvojí, <kbd>Delete</kbd> odebere.</li>
+              <li>Pod osou nastavte přechod, rychlost, barvy, otočení nebo stabilizaci. Náhled ukazuje změny hned; stabilizaci, odšumění a doostření až v MP4.</li>
+              <li>Přidejte hudbu, dabing a texty. <b>Střih do rytmu</b> zarovná střihy na doby.</li>
+              <li>Projděte upozornění nad tlačítkem renderu a klikněte na <b>Vyrenderovat finální MP4</b>. Nebo střih exportujte do Premiere či DaVinci.</li>
+            </ol>
+            <p>Každou změnu vrátí <kbd>Ctrl</kbd>+<kbd>Z</kbd>. Tlačítko <b>Kopie</b> založí druhou verzi střihu, na které můžete zkoušet.</p>
+          </div>
+        </details>
+        <details class="help-sec" id="help-kvalita">
+          <summary>Kvalita záběrů a nejlepší momenty</summary>
+          <div class="help-text">
+            <p>Každá fotka a video dostane hodnocení ostrosti a expozice, video i stability a děje. Barva odznaku: zelená je použitelné, oranžová s výhradou, červená rozmazané, tmavé nebo roztřesené.</p>
+            <ul>
+              <li>Filtr <b>Jen použitelné záběry</b> schová zbytek.</li>
+              <li><b>Duplicity → Série a podobné fotky</b> vybere z podobných fotek tu nejlepší.</li>
+              <li>Portrét s rozostřeným pozadím se za rozmazaný nepovažuje.</li>
+            </ul>
+          </div>
+        </details>
+        <details class="help-sec" id="help-texty">
+          <summary>Popisy, texty na fotkách a přepis řeči</summary>
+          <div class="help-text">
+            <p>Popisy a přepisy vznikají na pozadí po indexaci a jdou vyhledávat. Pozastavíte je v okně <b>Indexovat</b>.</p>
+            <p>Máte archiv zaindexovaný starší verzí? V okně <b>Indexovat</b> je část <b>Vylepšit starší soubory</b>: přečte znovu české nápisy, přeměří ostrost fotek a přepíše řeč novějším způsobem. Nová indexace není potřeba.</p>
+          </div>
+        </details>
+        <details class="help-sec" id="help-ai">
+          <summary>Práce s AI (Claude, Antigravity)</summary>
+          <div class="help-text">
+            <ol>
+              <li>Klikněte nahoře na <b>AI / MCP</b> a <b>Připojit jedním klikem</b>. Potom AI aplikaci restartujte.</li>
+              <li>Zkuste: „Co mám ve Findexu?“ nebo „Sestav 30s Reels ze startu rakety, jen ostré záběry, a vyrenderuj ho.“</li>
+              <li>Mějte otevřenou záložku Střih. Změny od AI tam uvidíte hned a jdou vrátit.</li>
+            </ol>
+            <p>AI vidí jen to, na co se zeptá, a originály měnit nemůže. Snímky a popisy, které si vyžádá, ale odcházejí do služby, kterou používáte.</p>
+          </div>
+        </details>
+        <details class="help-sec" id="help-telefon">
+          <summary>Import z telefonu a alba</summary>
+          <div class="help-text">
+            <p><b>Z telefonu</b> v horní liště zkopíruje fotky z telefonu na kabelu. V telefonu zůstanou a co už máte, se přeskočí.</p>
+            <p><b>Alba</b> plníte v galerii hvězdičkou. V záložce Akce a alba z alba uděláte složku pro DaVinci Resolve.</p>
+          </div>
+        </details>
+        <details class="help-sec" id="help-klavesy">
+          <summary>Klávesové zkratky</summary>
+          <div class="help-text">
+            <dl class="help-keys">
+              <div><dt><kbd>?</kbd></dt><dd>otevře tuto nápovědu</dd></div>
+              <div><dt><kbd>/</kbd></dt><dd>skočí do hledání</dd></div>
+              <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>v detailu předchozí a další, ve Střihu posun o 0,1 s</dd></div>
+              <div><dt><kbd>Mezerník</kbd></dt><dd>přehrát a zastavit</dd></div>
+              <div><dt><kbd>I</kbd> <kbd>O</kbd> <kbd>P</kbd></dt><dd>v přehrávači začátek, konec, přidat do střihu</dd></div>
+              <div><dt><kbd>M</kbd></dt><dd>v detailu označit předmět</dd></div>
+              <div><dt><kbd>K</kbd></dt><dd>v přehrávači přidat do alba</dd></div>
+              <div><dt><kbd>S</kbd> <kbd>D</kbd> <kbd>Delete</kbd></dt><dd>ve Střihu rozdělit, zdvojit, odebrat</dd></div>
+              <div><dt><kbd>,</kbd> <kbd>.</kbd></dt><dd>ve Střihu o snímek zpět a vpřed</dd></div>
+              <div><dt><kbd>Ctrl</kbd> <kbd>Z</kbd></dt><dd>ve Střihu zpět</dd></div>
+            </dl>
+          </div>
+        </details>
+        <details class="help-sec" id="help-problemy">
+          <summary>Když něco nefunguje</summary>
+          <div class="help-text">
+            <ul>
+              <li><b>Indexace je pomalá:</b> okno Indexovat ukáže, jestli běží na grafické kartě. Když ne, zvolte <b>Opravit automaticky</b>.</li>
+              <li><b>Fotka jde najít, ale neotevře se originál:</b> disk je odpojený. Připojte ho a klikněte nahoře na obnovit.</li>
+              <li><b>Mapa je prázdná nebo bez podkladu:</b> podklad potřebuje internet, tečky ne. Bez teček nemají fotky polohu.</li>
+              <li><b>AI hlásí, že Findex neběží:</b> spusťte ho ikonou na ploše.</li>
+              <li><b>Hlášení chyby:</b> v nastavení složek stiskněte <b>Export diagnostiky</b> a soubor pošlete. Sám se nikam neodesílá.</li>
+            </ul>
+          </div>
+        </details>
+        <p class="muted-sm hidden" id="help-none">Nic takového v nápovědě není. Zkuste jiné slovo.</p>
+    </div>
+  </dialog>
 
   <!-- Toast notifikace -->
   <div class="toast-container" id="toast-container" aria-live="polite"></div>

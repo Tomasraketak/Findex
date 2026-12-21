@@ -115,3 +115,109 @@ Seřazeno podle poměru užitek / pracnost.
   už během indexace a přesnější přiřazení podle vzorových obličejů (`findex/faces.py`).
 
 Vše běží nad existujícím indexem — nic se nepřeindexovává.
+
+---
+
+# Druhý audit — přesnost, rychlost, střih a ovládání (prosinec 2026)
+
+Prošel jsem hledání, mapu, rozpoznávání, texty a řeč, kvalitu záběrů, MCP server, render a rozhraní. Změny modelů a prahů
+jsem měřil na skutečných datech, opravy renderu na vygenerovaných videích a rozhraní jsem proklikal v Chromiu.
+
+**Co v testovacím prostředí nešlo ověřit:** grafická karta (NVENC, CUDA), Windows, telefon přes kabel a váš skutečný archiv.
+Časy jsou z procesoru se 4 jádry, na cílovém počítači budou jiné. Slouží k porovnání staré a nové verze.
+
+## A. Co se změnilo a jak moc
+
+### Hledání (35 000 souborů, 300 000 snímků)
+
+| Dotaz | Dřív | Teď |
+|---|---|---|
+| „pes na pláži“ | 691 ms | 295 ms |
+| „raketa“ | 644 ms | 199 ms |
+| s filtrem | 48 ms | 129 ms |
+| záběry z videí | 633 ms | 178 ms |
+| mapa s dotazem | 787 ms (nejvýš 5 000 bodů) | 285 ms (všechny body) |
+| podobné záběry | 629 ms | 90 ms |
+
+Hledání s filtrem se zpomalilo, protože nově hodnotí všechny vyfiltrované soubory místo omezeného výběru.
+
+Přesnost pořadí na 900 fotkách sady COCO (mAP, 1 = bez chyby):
+
+| Typ dotazu | Dřív | Teď |
+|---|---|---|
+| základní tvar („pes“) | 0,787 | 0,813 |
+| jiný pád („se psem“) | 0,609 | 0,853 |
+| dvě věci („pes a kočka“) | 0,222 | 0,544 |
+
+Měřeno s prahem zobrazení 0,35. Výchozí hodnota je nakonec 0,40 a s ní se měření neopakovalo. COCO obsahuje běžné předměty,
+u raket a elektroniky se zlepšení může lišit.
+
+### Rozpoznávání
+
+| Co | Data | Dřív | Teď | Cena |
+|---|---|---|---|---|
+| Obličeje: nalezeno | 200 fotek, 382 obličejů | 78,3 % | 90,1 % | 198 → 656 ms na fotku s lidmi (CPU) |
+| Malé obličeje: nalezeno | stejná | 66,7 % | 86,1 % | |
+| Předměty: nalezeno | 560 fotek | 48,6 % | 56,8 % | přesnost 86,0 → 83,0 % |
+| Malé předměty: nalezeno | stejná | 22,2 % | 35,3 % | |
+| České nápisy: větší písmo | vyrobené cedule | 32 % | 93 % | |
+| České nápisy: drobné písmo | vyrobené cedule | 23 % | 95 % | asi 1,2 s na fotku (CPU) |
+
+Předměty se měřily na zmenšené dvojici rozlišení (416 → 640 bodů), ve Findexu je to 640 → 960. Víc nálezů znamená i trochu
+víc omylů. Jeden člověk se navíc na jedné fotce přiřadí nejvýš jednou, takže se nepletou sourozenci.
+
+### Kvalita fotek (170 až 185 fotek s uměle přidaným rozmazáním)
+
+| Rozmazání | Dřív poznáno | Teď poznáno |
+|---|---|---|
+| pohyb 15 bodů | 2 % | 88 % |
+| šikmý pohyb 15 bodů | 6 % | 87 % |
+| mírné rozostření | 5 % | 50 % |
+| silné rozostření | 98 % | 100 % |
+
+Ze dvou verzí téže fotky teď vybral ostřejší vždy (dřív v 35 až 99 % případů). Žádnou ostrou fotku neoznačil za rozmazanou.
+Portréty s rozostřeným pozadím chybně označil ve 14 %.
+
+### Přepis řeči
+
+Zkoušené varianty nastavení Whisperu měly stejnou chybovost (6,5 % slov, v hluku 45,7 %), proto zůstalo původní. Změnilo se
+určení jazyka: čeština se neplete se slovenštinou a polštinou a jazyk se vybírá pro celé video.
+
+## B. Opravené chyby
+
+| Oblast | Závažnost | Chyba |
+|---|---|---|
+| Hledání | 🔴 | „fotky z Prahy“ nenašlo místo: databáze zná jen „Prague“ a čtvrti (Karlín, Libeň). Překládají se názvy asi 60 měst a krajů, Praha zahrnuje i čtvrti. Platí i pro filtr Místo a mapu. |
+| Hledání | 🟠 | „plán“ se bral jako letadlo a „čára“ jako auto, protože se anglická slova skloňovala po česku. |
+| Střih | 🔴 | Render spadl, když po obyčejném střihu následoval přechod. |
+| Střih | 🟠 | Délka se rozcházela se zvukem: 20 krátkých záběrů dalo 460 snímků místo 466. |
+| Střih | 🟠 | Náhled neodpovídal výslednému MP4 (výřez na obličej, některé přechody, zesílení a prolnutí zvuku). |
+| Střih | 🟠 | Klávesové zkratky fungovaly i pod otevřeným oknem. |
+| Střih | 🟡 | Rozbité rozvržení seznamu záběrů, posunuté barvy v MP4, uříznuté dlouhé titulky. |
+| Mapa | 🟠 | „Zobrazit v galerii“ ignorovalo vybraný shluk a otevřelo celý výřez. |
+| Mapa | 🟡 | S dotazem se zobrazilo nejvýš 5 000 bodů. |
+| MCP | 🔴 | Dlouhý render zablokoval všechny ostatní nástroje agenta. Teď běží souběžně a jde sledovat přes `render_status`. |
+| MCP | 🟠 | Překlep v názvu parametru se tiše ignoroval. Teď agent dostane srozumitelnou chybu. |
+| Texty | 🔴 | OCR používalo model bez českých písmen. |
+| Rozhraní | 🟠 | V okně užším než asi 1 000 bodů překrývala tlačítka záložky Střih a Duplicity. |
+| Export | 🟡 | Dva souběžné exporty rejstříku si přepisovaly stejný soubor. |
+| Poloha | 🟡 | Nahrání trasy nemělo limit velikosti (teď 1 GB). |
+
+Přibyla Nápověda ve Findexu, **Vylepšit starší soubory**, úpravy přímo na časové ose, 11 přechodů, 9 efektů, kontrola před
+renderem, rok, místo a trasa na mapě a šest nástrojů pro AI.
+
+## C. Co zbývá
+
+Seřazeno podle důležitosti.
+
+1. 🟠 **Záloha databáze.** Jména osob, alba, střihy a naučené předměty jsou v jediném souboru `findex.db`. Doporučuji
+   automatickou denní zálohu. Do té doby soubor občas zkopírujte, když je Findex vypnutý.
+2. 🟠 **Podpis aktualizací** je hotový, ale platí až po spuštění `nastavit_podpis.bat`.
+3. 🟠 **Automatické testy na GitHubu (CI)** chybí. Sada běží pod minutu bez grafické karty.
+4. 🟡 **Přesnější obličeje a předměty platí jen pro nově indexované soubory.** U starých by to znamenalo znovu přečíst celý disk.
+5. 🟡 **Hledání řeči v hluku** je slabé (skoro polovina slov špatně). Pomohlo by odšumění zvuku před přepisem.
+6. 🟡 **Vektory smazaných souborů** zůstávají na disku. Chybí příkaz na úklid.
+7. 🟡 **`GET /api/originals/missing`** při kontrole přepojuje přesunuté soubory, měl by být `POST`.
+8. 🟡 **`server.py` a `app.js`** jsou příliš velké, změny se v nich hůř kontrolují.
+9. 🟡 **Texty z fotek čte i AI agent**, takže se nápis na fotce může tvářit jako pokyn. MCP server agenta upozorňuje, že jde
+   jen o obsah souborů, úplná ochrana to ale není.

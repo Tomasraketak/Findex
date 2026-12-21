@@ -20,8 +20,12 @@ import re
 import sqlite3
 import threading
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+from findex.czech import fold, fts_variants
+from findex.place_names import place_labels
 
 SCHEMA_VERSION = 1
 
@@ -507,21 +511,28 @@ def build_safe_fts_query(raw_query: str, columns: Optional[Sequence[str]] = None
     content = [t for t in tokens if t.lower() not in STOPWORDS]
     if content:
         tokens = content
-    # Prefix match (`token*`) u slov >= 2 znaky umožňuje hledat i začátky slov/skloňování
+    # Prefix match (`token*`) u slov >= 2 znaky umožňuje hledat i začátky slov; skloňování řeší varianty kmene
     expr_parts: List[str] = []
     for tok in tokens[:16]:
-        safe_tok = tok.replace('"', "")
-        if not safe_tok:
+        terms = fts_terms(tok, stem=stem)
+        if not terms:
             continue
-        if stem:
-            safe_tok = czech_stem(safe_tok)
-        term = f'"{safe_tok}"*' if len(safe_tok) >= 2 else f'"{safe_tok}"'
+        expr = terms[0] if len(terms) == 1 else f"({' OR '.join(terms)})"
         if columns:
-            col_expr = " OR ".join(f"{col}:{term}" for col in columns)
-            expr_parts.append(f"({col_expr})")
-        else:
-            expr_parts.append(term)
+            expr = f"{{{' '.join(columns)}}} : {expr}"
+        expr_parts.append(f"({expr})" if columns else expr)
     return " AND ".join(expr_parts)
+
+
+def fts_terms(token: str, stem: bool = True) -> List[str]:
+    """Jedno slovo dotazu jako výrazy FTS5 (varianty se spojují přes OR)."""
+    tok = (token or "").replace('"', "")
+    if not tok:
+        return []
+    if not stem:
+        return [f'"{tok}"*' if len(tok) >= 2 else f'"{tok}"']
+    prefixes, exact = fts_variants(tok)
+    return [f'"{p}"*' for p in prefixes] + [f'"{e}"' for e in exact]
 
 
 def _split_word(seg: str) -> str:
@@ -558,16 +569,6 @@ def path_words(alias: str, folder: str, filename: str) -> str:
     return " ".join(parts)
 
 
-def czech_stem(token: str) -> str:
-    """Hrubé ořezání české koncovky pro prefixové hledání: raketa/rakety/raketou → raket*."""
-    t = token
-    if len(t) >= 5 and t[-1].lower() in "aeiouyáéíóúůýě":
-        t = t[:-1]
-        if len(t) >= 6 and t[-1].lower() in "aeiouyáéíóúůýě":  # „-ou“, „-ie“, …
-            t = t[:-1]
-    return t
-
-
 def format_bytes_human(num_bytes: int) -> str:
     val = float(max(0, num_bytes))
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -587,6 +588,11 @@ def format_time_mmss(seconds: Optional[float]) -> str:
     if h > 0:
         return f"{h:02d}:{m:02d}:{s:02d}"
     return f"{m:02d}:{s:02d}"
+
+
+@lru_cache(maxsize=8192)
+def _fold_sql(text: Any) -> str:
+    return fold(str(text)) if text is not None else ""
 
 
 class FindexDB:
@@ -619,6 +625,8 @@ class FindexDB:
             conn.execute("PRAGMA cache_size = -16384;")
             conn.execute("PRAGMA mmap_size = 1073741824;")
             conn.execute("PRAGMA temp_store = MEMORY;")
+            # LOWER() v SQLite umí jen ASCII: „česko“ ani „cesko“ by nenašlo „Česko“
+            conn.create_function("fold", 1, _fold_sql, deterministic=True)
             self._local.conn = conn
         return conn
 
@@ -1723,24 +1731,21 @@ class FindexDB:
             ).fetchall()
         ]
 
-        locations = [
-            {
-                "city": str(r["city"] or ""),
-                "country": str(r["country"] or ""),
-                "label": ", ".join(p for p in (r["city"], r["country"]) if p),
-                "count": int(r["cnt"]),
-            }
-            for r in conn.execute(
-                """
-                SELECT city, country, COUNT(*) AS cnt
-                FROM media_files
-                WHERE status = 'ok' AND (COALESCE(city, '') != '' OR COALESCE(country, '') != '')
-                GROUP BY city, country
-                ORDER BY cnt DESC, city ASC
-                LIMIT 120
-                """
-            ).fetchall()
-        ]
+        by_place: Dict[str, Dict[str, Any]] = {}
+        for r in conn.execute(
+            """
+            SELECT city, admin1, country, COUNT(*) AS cnt
+            FROM media_files
+            WHERE status = 'ok' AND COALESCE(city, '') != ''
+            GROUP BY city, admin1, country
+            """
+        ).fetchall():
+            for label in place_labels(r["city"], r["admin1"], r["country"]):
+                hit = by_place.setdefault(
+                    label, {"city": label.split(",")[0], "country": str(r["country"] or ""), "label": label, "count": 0}
+                )
+                hit["count"] += int(r["cnt"])
+        locations = sorted(by_place.values(), key=lambda x: (-x["count"], x["label"]))[:120]
 
         countries = [
             {
@@ -2211,7 +2216,7 @@ class FindexDB:
         conn.execute("UPDATE clip_projects SET updated_at = ? WHERE id = ?", (utc_now_iso(), int(project_id)))
 
     def _enrich_panels(self, conn: sqlite3.Connection, panels: List[Dict[str, Any]], slot_len: float) -> List[Dict[str, Any]]:
-        from findex.video_render import detect_face_crop_x
+        from findex.video_render import detect_face_focus
 
         enriched: List[Dict[str, Any]] = []
         for p in panels[:2]:
@@ -2243,12 +2248,13 @@ class FindexDB:
                     (mid, p_in + max(0.0, (float(p_out) - p_in) / 3.0)),
                 ).fetchone()
                 frame_thumb = fr["thumb_rel_path"] if fr else None
-            p_face_cx = detect_face_crop_x(self, int(m["id"]), p_in, float(p_out))
+            p_face_cx, p_face_cy = detect_face_focus(self, int(m["id"]), p_in, float(p_out)) or (None, None)
             enriched.append({
                 **p,
                 "in_sec": round(p_in, 3),
                 "out_sec": round(float(p_out), 3),
                 "face_crop_x": p_face_cx,
+                "face_crop_y": p_face_cy,
                 "source_id": int(m["source_id"] or 1),
                 "source_alias": self.source_aliases.get(int(m["source_id"] or 1), ""),
                 "rel_path": str(m["rel_path"]),
@@ -2266,7 +2272,7 @@ class FindexDB:
     def get_clip_project(self, project_id: int) -> Optional[Dict[str, Any]]:
         from findex.video_render import (
             clip_timeline_positions,
-            detect_face_crop_x,
+            detect_face_focus,
             effective_clip_length,
             normalize_clip_effects,
             normalize_overlay,
@@ -2322,7 +2328,7 @@ class FindexDB:
                     (int(r["media_id"]), t_in + (t_out - t_in) / 3),
                 ).fetchone()
                 frame_thumb = fr["thumb_rel_path"] if fr else None
-            face_cx = detect_face_crop_x(self, int(r["media_id"]), t_in, t_out)
+            face_cx, face_cy = detect_face_focus(self, int(r["media_id"]), t_in, t_out) or (None, None)
             items.append(
                 {
                     "id": int(r["id"]),
@@ -2334,6 +2340,7 @@ class FindexDB:
                     "note": str(r["note"] or ""),
                     "effects": effects,
                     "face_crop_x": face_cx,
+                    "face_crop_y": face_cy,
                     "source_id": int(r["source_id"] or 1),
                     "source_alias": self.source_aliases.get(int(r["source_id"] or 1), ""),
                     "rel_path": str(r["rel_path"]),
@@ -2711,6 +2718,92 @@ class FindexDB:
             conn.execute("DELETE FROM clip_items WHERE id = ?", (int(item_id),))
             self._touch_project(conn, int(r["project_id"]))
             return True
+
+    def _insert_after(self, conn: sqlite3.Connection, item: Any, **changes: Any) -> int:
+        conn.execute(
+            "UPDATE clip_items SET position = position + 1 WHERE project_id = ? AND (position > ? OR (position = ? AND id > ?))",
+            (int(item["project_id"]), int(item["position"]), int(item["position"]), int(item["id"])),
+        )
+        row = {**dict(item), **changes}
+        cur = conn.execute(
+            "INSERT INTO clip_items (project_id, media_id, in_sec, out_sec, position, note, effects_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (row["project_id"], row["media_id"], row["in_sec"], row["out_sec"], int(item["position"]) + 1,
+             row["note"], row["effects_json"], utc_now_iso()),
+        )
+        return int(cur.lastrowid)
+
+    def split_clip_item(self, item_id: int, at_sec: float) -> Optional[Tuple[int, int]]:
+        """
+        Rozdělí záběr na dva. ``at_sec`` = kolik sekund od začátku záběru na časové ose (po započtení rychlosti).
+        Přechod a náběh zvuku zůstanou první části, doznění druhé, takže střih uprostřed není slyšet ani vidět.
+        """
+        from findex.video_render import normalize_clip_effects
+
+        with self.transaction() as conn:
+            r = conn.execute(
+                "SELECT ci.*, m.duration_sec, m.media_type FROM clip_items ci JOIN media_files m ON m.id = ci.media_id "
+                "WHERE ci.id = ?", (int(item_id),)
+            ).fetchone()
+            if not r:
+                return None
+            eff = normalize_clip_effects(r["effects_json"])
+            speed = float(eff["speed"]) if r["media_type"] == "video" else 1.0
+            t_in = float(r["in_sec"])
+            t_out = float(r["out_sec"] if r["out_sec"] is not None else (r["duration_sec"] or t_in))
+            off = float(at_sec) * speed
+            if float(at_sec) < 0.1 or (t_out - t_in - off) / speed < 0.1:
+                raise ValueError("Místo řezu musí být aspoň 0,1 s od začátku i konce záběru.")
+            first, second = dict(eff), dict(eff)
+            first["audio_fade_out"] = second["audio_fade_in"] = 0.0
+            second["transition"] = "none"
+            second["panels"] = [
+                {**p, "in_sec": round(float(p["in_sec"]) + float(at_sec) * float(p.get("speed") or 1.0), 3)} for p in eff["panels"]
+            ]
+            # Pozpátku se jako první hraje konec úseku
+            cut = t_out - off if eff["reverse"] else t_in + off
+            a, b = ((cut, t_out), (t_in, cut)) if eff["reverse"] else ((t_in, cut), (cut, t_out))
+            if r["media_type"] == "photo":
+                a, b = (0.0, off), (0.0, t_out - t_in - off)
+            self._push_history(conn, int(r["project_id"]), "Rozdělení záběru")
+            conn.execute(
+                "UPDATE clip_items SET in_sec = ?, out_sec = ?, effects_json = ? WHERE id = ?",
+                (round(a[0], 3), round(a[1], 3), json.dumps(first, ensure_ascii=False), int(item_id)),
+            )
+            new_id = self._insert_after(
+                conn, conn.execute("SELECT * FROM clip_items WHERE id = ?", (int(item_id),)).fetchone(),
+                in_sec=round(b[0], 3), out_sec=round(b[1], 3), effects_json=json.dumps(second, ensure_ascii=False),
+            )
+            self._touch_project(conn, int(r["project_id"]))
+            return int(item_id), new_id
+
+    def duplicate_clip_item(self, item_id: int) -> Optional[int]:
+        with self.transaction() as conn:
+            r = conn.execute("SELECT * FROM clip_items WHERE id = ?", (int(item_id),)).fetchone()
+            if not r:
+                return None
+            self._push_history(conn, int(r["project_id"]), "Zdvojení záběru")
+            new_id = self._insert_after(conn, r)
+            self._touch_project(conn, int(r["project_id"]))
+            return new_id
+
+    def duplicate_clip_project(self, project_id: int, name: Optional[str] = None) -> Optional[int]:
+        """Kopie celého střihu (záběry, hudba, texty, dabing, nastavení) na zkoušení jiné verze."""
+        with self.transaction() as conn:
+            p = conn.execute("SELECT * FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone()
+            if not p:
+                return None
+            snap = self._project_snapshot(conn, project_id)
+            now = utc_now_iso()
+            new_name = (name or "").strip() or f"{p['name']} (kopie)"
+            new_id = int(conn.execute(
+                "INSERT INTO clip_projects (name, created_at, updated_at) VALUES (?, ?, ?)", (new_name, now, now)
+            ).lastrowid)
+            snap["name"] = new_name
+            for it in snap["items"]:
+                it["id"] = None
+            self._restore_snapshot(conn, new_id, snap)
+            return new_id
 
     def reorder_clip_items(self, project_id: int, item_ids: Sequence[int]) -> None:
         with self.transaction() as conn:
