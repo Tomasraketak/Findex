@@ -377,6 +377,14 @@ class AiTextEngine:
         )
         return str(res.get("text") or "")
 
+    def queue_transcripts_again(self) -> int:
+        """Zařadí videa s rozpoznanou řečí k novému přepisu (původní text zůstane, dokud nevznikne nový)."""
+        with self.db.transaction() as tx:
+            return int(tx.execute(
+                "UPDATE media_ai_text SET transcript_at = NULL, transcript_error = NULL "
+                "WHERE transcript_at IS NOT NULL AND COALESCE(transcript, '') != ''"
+            ).rowcount)
+
     def _video_scene_frames(self, media_id: int) -> List[Dict[str, Any]]:
         rows = self.db._get_conn().execute(
             """

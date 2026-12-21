@@ -447,12 +447,20 @@ SAMPLE_RATE = 16000
 
 # Typické „halucinace“ Whisperu na tichu, větru nebo hudbě (hlavně z YouTube titulků v různých jazycích)
 _HALLUCINATIONS = re.compile(
-    r"(titulky vytvořil|titulky (pro|od)|www\.|\.cz\b|\.com\b|děkuji za pozornost|díky za sledování|"
+    r"(titulky vytvořil|titulky (pro|od)|děkuji za pozornost|díky za sledování|"
     r"thanks? (you )?for watching|thank you for listening|subtitles? by|amara\.org|odebírejte|subscribe|"
     r"♪|\[hudba\]|\[music\]|\[applause\]|\[potlesk\]|köszönöm,?\s*hogy|köszönöm a figyelmet|"
     r"feliratot készítette|untertitel von|sous-titres|ご視聴ありがとう|请不吝点赞|mbc\s*뉴스)",
     re.IGNORECASE,
 )
+
+# Samotná webová adresa bez věty kolem je taky z cizích titulků; ve větě („najdete to na firma.cz“) ale patří do řeči
+_URL = re.compile(r"\b(?:https?://)?(?:www\.)?[\w-]+(?:\.[\w-]+)*\.(?:cz|com|sk|eu|org|net|de|pl)\b\S*", re.IGNORECASE)
+
+
+def _is_bare_url(text: str) -> bool:
+    return bool(_URL.search(text)) and len(_WORD_RE.findall(_URL.sub(" ", text))) < 3
+
 
 # Krátké výplně, které Whisper sype po zacyklení nebo do šumu/hudby
 _TRAILING_NOISE = re.compile(
@@ -551,6 +559,31 @@ def has_audible_sound(audio: Optional[np.ndarray], db_threshold: float = -45.0, 
     return float(np.mean(levels > db_threshold)) >= min_fraction
 
 
+def loudest_windows(audio: np.ndarray, win_sec: float, count: int) -> List[int]:
+    """Začátky (ve vzorcích) nejhlasitějších nepřekrývajících se oken; krátká nahrávka = jedno okno od začátku."""
+    n = int(win_sec * SAMPLE_RATE)
+    if audio.size <= n:
+        return [0]
+    levels = speech_activity(audio)
+    per = max(1, int(win_sec / 0.5))
+    scored = [(float(np.mean(levels[i : i + per])), i) for i in range(0, max(1, levels.size - per // 2), per)]
+    return [i * (SAMPLE_RATE // 2) for _, i in sorted(scored, reverse=True)[:count]]
+
+
+def pick_language(probs: Dict[str, float], home: str) -> Optional[str]:
+    """
+    Který jazyk použít pro celé video. Domácí jazyk vyhrává i těsně, když si ho model plete s příbuzným
+    (cs ↔ sk, pl, hr…); cizí jazyk se vybere, jen když je model opravdu jistý.
+    """
+    if not probs:
+        return None
+    top = max(probs, key=lambda k: probs[k])
+    close = {"cs": {"sk", "pl", "sl", "hr", "bs", "sr"}, "sk": {"cs", "pl", "sl", "hr"}}.get(home, set())
+    if top == home or (top in close and probs.get(home, 0.0) >= 0.15):
+        return home
+    return top if probs[top] >= 0.75 else None
+
+
 def clean_segments(segments: List[Dict[str, Any]], audio: Optional[np.ndarray] = None) -> List[Dict[str, Any]]:
     """Vyhodí halucinace na tichu/hudbě, známé fráze z titulků a zacyklená opakování."""
     levels = speech_activity(audio) if audio is not None and audio.size else None
@@ -562,7 +595,7 @@ def clean_segments(segments: List[Dict[str, Any]], audio: Optional[np.ndarray] =
         end = float(seg.get("end") or start)
         if end < start:
             end = start
-        if len(text) < 2 or _HALLUCINATIONS.search(text):
+        if len(text) < 2 or _HALLUCINATIONS.search(text) or _is_bare_url(text):
             dropped_loop_at = end
             continue
         if _is_looping_text(text):
@@ -649,13 +682,41 @@ class SpeechTranscriber:
             self._pipe = None
         _release_cuda()
 
+    def detect_language(self, audio: np.ndarray) -> Optional[str]:
+        """
+        Jazyk celého videa z nejhlasitějších úseků. Whisper ho jinak hádá pro každých 30 s zvlášť a v šumu nebo
+        u krátkých vět přepíná češtinu do slovenštiny, polštiny… ``None`` = není jistý, ať si vybírá po úsecích.
+        """
+        import torch
+
+        model, fe = self._pipe.model, self._pipe.feature_extractor
+        lang_ids: Dict[str, int] = dict(getattr(model.generation_config, "lang_to_id", None) or {})
+        if not lang_ids:
+            return None
+        probs = np.zeros(len(lang_ids))
+        for a in loudest_windows(audio, 30.0, 3):
+            feats = fe(audio[a : a + 30 * SAMPLE_RATE], sampling_rate=SAMPLE_RATE, return_tensors="pt").input_features
+            start = torch.tensor([[model.config.decoder_start_token_id]], device=model.device)
+            with torch.inference_mode():
+                logits = model(input_features=feats.to(model.device, model.dtype), decoder_input_ids=start).logits[0, -1]
+            probs += torch.softmax(logits[list(lang_ids.values())].float(), dim=0).cpu().numpy()
+        probs /= max(1e-9, probs.sum())
+        codes = [k.strip("<|>") for k in lang_ids]
+        return pick_language(dict(zip(codes, probs.tolist())), str(getattr(self.config, "caption_language", "cs") or "cs"))
+
     def transcribe_audio(self, audio: Optional[np.ndarray]) -> Dict[str, Any]:
         if not has_audible_sound(audio):
             return {"segments": [], "text": "", "has_audio": audio is not None, "language": None}
         self.load()
-        assert self._pipe is not None
+        assert self._pipe is not None and audio is not None
         base_gen: Dict[str, Any] = {"task": "transcribe"}
         lang = getattr(self.config, "whisper_language", None)
+        if not lang:
+            try:
+                with self._lock:
+                    lang = self.detect_language(audio)
+            except Exception:  # noqa: BLE001 — bez rozpoznání jazyka se přepisuje jako dřív
+                logger.debug("Jazyk řeči nejde určit předem", exc_info=True)
         if lang:
             base_gen["language"] = str(lang).strip()
         # Ochrana proti zacyklení a halucinacím Whisperu na hudbě/šumu (s fallbackem pro starší transformers).
@@ -712,7 +773,7 @@ class SpeechTranscriber:
             "segments": segs,
             "text": " ".join(s["text"] for s in segs),
             "has_audio": True,
-            "language": None,
+            "language": str(lang) if lang else None,
         }
 
     def transcribe(self, path: str) -> Dict[str, Any]:

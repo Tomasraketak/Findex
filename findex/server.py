@@ -51,8 +51,9 @@ from findex.duplicates import (
 from findex.env_check import get_gpu_vram_info
 from findex.faces import cluster_faces, suggest_person_merges
 from findex.ai_text import AiTextEngine
+from findex.refresh import OcrRefreshJob
 from findex.custom_objects import CustomObjectEngine, CustomObjectError
-from findex.edit_export import ClipExportJob, build_csv, build_xmeml, safe_filename
+from findex.edit_export import ClipExportJob, build_csv, build_xmeml, resolve_item_path, safe_filename
 from findex import storyboard
 from findex.hf_models import ModelUnavailableError
 from findex.jobs import AiTextJobManager, AnalysisJobManager, CustomObjectJobManager, IndexJobManager, JobBusyError
@@ -66,7 +67,7 @@ from findex.shot_info import describe_shot
 from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
 from findex import phone_import as phone_mod
 from findex import mcp_setup as mcp_setup_mod
-from findex import video_render
+from findex import project_check, video_render
 from findex.search import SearchEngine, SearchQuery
 from findex.nl_query import QueryParser
 from findex.vectors import VectorStore
@@ -236,6 +237,10 @@ class ClipItemsAdd(BaseModel):
     items: List[ClipItemIn] = Field(default_factory=list)
 
 
+class ClipSplitRequest(BaseModel):
+    at_sec: float = Field(gt=0, allow_inf_nan=False)
+
+
 class ClipItemUpdate(BaseModel):
     in_sec: Optional[float] = None
     out_sec: Optional[float] = None
@@ -256,6 +261,9 @@ class ProjectSettingsUpdate(BaseModel):
     subtitle_color: Optional[str] = None
     subtitle_highlight: Optional[str] = None
     subtitle_size: Optional[int] = None
+    fade_out_sec: Optional[float] = None
+    normalize_audio: Optional[bool] = None
+    music_loop: Optional[bool] = None
 
 
 class SplitCombineRequest(BaseModel):
@@ -654,6 +662,7 @@ def create_app(
     analysis_jobs = AnalysisJobManager(analyzer, busy=lambda: index_jobs.is_running or custom_jobs.is_running)
     geo_jobs = geo_mod.GeoJobManager(cfg, db, get_vectors=visual_store.get_vectors,
                                      on_finished=lambda _res: _rebuild_events())
+    ocr_refresh = OcrRefreshJob(cfg, db, busy=lambda: index_jobs.is_running or custom_jobs.is_running)
     cut_job = ClipExportJob(cfg)
     from findex.file_export import ExportError, FileExportJob, safe_folder_name
 
@@ -754,6 +763,7 @@ def create_app(
         def _warm_vectors() -> None:
             try:
                 visual_store.warm()
+                search_engine.warm()
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Předehřátí vektorů selhalo: %s", exc)
             if not mock_ai and visual_store.count > 0:
@@ -812,6 +822,7 @@ def create_app(
             geo_timer.start()
         yield
         await run_in_threadpool(geo_jobs.shutdown)
+        await run_in_threadpool(ocr_refresh.shutdown)
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
         await run_in_threadpool(phone_job.shutdown)
         await run_in_threadpool(render_job.shutdown)
@@ -1454,6 +1465,37 @@ def create_app(
         if not db.delete_clip_item(item_id):
             raise HTTPException(status_code=404, detail="Záběr nebyl nalezen.")
         return {"ok": True}
+
+    @app.post("/api/clip-items/{item_id}/split")
+    def api_clip_item_split(item_id: int, payload: ClipSplitRequest) -> Dict[str, Any]:
+        """Rozdělí záběr v daném čase od jeho začátku na časové ose."""
+        try:
+            ids = db.split_clip_item(item_id, payload.at_sec)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if ids is None:
+            raise HTTPException(status_code=404, detail="Záběr nebyl nalezen.")
+        return {"item_ids": list(ids)}
+
+    @app.post("/api/clip-items/{item_id}/duplicate")
+    def api_clip_item_duplicate(item_id: int) -> Dict[str, Any]:
+        new_id = db.duplicate_clip_item(item_id)
+        if new_id is None:
+            raise HTTPException(status_code=404, detail="Záběr nebyl nalezen.")
+        return {"item_id": new_id}
+
+    @app.get("/api/projects/{project_id}/check")
+    def api_project_check(project_id: int) -> Dict[str, Any]:
+        """Kontrola střihu před renderem: chybějící disky, neostré nebo krátké záběry, nečitelné texty…"""
+        proj = _project_or_404(project_id)
+        return project_check.check_project(db, proj, lambda it: resolve_item_path(cfg, it)[1])
+
+    @app.post("/api/projects/{project_id}/duplicate")
+    def api_project_duplicate(project_id: int) -> Dict[str, Any]:
+        new_id = db.duplicate_clip_project(project_id)
+        if new_id is None:
+            raise HTTPException(status_code=404, detail="Projekt nebyl nalezen.")
+        return {"project": _project_or_404(new_id), "projects": db.list_clip_projects()}
 
     @app.post("/api/projects/{project_id}/reorder")
     def api_project_reorder(project_id: int, payload: ReorderRequest) -> Dict[str, Any]:
@@ -2680,6 +2722,13 @@ def create_app(
         custom_object_ids: Optional[str] = Query(default=None),
         source_ids: Optional[str] = Query(default=None),
         folder: Optional[str] = Query(default=None),
+        min_duration: Optional[float] = Query(default=None, ge=0),
+        max_duration: Optional[float] = Query(default=None, ge=0),
+        orientation: Optional[str] = Query(default=None),
+        min_resolution: Optional[int] = Query(default=None, ge=0),
+        min_fps: Optional[float] = Query(default=None, ge=0),
+        sound: str = Query(default=""),
+        shot_type: Optional[str] = Query(default=None),
         usable_only: bool = Query(default=False),
         event_id: Optional[int] = Query(default=None),
         collection_id: Optional[int] = Query(default=None),
@@ -2703,6 +2752,13 @@ def create_app(
             custom_object_ids=[int(x) for x in (custom_object_ids or "").split(",") if x.strip().isdigit()],
             source_ids=_ids(source_ids),
             folder=folder or None,
+            min_duration=min_duration,
+            max_duration=max_duration,
+            orientation=orientation or None,
+            min_resolution=min_resolution or None,
+            min_fps=min_fps or None,
+            sound=sound or "",
+            shot_type=shot_type or None,
             usable_only=usable_only,
             event_id=event_id,
             collection_id=collection_id,
@@ -2847,6 +2903,35 @@ def create_app(
     def api_ai_text_stop() -> Dict[str, Any]:
         db.set_meta("ai_text_paused", "1")
         return _ai_text_payload(ai_jobs.stop(user=True))
+
+    @app.post("/api/ai-text/redo-transcripts")
+    def api_ai_text_redo_transcripts() -> Dict[str, Any]:
+        """Přepíše znovu řeč ve videích, kde už nějaká je (novější přepis). Do té doby platí ten původní."""
+        n = ai_engine.queue_transcripts_again()
+        db.set_meta("ai_text_paused", "0")
+        started = True
+        try:
+            st = ai_jobs.start(user=True)
+        except JobBusyError:
+            st, started = ai_jobs.status(), False  # naváže samo po indexaci
+        return {"queued": n, "started": started, "status": _ai_text_payload(st)}
+
+    # --- Zpřesnění textů u starších souborů ---
+
+    @app.get("/api/ocr/refresh")
+    def api_ocr_refresh_status() -> Dict[str, Any]:
+        return ocr_refresh.status()
+
+    @app.post("/api/ocr/refresh")
+    def api_ocr_refresh_start() -> Dict[str, Any]:
+        try:
+            return ocr_refresh.start()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/ocr/refresh/stop")
+    def api_ocr_refresh_stop() -> Dict[str, Any]:
+        return ocr_refresh.stop()
 
     @app.get("/api/media/{media_id}/original")
     def api_media_original(media_id: int) -> FileResponse:

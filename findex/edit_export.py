@@ -129,6 +129,15 @@ def _rate_el(fps: float, indent: str) -> str:
     return f"{indent}<rate><timebase>{tb}</timebase><ntsc>{'TRUE' if ntsc else 'FALSE'}</ntsc></rate>\n"
 
 
+def _note_with_speed(it: Dict[str, Any]) -> str:
+    """Rychlost se do XML nepřenáší (programy ji čtou různě), tak aspoň napsat, co u záběru nastavit."""
+    note = str(it.get("note") or "").strip()
+    speed = float((it.get("effects") or {}).get("speed") or 1.0)
+    if it.get("media_type") == "photo" or abs(speed - 1.0) < 0.005:
+        return note
+    return f"{note} · rychlost {speed * 100:.0f} %".strip(" ·")
+
+
 def build_xmeml(project: Dict[str, Any], config: FindexConfig) -> str:
     items = [it for it in project["items"] if it.get("length_sec", 0) > 0]
     seq_fps = sequence_rate(items)
@@ -180,7 +189,7 @@ def build_xmeml(project: Dict[str, Any], config: FindexConfig) -> str:
                 + "            </media>\n"
                 "          </file>\n"
             )
-        note = escape(it.get("note") or "")
+        note = escape(_note_with_speed(it))
         common = (
             f"          <name>{clip_name}</name>\n"
             "          <enabled>TRUE</enabled>\n"
@@ -292,7 +301,7 @@ def build_csv(project: Dict[str, Any], config: FindexConfig) -> str:
             f"{it['in_sec']:.2f}".replace(".", ","), f"{it['out_sec']:.2f}".replace(".", ","),
             f"{it['length_sec']:.2f}".replace(".", ","),
             timecode(it["in_sec"], fps), timecode(it["out_sec"], fps),
-            it.get("note") or "", "ano" if exists else "ne",
+            _note_with_speed(it), "ano" if exists else "ne",
         ])
     # BOM, aby Excel správně ukázal češtinu
     return "\ufeff" + buf.getvalue()
@@ -394,7 +403,8 @@ class ClipExportJob:
             return
         out_ext = ".mp4" if precise else (ext or ".mp4")
         dst = out_dir / f"{base}_{mm:02d}m{ss:02d}s{out_ext}"
-        cmd = ffmpeg_cut_command(ffmpeg, src, str(dst), float(it["in_sec"]), float(it["length_sec"]), precise)
+        cmd = ffmpeg_cut_command(ffmpeg, src, str(dst), float(it["in_sec"]),
+                                 max(0.1, float(it["out_sec"]) - float(it["in_sec"])), precise)
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                              errors="replace", creationflags=CREATE_NO_WINDOW, timeout=3600)
         if res.returncode != 0 or not dst.is_file() or dst.stat().st_size == 0:

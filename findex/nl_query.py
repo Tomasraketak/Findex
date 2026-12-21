@@ -20,12 +20,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from findex.coco_cz import strip_diacritics
+from findex.czech import word_matches
 
-# Koncovky českých pádů (bez diakritiky) — „Pepa“ → pepou, pepy, pepovi; „Praha“ → praze; „Brno“ → brne, brnem
-_ENDINGS = (
-    "", "a", "e", "i", "o", "u", "y", "ou", "em", "ovi", "um", "ech", "ami", "ach", "ove", "ova", "ovou", "ii",
-    "ie", "iich", "ich", "im", "ym", "ych", "ho", "mu",
-)
 _PLACE_PREPS = {"v", "ve", "na", "u", "z", "ze", "do", "kolem", "okoli", "pobliz", "blizko", "pres", "k", "ke", "in", "at"}
 _PERSON_PREPS = {"s", "se", "a", "i", "s", "with", "od", "pro", "k", "ke"}
 _PERIOD_PREPS = {"v", "ve", "o", "na", "z", "ze", "od", "do", "behem", "pres", "in"}
@@ -116,34 +112,6 @@ class Understood:
 
 def _fold(s: str) -> str:
     return strip_diacritics(s or "").lower()
-
-
-def _stems(word: str) -> List[str]:
-    """Kmeny pro skloňování (bez diakritiky): pepa → pep; praha → prah, praz; marek → mark; pavel → pavl."""
-    w = _fold(word)
-    out = {w}
-    if len(w) >= 3 and w[-1] in "aeiouy":
-        base = w[:-1]
-        if w.endswith("ie") and len(w) >= 5:  # Itálie → itali (+i), Francie → franci
-            base = w[:-1]
-        out.add(base)
-        alt = {"h": "z", "k": "c", "g": "z", "ch": "s", "r": "r"}
-        for a, b in alt.items():
-            if base.endswith(a) and len(base) > len(a) + 1:
-                out.add(base[: -len(a)] + b)
-    if len(w) >= 4 and w.endswith(("ek", "el", "ec", "en")):  # Marek → Markem, Pavel → Pavla, Plzeň → Plzni
-        out.add(w[:-2] + w[-1])
-    return [s for s in out if len(s) >= 2]
-
-
-def word_matches(word: str, token_fold: str) -> bool:
-    """Je ``token`` tvarem slova ``word`` (Pepa / Pepou, Praha / Praze, Chorvatsko / Chorvatsku)?"""
-    if not token_fold:
-        return False
-    for st in _stems(word):
-        if token_fold.startswith(st) and token_fold[len(st):] in _ENDINGS:
-            return True
-    return False
 
 
 def _tokenize(text: str) -> List[Token]:

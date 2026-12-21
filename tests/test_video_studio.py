@@ -366,7 +366,7 @@ def test_ken_burns_filter_photos_and_videos_all_modes_and_fit_types():
             for fit in ("cover", "blur_bg", "contain"):
                 chain = _panel_video_chain(
                     "0:v:0", "vout", 720, 1280, 2.5, 30, is_photo, fit, 0.3, 0.5, 1.25,
-                    mode, 1.5, [], "#0b0d14", pad_short=(not is_photo),
+                    mode, 1.5, [], "#0b0d14",
                 )
                 joined = ";".join(chain)
                 assert "zoompan=" in joined
@@ -376,7 +376,7 @@ def test_ken_burns_filter_photos_and_videos_all_modes_and_fit_types():
                     assert ":d=75:" in joined
                 else:
                     assert ":d=1:" in joined
-                    assert "setpts=PTS/1.5000" in joined
+                    assert "setpts=(PTS-STARTPTS)/1.5000" in joined
                     assert "tpad=stop_mode=clone" in joined
                     assert ",fps=30," in joined or joined.startswith("[0:v:0]fps=30")
                 if fit == "blur_bg":

@@ -70,6 +70,25 @@ def save_face_crop_webp(
     return rel
 
 
+def merge_boxes(boxes: np.ndarray, iou_thr: float = 0.4) -> List[int]:
+    """Indexy rámečků ``(x1, y1, x2, y2, skóre)`` po sloučení překryvů ze dvou průchodů; vítězí vyšší skóre."""
+    keep: List[int] = []
+    area = np.maximum(0.0, boxes[:, 2] - boxes[:, 0]) * np.maximum(0.0, boxes[:, 3] - boxes[:, 1])
+    for i in np.argsort(-boxes[:, 4]).tolist():
+        ok = True
+        for j in keep:
+            iw = min(boxes[i, 2], boxes[j, 2]) - max(boxes[i, 0], boxes[j, 0])
+            ih = min(boxes[i, 3], boxes[j, 3]) - max(boxes[i, 1], boxes[j, 1])
+            inter = max(0.0, float(iw)) * max(0.0, float(ih))
+            # I obličej celý uvnitř jiného rámečku je tentýž (rámečky z obou průchodů se liší velikostí)
+            if inter > iou_thr * (area[i] + area[j] - inter) or inter > 0.7 * min(area[i], area[j]):
+                ok = False
+                break
+        if ok:
+            keep.append(i)
+    return keep
+
+
 class FaceEngine:
     """Wrapper nad ``insightface`` (``buffalo_l``) běžící na ``onnxruntime-gpu`` nebo CPU."""
 
@@ -155,6 +174,37 @@ class FaceEngine:
             self._app = None
             cleanup_cuda_cache()
 
+    def _detect_and_embed(self, bgr: np.ndarray, thorough: bool) -> List[Any]:
+        assert self._app is not None
+        h, w = bgr.shape[:2]
+        native = int(np.ceil(max(h, w) / 32.0)) * 32
+        det = getattr(self._app, "det_model", None)
+        rec = (getattr(self._app, "models", None) or {}).get("recognition")
+        if not thorough or native <= 700 or det is None or rec is None:
+            return self._app.get(bgr)
+        try:
+            from insightface.app.common import Face  # type: ignore
+
+            boxes, points = [], []
+            # Malý vstup najde velké obličeje (selfie), velký ty drobné; ani jeden sám nestačí na obojí
+            for size in (640, min(native, 1280)):
+                b, k = det.detect(bgr, input_size=(size, size), max_num=0, metric="default")
+                if b is not None and len(b) and k is not None:
+                    boxes.append(b)
+                    points.append(k)
+            if not boxes:
+                return []
+            bb, kk = np.vstack(boxes), np.concatenate(points)
+            faces = []
+            for i in merge_boxes(bb):
+                face = Face(bbox=bb[i, :4], kps=kk[i], det_score=float(bb[i, 4]))
+                rec.get(bgr, face)
+                faces.append(face)
+            return faces
+        except Exception:  # noqa: BLE001 — jiná verze insightface: raději jeden průchod než žádný
+            logger.warning("Podrobná detekce obličejů selhala, používám základní", exc_info=True)
+            return self._app.get(bgr)
+
     def _detect_mock_faces(self, img: Image.Image) -> List[Dict[str, Any]]:
         """
         Deterministická detekce „syntetického portrétu“ pro smoke-testy bez insightface:
@@ -200,7 +250,9 @@ class FaceEngine:
         img: Image.Image,
         crop_key_prefix: str = "",
         save_crops: bool = True,
+        thorough: bool = False,
     ) -> List[Dict[str, Any]]:
+        """``thorough`` = druhý průchod v plném rozlišení pro malé obličeje (skupinové fotky, lidé v dálce)."""
         if not self.config.enable_faces:
             return []
 
@@ -215,7 +267,7 @@ class FaceEngine:
             h, w = bgr.shape[:2]
             w_safe = max(1, w)
             h_safe = max(1, h)
-            detected = self._app.get(bgr)
+            detected = self._detect_and_embed(bgr, thorough)
             raw_faces = []
             for f in detected:
                 score = float(getattr(f, "det_score", 0.0))
@@ -403,6 +455,7 @@ def _chunked_cosine_dbscan(
 
 EXEMPLARS_PER_PERSON = 40
 EXEMPLAR_MARGIN = 0.07  # shoda s jedním vzorovým obličejem musí být o kus jistější než s průměrem
+NAMED_BONUS = 0.08      # o kolik smí být „Osoba #N“ podobnější, než přebije pojmenovanou osobu
 
 
 class _PersonMatcher:
@@ -421,14 +474,25 @@ class _PersonMatcher:
 
     @classmethod
     def build(cls, conn: Any, face_store: VectorStore, named_only: bool = False) -> "_PersonMatcher":
+        """
+        Počítá i se skrytými osobami: nové fotky skrytého člověka patří k němu, jinak by se po každé indexaci
+        znovu objevil jako „Osoba #N“.
+        """
         m = cls()
-        sql = "SELECT id, is_named FROM persons WHERE is_hidden = 0" + (" AND is_named = 1" if named_only else "")
+        sql = "SELECT id, is_named FROM persons" + (" WHERE is_named = 1" if named_only else "")
         cents, named, ex_parts, ex_owner = [], [], [], []
         for pr in conn.execute(sql).fetchall():
             pid = int(pr["id"])
             f_rows = conn.execute(
-                "SELECT embedding_idx FROM faces WHERE person_id = ? AND not_face = 0 ORDER BY det_score DESC", (pid,)
+                "SELECT embedding_idx, media_id FROM faces WHERE person_id = ? AND not_face = 0 ORDER BY det_score DESC", (pid,)
             ).fetchall()
+            # Vzory z co nejvíc různých souborů: 40 nejostřejších snímků bývá z jednoho videa a nic nového neřekne
+            seen: set = set()
+            first, rest = [], []
+            for r in f_rows:
+                (rest if r["media_id"] in seen else first).append(r)
+                seen.add(r["media_id"])
+            f_rows = first + rest
             if not f_rows:
                 continue
             vecs = face_store.get_vectors([int(r["embedding_idx"]) for r in f_rows])
@@ -462,22 +526,54 @@ class _PersonMatcher:
             sims[:, cols] = np.maximum(sims[:, cols], best - EXEMPLAR_MARGIN)
         return sims
 
-    def choose(self, vecs: np.ndarray, rejected: Sequence[Optional[set]], thresh: float) -> List[Optional[int]]:
+    def choose(
+        self,
+        vecs: np.ndarray,
+        rejected: Sequence[Optional[set]],
+        thresh: float,
+        images: Optional[Sequence[Any]] = None,
+        taken: Optional[Dict[Any, set]] = None,
+    ) -> List[Optional[int]]:
+        """
+        Osoba pro každý obličej, nebo ``None``. ``images`` = ze které fotky / okamžiku videa obličej je: jeden člověk
+        tam může být jen jednou, takže si ho vezme nejpodobnější obličej (sourozenci na jedné fotce). ``taken`` =
+        kdo už na snímku přiřazený je; doplňuje se.
+        """
         sims = self.scores(vecs)
-        out: List[Optional[int]] = []
-        for i in range(sims.shape[0]):
-            row = sims[i]
-            rej = rejected[i] or set()
-            ok = np.nonzero(row >= thresh)[0]
-            pick: Optional[int] = None
-            if ok.size:
-                # Pojmenovaná osoba má přednost před „Osoba #N“, jinak nejvyšší podobnost
-                for col in sorted(ok.tolist(), key=lambda c: (not self.named[c], -float(row[c]))):
-                    if self.pids[col] not in rej:
-                        pick = self.pids[col]
-                        break
-            out.append(pick)
+        out: List[Optional[int]] = [None] * sims.shape[0]
+        taken = taken if taken is not None else {}
+        # Pojmenovaná osoba má přednost před „Osoba #N“, ale ne když je druhá podobná výrazně víc
+        rank = sims + NAMED_BONUS * self.named[None, :]
+        rows, cols = np.nonzero(sims >= thresh)
+        for k in np.argsort(-rank[rows, cols], kind="stable").tolist():
+            i, pid = int(rows[k]), self.pids[int(cols[k])]
+            if out[i] is not None or pid in (rejected[i] or ()):
+                continue
+            if images is not None:
+                used = taken.setdefault(images[i], set())
+                if pid in used:
+                    continue
+                used.add(pid)
+            out[i] = pid
         return out
+
+
+def _image_key(row: Any) -> Tuple[int, Optional[float]]:
+    return int(row["media_id"]), (round(float(row["timestamp_sec"]), 3) if row["timestamp_sec"] is not None else None)
+
+
+def _taken_persons(conn: Any, rows: Sequence[Any]) -> Dict[Any, set]:
+    """Kdo už je na daných snímcích přiřazený (ručně nebo dřív)."""
+    out: Dict[Any, set] = {}
+    ids = sorted({int(r["media_id"]) for r in rows})
+    for i in range(0, len(ids), 900):
+        sub = ids[i : i + 900]
+        ph = ",".join("?" for _ in sub)
+        for r in conn.execute(
+            f"SELECT media_id, timestamp_sec, person_id FROM faces WHERE person_id IS NOT NULL AND media_id IN ({ph})", sub
+        ).fetchall():
+            out.setdefault(_image_key(r), set()).add(int(r["person_id"]))
+    return out
 
 
 def assign_new_faces_to_named(db: FindexDB, face_store: VectorStore, config: FindexConfig, min_face_id: int = 0) -> int:
@@ -490,7 +586,8 @@ def assign_new_faces_to_named(db: FindexDB, face_store: VectorStore, config: Fin
     if not matcher.ready:
         return 0
     rows = conn.execute(
-        "SELECT id, media_id, embedding_idx FROM faces WHERE person_id IS NULL AND not_face = 0 AND id > ? ORDER BY id",
+        "SELECT id, media_id, timestamp_sec, embedding_idx FROM faces "
+        "WHERE person_id IS NULL AND not_face = 0 AND id > ? ORDER BY id",
         (int(min_face_id),),
     ).fetchall()
     if not rows:
@@ -501,10 +598,13 @@ def assign_new_faces_to_named(db: FindexDB, face_store: VectorStore, config: Fin
     updates: List[Tuple[int, int]] = []
     media: set = set()
     thresh = float(config.face_assign_named_threshold)
+    taken = _taken_persons(conn, rows)
     for start in range(0, len(rows), 4096):
         sub = rows[start : start + 4096]
         vecs = face_store.get_vectors([int(r["embedding_idx"]) for r in sub])
-        for r, pid in zip(sub, matcher.choose(vecs, [rejected.get(int(r["id"])) for r in sub], thresh)):
+        for r, pid in zip(sub, matcher.choose(
+            vecs, [rejected.get(int(r["id"])) for r in sub], thresh, images=[_image_key(r) for r in sub], taken=taken
+        )):
             if pid is not None:
                 updates.append((pid, int(r["id"])))
                 media.add(int(r["media_id"]))
@@ -570,7 +670,7 @@ def cluster_faces(
         # Načíst všechny nepřiřazené obličeje
         unassigned_rows = conn.execute(
             """
-            SELECT id, media_id, det_score, embedding_idx
+            SELECT id, media_id, timestamp_sec, det_score, embedding_idx
             FROM faces
             WHERE person_id IS NULL AND not_face = 0
             ORDER BY id ASC
@@ -604,10 +704,14 @@ def cluster_faces(
         # Fáze A: Přiřazení k již existujícím osobám (pojmenované mají přednost, ruční zamítnutí platí)
         if matcher.ready and unassigned_vecs.shape[0] > 0:
             updates: List[Tuple[int, int]] = []
+            taken = _taken_persons(conn, unassigned_rows)
             for start in range(0, unassigned_vecs.shape[0], 4096):
                 sub_vecs = unassigned_vecs[start : start + 4096]
                 sub_rows = unassigned_rows[start : start + 4096]
-                chosen = matcher.choose(sub_vecs, [rejected_by_face.get(int(r["id"])) for r in sub_rows], assign_thresh)
+                chosen = matcher.choose(
+                    sub_vecs, [rejected_by_face.get(int(r["id"])) for r in sub_rows], assign_thresh,
+                    images=[_image_key(r) for r in sub_rows], taken=taken,
+                )
                 for off, (row, pid) in enumerate(zip(sub_rows, chosen)):
                     if pid is not None:
                         updates.append((pid, int(row["id"])))

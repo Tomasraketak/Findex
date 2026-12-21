@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from findex.ai_text import folder_context
 from findex.coco_cz import strip_diacritics
+from findex.czech import fold
 from findex.db import FindexDB, utc_now_iso
 
 MIN_EVENT_MEDIA = 3
@@ -432,8 +433,8 @@ def list_events(db: FindexDB, q: str = "", limit: int = 500, *, dismissed: bool 
     params: List[Any] = [1 if dismissed else 0]
     where = "WHERE COALESCE(e.dismissed, 0) = ?"
     if q.strip():
-        where += " AND (LOWER(e.name) LIKE LOWER(?) OR LOWER(COALESCE(e.city, '')) LIKE LOWER(?))"
-        params += [f"%{q.strip()}%", f"%{q.strip()}%"]
+        where += " AND (fold(e.name) LIKE ? OR fold(e.city) LIKE ?)"
+        params += [f"%{fold(q.strip())}%"] * 2
     rows = conn.execute(
         f"""
         SELECT e.*, m.thumb_rel_path AS cover_thumb FROM events e

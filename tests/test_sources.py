@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from findex.config import FindexConfig
-from findex.db import FindexDB, build_safe_fts_query, czech_stem, path_words
+from findex.czech import fts_variants
+from findex.db import FindexDB, build_safe_fts_query, path_words
 from findex.indexer import same_file_signature
 from findex.server import create_app
 
@@ -66,10 +67,10 @@ def test_path_words_and_stemming():
     # camelCase a písmena/číslice se rozdělí, diakritika zůstane v celku
     w2 = path_words("", "StatickýZážeh2024", "a.jpg")
     assert {"Statický", "Zážeh", "2024"} <= set(w2.split()), w2
-    assert czech_stem("motoru") == "motor"
-    assert czech_stem("raket") == "raket"
+    assert fts_variants("motoru")[0] == ["motor"]
+    assert fts_variants("raket")[0] == ["raket"]
     q = build_safe_fts_query("motoru zážeh")
-    assert "motor" in q and "zážeh" in q
+    assert "motor" in q and "zazeh" in q
 
 
 def test_same_file_signature_tolerates_fat_and_dst():

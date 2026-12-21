@@ -22,12 +22,6 @@ if errorlevel 1 (
 )
 :venv_ready
 
-".\.venv\Scripts\python.exe" -c "import sys; sys.exit(0 if sys.version_info < (3, 13) else 4)"
-if errorlevel 4 (
-    echo [UPOZORNENI] .venv bezi na Pythonu 3.13+. RapidOCR pro nej zatim neexistuje, OCR bude vypnute.
-    echo              Pro plnou funkcnost nainstalujte Python 3.12, smazte slozku .venv a spustte setup.bat znovu.
-)
-
 ".\.venv\Scripts\python.exe" -m pip install --upgrade pip
 
 echo.
