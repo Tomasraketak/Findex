@@ -130,6 +130,11 @@ _IRREGULAR: Dict[str, str] = {
 _NOT_OBJECT = {"kolem", "stoji", "surfovat"}
 
 
+# Anglické názvy se česky neskloňují: jinak je „plán“ letadlo (plane) a „čára“ auto (car). Stačí množné číslo.
+_ENGLISH_ALIASES = {"people", "bike", "plane", "aircraft", "ship", "puppy", "kitten", "phone", "computer", "television",
+                    "table", "plant", "ski", "ball"}
+
+
 def _build_lexicon() -> Tuple[Dict[str, Set[str]], List[Tuple[Tuple[str, ...], str]]]:
     exact: Dict[str, Set[str]] = {}
     entries: List[Tuple[Tuple[str, ...], str]] = []
@@ -139,7 +144,11 @@ def _build_lexicon() -> Tuple[Dict[str, Set[str]], List[Tuple[Tuple[str, ...], s
             if not words:
                 continue
             exact.setdefault(" ".join(words), set()).add(en)
-            entries.append((words, en))
+            if (name == en and fold(cz) != en) or name in _ENGLISH_ALIASES:
+                for plural in ("s", "es"):
+                    exact.setdefault(" ".join(words) + plural, set()).add(en)
+            else:
+                entries.append((words, en))
         for form in _IRREGULAR.get(en, "").split():
             exact.setdefault(form, set()).add(en)
     entries.sort(key=lambda e: -len(e[0]))

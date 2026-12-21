@@ -22,6 +22,7 @@ from contextlib import asynccontextmanager
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -581,6 +582,7 @@ def create_app(
     ai_jobs: AiTextJobManager
     analyzer = ShotAnalyzer(cfg, db, visual_store, text_encoder=search_engine._encode_query_text, mock_ai=mock_ai)
     search_engine.sound_search = analyzer.sound_hits
+    analyzer.old_photo_count()  # prázdný index si hned poznačí, že měří novým způsobem
     analysis_jobs: AnalysisJobManager
 
     def _start_analysis() -> None:
@@ -2776,6 +2778,11 @@ def create_app(
             )
         return Response(content=raw, media_type="application/json; charset=utf-8")
 
+    @app.get("/api/map/places")
+    def api_map_places() -> Dict[str, Any]:
+        """Místa, kde jste fotili, pro pole „Najít místo“ na mapě."""
+        return {"places": search_engine.map_places()}
+
     # --- Poloha ---
 
     @app.get("/api/geo/status")
@@ -2792,6 +2799,9 @@ def create_app(
 
     @app.post("/api/geo/tracks")
     async def api_geo_track_upload(file: UploadFile = File(...)) -> Dict[str, Any]:
+        # Celý soubor se čte do paměti, proto limit; historie polohy za roky má stovky MB
+        if (file.size or 0) > 1024**3:
+            raise HTTPException(status_code=413, detail="Soubor je větší než 1 GB. Rozdělte ho podle let a nahrajte postupně.")
         raw = await file.read()
         if not raw:
             raise HTTPException(status_code=400, detail="Soubor je prázdný.")
@@ -2916,7 +2926,27 @@ def create_app(
             st, started = ai_jobs.status(), False  # naváže samo po indexaci
         return {"queued": n, "started": started, "status": _ai_text_payload(st)}
 
-    # --- Zpřesnění textů u starších souborů ---
+    # --- Zpřesnění starších souborů bez nové indexace ---
+
+    @app.get("/api/improve")
+    def api_improve_status() -> Dict[str, Any]:
+        """Co z dřívějška jde zpřesnit novějším způsobem a kolika souborů se to týká."""
+        n = db._get_conn().execute(
+            "SELECT COUNT(*) FROM media_ai_text WHERE transcript_at IS NOT NULL AND COALESCE(transcript, '') != ''"
+        ).fetchone()[0]
+        return {"ocr": ocr_refresh.status(), "photos": analyzer.old_photo_count(), "transcripts": int(n)}
+
+    @app.post("/api/analysis/redo-photos")
+    def api_analysis_redo_photos() -> Dict[str, Any]:
+        """Přeměří ostrost fotek jemnějším způsobem."""
+        n = analyzer.queue_photos_again()
+        db.set_meta("analysis_paused", "0")
+        started = True
+        try:
+            analysis_jobs.start(user=True)
+        except JobBusyError:
+            started = False  # naváže samo po indexaci
+        return {"queued": n, "started": started}
 
     @app.get("/api/ocr/refresh")
     def api_ocr_refresh_status() -> Dict[str, Any]:
@@ -3240,9 +3270,10 @@ def create_app(
     @app.get("/api/export/catalog")
     def api_export_catalog(fmt: str = Query(default="txt")) -> PlainTextResponse:
         fmt_clean = "csv" if fmt.lower().strip() == "csv" else "txt"
-        tmp_out = cfg.data_path / f"findex_katalog.{fmt_clean}"
-        out_path, _ = db.export_catalog(tmp_out, fmt=fmt_clean)
-        text = out_path.read_text(encoding="utf-8")
+        # Vlastní dočasný soubor: dva exporty naráz by si jinak přepsaly společný
+        with tempfile.TemporaryDirectory(prefix="findex_katalog_") as tmp:
+            out_path, _ = db.export_catalog(Path(tmp) / f"findex_katalog.{fmt_clean}", fmt=fmt_clean)
+            text = out_path.read_text(encoding="utf-8")
         media_type = "text/csv; charset=utf-8" if fmt_clean == "csv" else "text/plain; charset=utf-8"
         return PlainTextResponse(
             content=text,

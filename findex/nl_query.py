@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from findex.coco_cz import strip_diacritics
 from findex.czech import word_matches
+from findex.place_names import czech_city, czech_region
 
 _PLACE_PREPS = {"v", "ve", "na", "u", "z", "ze", "do", "kolem", "okoli", "pobliz", "blizko", "pres", "k", "ke", "in", "at"}
 _PERSON_PREPS = {"s", "se", "a", "i", "s", "with", "od", "pro", "k", "ke"}
@@ -148,18 +149,23 @@ class QueryParser:
             if words:
                 persons.append((int(r["id"]), str(r["name"]), words))
         places: Dict[str, List[str]] = {}
+        all_names: set = set()
         for r in conn.execute(
             "SELECT DISTINCT city AS p FROM media_files WHERE COALESCE(city, '') != '' "
-            "UNION SELECT DISTINCT country FROM media_files WHERE COALESCE(country, '') != ''"
+            "UNION SELECT DISTINCT country FROM media_files WHERE COALESCE(country, '') != '' "
+            "UNION SELECT DISTINCT admin1 FROM media_files WHERE COALESCE(admin1, '') != ''"
         ):
-            name = str(r["p"]).strip()
+            found = str(r["p"]).strip()
+            names = {found, czech_city(found), czech_region(found)} - {""}  # „Prague“ → i „Praha“
+            all_names |= names
+        for name in all_names:
             words = [w for w in re.findall(r"\w+", name, flags=re.UNICODE) if len(w) >= 2]
             if words and len(_fold(name)) >= 3:
                 places[name] = words
         with self._lock:
             self._sig = sig
             self._persons = persons
-            self._places = sorted(places.items(), key=lambda kv: -len(kv[1]))  # víceslovná místa první
+            self._places = sorted(places.items(), key=lambda kv: (-len(kv[1]), kv[0]))  # víceslovná místa první
 
     # ------------------------------------------------------------------
     def parse(self, text: str, today: Optional[_dt.date] = None) -> Understood:

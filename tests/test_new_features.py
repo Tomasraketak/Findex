@@ -175,8 +175,11 @@ def _face_fixture(tmp: Path):
         junk = int(conn.execute("SELECT id FROM persons WHERE name = 'Osoba #1'").fetchone()[0])
         for kind, base, n, pid in (("pepa", a, 30, pepa), ("kolo", b, 12, junk), ("nove_pepa", a, 5, None), ("nove_kolo", b, 6, None)):
             idx = store.append(around(base, n))
-            db.insert_faces(mid, [{"det_score": 0.7, "bbox": [0, 0, 1, 1], "crop_rel_path": f"x/{kind}{i}.webp",
-                                   "embedding_idx": e, "person_id": pid} for i, e in enumerate(idx)], conn=conn)
+            for i, e in enumerate(idx):
+                # Nové obličeje mají každý svou fotku: jeden člověk se na jedné fotce přiřadí jen jednou
+                on = mid if pid is not None else _media(db, conn, f"lide/{kind}{i}.jpg")
+                db.insert_faces(on, [{"det_score": 0.7, "bbox": [0, 0, 1, 1], "crop_rel_path": f"x/{kind}{i}.webp",
+                                      "embedding_idx": e, "person_id": pid}], conn=conn)
             ids[kind] = [int(r[0]) for r in conn.execute(
                 "SELECT id FROM faces WHERE crop_rel_path LIKE ? ORDER BY id", (f"x/{kind}%",))]
     return cfg, db, store, pepa, junk, ids

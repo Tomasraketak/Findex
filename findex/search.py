@@ -40,6 +40,7 @@ from findex.db import (
     format_time_mmss,
     fts_terms,
 )
+from findex.place_names import location_clause, place_labels
 from findex.vectors import VectorStore
 from findex.vision import VisionPipeline
 
@@ -382,18 +383,9 @@ class SearchEngine:
             params.append(t_to)
 
         if sq.location:
-            loc = sq.location.strip()
-            if "," in loc:
-                city_part, country_part = [p.strip() for p in loc.split(",", 1)]
-                if city_part:
-                    clauses.append("fold(m.city) LIKE ?")
-                    params.append(f"%{fold(city_part)}%")
-                if country_part:
-                    clauses.append("fold(m.country) LIKE ?")
-                    params.append(f"%{fold(country_part)}%")
-            else:
-                clauses.append("(fold(m.city) LIKE ? OR fold(m.country) LIKE ?)")
-                params.extend([f"%{fold(loc)}%"] * 2)
+            loc_sql, loc_params = location_clause(sq.location)
+            clauses.append(loc_sql)
+            params.extend(loc_params)
 
         cam_list: List[str] = []
         if sq.camera and sq.camera.strip():
@@ -835,6 +827,7 @@ class SearchEngine:
             ids = self.matching_ids(replace(sq, view="files"))
         else:
             ids, _ = self._filter_candidate_media_ids(sq, collect_video_hits=False)
+        times: List[str] = []
         for i in range(0, len(ids), 900):
             chunk = ids[i : i + 900]
             ph = ",".join("?" for _ in chunk)
@@ -852,14 +845,42 @@ class SearchEngine:
                 if est:
                     approx += 1
                 if len(points) < max_points:
+                    times.append(r["taken_at"] or "")
                     points.append(
                         [int(r["id"]), round(float(r["gps_lat"]), 6), round(float(r["gps_lon"]), 6),
                          "v" if r["media_type"] == "video" else "p", (r["taken_at"] or "")[:10], r["thumb_rel_path"],
                          int(r["gps_accuracy_m"] or 1) if est else 0]
                     )
-        points.sort(key=lambda p: p[4] or "", reverse=True)
+        # Podle celého času, ne jen data: na pořadí v rámci dne stojí spojnice cesty
+        points = [points[i] for i in sorted(range(len(points)), key=times.__getitem__, reverse=True)]
         return {"points": points, "total": total_gps, "without_gps": max(0, len(ids) - total_gps),
                 "approx": approx, "fields": ["id", "lat", "lon", "type", "date", "thumb", "approx_m"]}
+
+    def map_places(self, limit: int = 2000) -> List[Dict[str, Any]]:
+        """Města a státy z indexu s ohraničením na mapě — pro skok na místo i bez internetu."""
+        rows = self.db._get_conn().execute(
+            """
+            SELECT city, admin1, country, COUNT(*) AS n, MIN(gps_lat) AS s, MIN(gps_lon) AS w,
+                   MAX(gps_lat) AS nn, MAX(gps_lon) AS e
+            FROM media_files
+            WHERE status = 'ok' AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL AND NOT (gps_lat = 0 AND gps_lon = 0)
+            GROUP BY city, admin1, country
+            """
+        ).fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            country = str(r["country"] or "").strip()
+            names = [*place_labels(r["city"], r["admin1"], country), *([country] if country else [])]
+            for name in dict.fromkeys(names):
+                box = [float(r["s"]), float(r["w"]), float(r["nn"]), float(r["e"])]
+                hit = out.get(name)
+                if hit is None:
+                    out[name] = {"name": name, "count": int(r["n"]), "bounds": box}
+                else:
+                    b = hit["bounds"]
+                    hit["count"] += int(r["n"])
+                    hit["bounds"] = [min(b[0], box[0]), min(b[1], box[1]), max(b[2], box[2]), max(b[3], box[3])]
+        return sorted(out.values(), key=lambda x: -x["count"])[:limit]
 
     @staticmethod
     def _fts_token_hits(conn: Any, token: str, columns: Optional[Sequence[str]] = None) -> List[Tuple[int, float]]:

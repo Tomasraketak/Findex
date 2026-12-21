@@ -8,6 +8,66 @@ Veškerá indexovaná data (SQLite + FTS5 databáze, normalizované `float16` em
 
 ---
 
+## 📖 Jak Findex používat
+
+Stejný návod máte přímo ve Findexu: tlačítko **?** v horní liště nebo klávesa `?`. Jde v něm hledat a otevře se
+rovnou u části, ve které právě jste.
+
+**1. První spuštění.** Nainstalujte ho [jedním příkazem](#-instalace-a-auto-update-zástupce-na-ploše-jedním-cmd-příkazem),
+otevřete ikonou na ploše, klikněte na stav disku vpravo nahoře → **Přidat složku nebo disk…** a potom **Indexovat →
+Spustit indexaci**. Hledat jde hned, jak se objeví první fotky. Příště indexujte jen po přidání nových souborů.
+
+**2. Hledání.** Pište normální větou. Skloňování ani chybějící háčky nevadí.
+
+| Chci najít | Napíšu |
+|---|---|
+| co je na fotce | `západ slunce nad mořem`, `červené auto`, `pes a kočka` |
+| osobu, místo a čas | `Pepa se psem u moře v létě 2023`, `videa z Prahy loni večer` |
+| text na fotce nebo větu z videa | slovo z cedule, kus věty |
+| podle složky nebo názvu souboru | `daidalos zážeh` |
+
+Pod hledáním je vidět, co Findex z věty pochopil; **Hledat doslova** to vypne. Zúžit výsledky jde filtry vlevo.
+
+**3. Lidé a vlastní věci.** V záložce **Lidé** osobu pojmenujte, rozdělenou osobu spojte přes **Sloučit**. Vlastní věc
+označíte v detailu fotky klávesou `M`; nejisté nálezy potvrdíte v **Moje předměty → Rychlá kontrola**.
+
+**4. Mapa.** Vyberte rok, skočte na místo přes **Najít místo** (česky, třeba „Vídeň“), **Trasa** spojí fotky podle času.
+Klikněte na shluk a **Zobrazit v galerii** otevře přesně ty fotky.
+
+**5. Střih videa.**
+1. V galerii přepněte na **Záběry z videí** a klikněte na **+**. Přesný úsek vyberete v přehrávači: `I` začátek, `O` konec, `P` přidat.
+2. V záložce **Střih** zvolte formát (9:16 Reels, 16:9 YouTube) a seřaďte záběry.
+3. Na časové ose táhněte za okraj záběru (zkrácení) nebo za text (posun). `S` rozdělí, `D` zdvojí, `Delete` odebere.
+4. Přidejte přechody, efekty, hudbu, dabing a texty. **Střih do rytmu** zarovná střihy na doby.
+5. Projděte upozornění nad renderem a klikněte na **Vyrenderovat finální MP4**, nebo exportujte do Premiere / DaVinci.
+
+Každou změnu vrátí `Ctrl+Z`. **Kopie** založí druhou verzi střihu na zkoušení.
+
+**6. Práce s AI.** **AI / MCP → Připojit jedním klikem**, restartujte AI aplikaci a řekněte jí třeba: „Sestav 30s Reels ze
+startu rakety, jen ostré záběry, a vyrenderuj ho.“ Snímky a popisy, které si AI vyžádá, odcházejí do služby, kterou
+používáte; všechno ostatní zůstává v počítači.
+
+**7. Starší archiv.** Po aktualizaci otevřete **Indexovat → Vylepšit starší soubory**. Přečte znovu české nápisy, přeměří
+ostrost fotek a přepíše řeč. Nová indexace není potřeba. Přesnější hledání obličejů a předmětů platí pro nově
+indexované soubory.
+
+| Klávesa | Kde | Co dělá |
+|---|---|---|
+| `?` · `/` | všude | nápověda · skok do hledání |
+| `←` `→` | detail · Střih | předchozí a další · posun o 0,1 s (se Shiftem o 1 s) |
+| `Mezerník` | přehrávač, Střih | přehrát / zastavit |
+| `I` `O` `P` | přehrávač | začátek, konec, přidat do střihu |
+| `M` · `K` | detail | označit předmět · přidat do alba |
+| `S` `D` `Delete` | Střih | rozdělit, zdvojit, odebrat záběr |
+| `,` `.` · `Home` `End` | Střih | o snímek zpět / vpřed · začátek / konec |
+| `Ctrl+Z` `Ctrl+Y` | Střih | zpět / znovu |
+
+**Když něco nefunguje:** pomalá indexace → okno **Indexovat** ukáže, zda běží grafická karta (**Opravit automaticky**).
+Neotevře se originál → disk je odpojený. Prázdná mapa → fotky nemají polohu, doplníte ji v **Indexovat → Poloha**.
+Jiná chyba → **Export diagnostiky** v okně složek.
+
+---
+
 ## ⚡ Cílový hardware & výkonnostní optimalizace
 
 - **GPU: NVIDIA RTX 5060 Ti (12 GB VRAM, Blackwell)**
@@ -36,7 +96,7 @@ Veškerá indexovaná data (SQLite + FTS5 databáze, normalizované `float16` em
 2. **Indexace videí přesně na 1 FPS:** Streamování přes `ffmpeg` pipe (HW CUVID s automatickým SW fallbackem a `PyAV` zálohou) bez dočasných souborů. Každý 1FPS snímek projde SigLIP 2, YOLO i InsightFace. Po sobě jdoucí téměř totožné snímky (`cos_sim > 0.96`) sdílejí jeden WebP náhled scény pro úsporu SSD. Při hledání se souvislé sekundy seskupují do časových úseků (např. `00:14 – 00:22`).
 3. **Detekce předmětů a objektů:** `YOLO11m` (`ultralytics`) na GPU s kompletním 80-třídním slovníkem COCO **EN → CZ** (`pes`, `kočka`, `kolo`, `auto`, `loď`, `mobil`, `notebook`…).
 4. **Rozpoznávání a shlukování osob:** `insightface` (`buffalo_l` na `onnxruntime-gpu`, 512D embeddingy + 160px WebP výřezy) a paměťově úsporný dvoufázový kosinový DBSCAN (zachovává pojmenované osoby, umožňuje v UI přejmenování, sloučení dvou shluků i skrytí šumu).
-5. **OCR & EXIF / offline lokace:** `rapidocr-onnxruntime` → SQLite FTS5 (`remove_diacritics 2`), `Pillow` + `pillow-heif`, `ffprobe`, offline `reverse_geocoder`.
+5. **OCR & EXIF / offline lokace:** `rapidocr-onnxruntime` s latinkovým modelem (čte i ě, š, č, ř, ž) → SQLite FTS5 (`remove_diacritics 2`), `Pillow` + `pillow-heif`, `ffprobe`, offline `reverse_geocoder`.
 6. **Popisy fotek a videí (česky):** `Qwen/Qwen3-VL-2B-Instruct` popíše, co je na fotce, co se děje v jednotlivých scénách videa, a napíše celkové shrnutí videa. Popisy jdou vyhledávat.
 7. **Přepis mluveného slova:** `openai/whisper-large-v3-turbo` s časy jednotlivých vět (filtr halucinací na tichu a hudbě). Hledání v řeči skočí přímo na správné místo videa.
 8. **Vlastní předměty:** SigLIP 2 + `facebook/dinov2-base` (rozezná konkrétní kus, ne jen druh věci) a klasifikátor, který se učí z každého Ano/Ne.
@@ -203,6 +263,10 @@ analýza konkrétního videa spustit hned tlačítkem **Analyzovat**.
 - **Texty a dynamické Reels titulky:** vlastní nadpisy/popisky/lower-thirds na časové ose + automatické Reels titulky (tučné, karaoke po slovech, klasické, minimální) z dabingu nebo řeči v záběrech.
 - **Vizuální časová osa a inspektor:** vícevrstvá časová osa (Video / Texty / Dabing / Hudba s beaty) s přímou lidskou editací efektů a živým náhledem v prohlížeči.
 - **Finální render MP4 (GPU NVENC / CPU) i rychlý náhled:** v záložce Střih tlačítko **Vyrenderovat finální MP4** (plné 1080p, NVENC CQ 18 na RTX kartě nebo více jader CPU) i rychlý **Náhled MP4** (360p–720p).
+- **Úpravy na časové ose:** rozdělení, zdvojení a odebrání záběru, zkracování tažením, posun textů, zoom osy, kopie projektu.
+- **Další efekty:** otočení, zrcadlení, přehrání pozpátku, ztmavené okraje, doostření, odšumění, stabilizace, náběh a doznění
+  zvuku, závěr do černé, srovnání hlasitosti a smyčka hudby. Stabilizace, odšumění a doostření jsou vidět až v MP4.
+- **Kontrola před renderem:** upozorní na chybějící soubory, příliš zvětšené, rozmazané nebo moc krátké záběry a texty mimo střih.
 - **Historie změn:** každá úprava projektu (i od agenta — efekty, split-screen, texty, dabing) jde vrátit — `Ctrl+Z` / `Ctrl+Y`
   (nebo tlačítka ↶ ↷ v záložce Střih).
 
@@ -294,6 +358,10 @@ Nástroje, které agent dostane:
 | `describe_shots` | Popis záběrů jedním voláním: typ záběru, kvalita, nejlepší moment, osoby, objekty, scéna, řeč, zvuky, hlasitost |
 | `highlights` | Nejlepší momenty videa (nebo celého výběru) s důvodem |
 | `set_music`, `fit_to_beats` | Hudba ke střihu (soubor, posun, hlasitost, režim) a zarovnání záběrů na doby |
+| `check_project` | Kontrola střihu před renderem (chybějící soubory, neostré nebo krátké záběry, texty mimo video) |
+| `render_status` | Průběh renderu; dlouhý render neblokuje ostatní práci agenta |
+| `split_clip`, `duplicate_clip`, `duplicate_project` | Rozdělení a zdvojení záběru, kopie projektu na zkoušení |
+| `library_overview` | Co v archivu je: roky, místa, osoby, předměty |
 | `undo`, `redo` | Vrácení / zopakování změny projektu |
 | `list_events`, `list_collections`, `get_collection`, `add_to_collection` | Akce podle data a místa, kolekce a uložená hledání |
 | `findex_status` | Disky, počty, projekty, pojmenované osoby |
@@ -384,7 +452,7 @@ přežijí i pád serveru. Nečekaná chyba na serveru se v aplikaci ukáže či
   video skočí na dané místo. Průběh a pozastavení jsou v okně **Indexovat**. Když GPU potřebuje indexace nebo hledání předmětů,
   popisy počkají. Modely se stáhnou při prvním použití (≈ 4,5 GB popisy + 1,6 GB Whisper + 0,35 GB DINOv2) — potřeba internet.
 - **Mapa:** záložka **Mapa** ukáže tečky (shluky) nebo heatmapu míst, kde jste fotili a natáčeli (z GPS v EXIF).
-  Přibližte si místo — vpravo jsou fotky z výřezu, **Zobrazit v galerii** je otevře s filtry. Filtry galerie
+  Jde vybrat rok, skočit na místo nebo zobrazit trasu. Přibližte si místo — vpravo jsou fotky z výřezu, **Zobrazit v galerii** je otevře s filtry. Filtry galerie
   (osoba, předmět, datum…) platí i na mapě. Podklad mapy (tmavá / OSM / satelit) potřebuje internet, tečky fungují i offline.
 
 ## 💻 Použití (CLI i Webové rozhraní)
@@ -463,6 +531,13 @@ Findex/
 │   ├── env_check.py         # Ověření Pythonu, PyTorch/CUDA, onnxruntime-gpu, FFmpeg, FTS5
 │   ├── db.py                # SQLite + FTS5 schéma, fasety, správa osob, Lightbox detail, export
 │   ├── vectors.py           # Append-only float16 memmap vektorové úložiště (bez C++ kompilace)
+│   ├── czech.py             # Skloňování, předměty v libovolném pádu, překlad dotazu pro obrazovou AI
+│   ├── place_names.py       # České názvy měst a krajů (Praha = Prague, Vídeň = Vienna)
+│   ├── nl_query.py          # Hledání větou: osoby, místa, data
+│   ├── refresh.py           # Zpřesnění textů starších souborů bez nové indexace
+│   ├── analysis.py          # Kvalita záběrů, ostrost, zvuky
+│   ├── video_render.py      # Finální MP4 i náhled (přechody, efekty, titulky, hudba)
+│   ├── project_check.py     # Kontrola střihu před renderem
 │   ├── coco_cz.py           # 80-třídní COCO slovník EN -> CZ + aliasy
 │   ├── metadata.py          # EXIF (Pillow + pillow-heif), ffprobe/PyAV, GPS -> město/stát, RapidOCR, hash
 │   ├── vision.py            # SigLIP 2 (BF16/FP16), YOLO11m, VRAM rozpočet, 1FPS FFmpeg/PyAV dekodér
@@ -483,14 +558,16 @@ Findex/
 │   ├── cli.py               # CLI příkazy `findex`
 │   └── static/              # Tmavé responzivní UI (index.html, styles.css, app.js, vendor/leaflet — bez Node.js/CDN)
 └── tests/
-    └── smoke_test.py        # Automatický end-to-end smoke test celé pipeline + FastAPI
+    ├── test_*.py            # Testy (mock AI, bez grafické karty)
+    └── smoke_test.py        # End-to-end test celé pipeline + FastAPI
 ```
 
 ---
 
-## 🧪 Spuštění automatického smoke-testu
+## 🧪 Spuštění testů
 
 ```bash
+pytest tests                     # všechny testy
 pytest tests/smoke_test.py -v
 # nebo přímo:
 python tests/smoke_test.py

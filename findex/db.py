@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from findex.czech import fold, fts_variants
+from findex.place_names import place_labels
 
 SCHEMA_VERSION = 1
 
@@ -1730,24 +1731,21 @@ class FindexDB:
             ).fetchall()
         ]
 
-        locations = [
-            {
-                "city": str(r["city"] or ""),
-                "country": str(r["country"] or ""),
-                "label": ", ".join(p for p in (r["city"], r["country"]) if p),
-                "count": int(r["cnt"]),
-            }
-            for r in conn.execute(
-                """
-                SELECT city, country, COUNT(*) AS cnt
-                FROM media_files
-                WHERE status = 'ok' AND (COALESCE(city, '') != '' OR COALESCE(country, '') != '')
-                GROUP BY city, country
-                ORDER BY cnt DESC, city ASC
-                LIMIT 120
-                """
-            ).fetchall()
-        ]
+        by_place: Dict[str, Dict[str, Any]] = {}
+        for r in conn.execute(
+            """
+            SELECT city, admin1, country, COUNT(*) AS cnt
+            FROM media_files
+            WHERE status = 'ok' AND COALESCE(city, '') != ''
+            GROUP BY city, admin1, country
+            """
+        ).fetchall():
+            for label in place_labels(r["city"], r["admin1"], r["country"]):
+                hit = by_place.setdefault(
+                    label, {"city": label.split(",")[0], "country": str(r["country"] or ""), "label": label, "count": 0}
+                )
+                hit["count"] += int(r["cnt"])
+        locations = sorted(by_place.values(), key=lambda x: (-x["count"], x["label"]))[:120]
 
         countries = [
             {
@@ -2218,7 +2216,7 @@ class FindexDB:
         conn.execute("UPDATE clip_projects SET updated_at = ? WHERE id = ?", (utc_now_iso(), int(project_id)))
 
     def _enrich_panels(self, conn: sqlite3.Connection, panels: List[Dict[str, Any]], slot_len: float) -> List[Dict[str, Any]]:
-        from findex.video_render import detect_face_crop_x
+        from findex.video_render import detect_face_focus
 
         enriched: List[Dict[str, Any]] = []
         for p in panels[:2]:
@@ -2250,12 +2248,13 @@ class FindexDB:
                     (mid, p_in + max(0.0, (float(p_out) - p_in) / 3.0)),
                 ).fetchone()
                 frame_thumb = fr["thumb_rel_path"] if fr else None
-            p_face_cx = detect_face_crop_x(self, int(m["id"]), p_in, float(p_out))
+            p_face_cx, p_face_cy = detect_face_focus(self, int(m["id"]), p_in, float(p_out)) or (None, None)
             enriched.append({
                 **p,
                 "in_sec": round(p_in, 3),
                 "out_sec": round(float(p_out), 3),
                 "face_crop_x": p_face_cx,
+                "face_crop_y": p_face_cy,
                 "source_id": int(m["source_id"] or 1),
                 "source_alias": self.source_aliases.get(int(m["source_id"] or 1), ""),
                 "rel_path": str(m["rel_path"]),
@@ -2273,7 +2272,7 @@ class FindexDB:
     def get_clip_project(self, project_id: int) -> Optional[Dict[str, Any]]:
         from findex.video_render import (
             clip_timeline_positions,
-            detect_face_crop_x,
+            detect_face_focus,
             effective_clip_length,
             normalize_clip_effects,
             normalize_overlay,
@@ -2329,7 +2328,7 @@ class FindexDB:
                     (int(r["media_id"]), t_in + (t_out - t_in) / 3),
                 ).fetchone()
                 frame_thumb = fr["thumb_rel_path"] if fr else None
-            face_cx = detect_face_crop_x(self, int(r["media_id"]), t_in, t_out)
+            face_cx, face_cy = detect_face_focus(self, int(r["media_id"]), t_in, t_out) or (None, None)
             items.append(
                 {
                     "id": int(r["id"]),
@@ -2341,6 +2340,7 @@ class FindexDB:
                     "note": str(r["note"] or ""),
                     "effects": effects,
                     "face_crop_x": face_cx,
+                    "face_crop_y": face_cy,
                     "source_id": int(r["source_id"] or 1),
                     "source_alias": self.source_aliases.get(int(r["source_id"] or 1), ""),
                     "rel_path": str(r["rel_path"]),
