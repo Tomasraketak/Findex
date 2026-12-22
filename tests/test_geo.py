@@ -394,3 +394,72 @@ def test_api_end_to_end():
         assert c.delete(f"/api/geo/tracks/{tr_id}").status_code == 200
         wait("/api/geo/status")
         time.sleep(0.5)  # přepočet akcí běží na pozadí ve vlastním vlákně
+
+
+def test_rough_area_from_day_folder_and_trusted_mtime():
+    with tempfile.TemporaryDirectory() as t:
+        db = _db(Path(t))
+
+        def add(name, taken, lat=None, lon=None, folder="f", tsrc="exif", mtime=None):
+            when = dt.datetime.fromisoformat(taken)
+            return int(db.upsert_media({
+                "rel_path": f"{folder}/{name}", "folder": folder, "filename": name, "media_type": "photo", "file_size": 1,
+                "mtime": when.timestamp() if mtime is None else mtime, "taken_at": taken, "taken_at_source": tsrc,
+                "camera_model": "X", "gps_lat": lat, "gps_lon": lon}))
+
+        # Týž den: telefon ráno, fotoaparát až pozdě večer (dál než 6 h, body jen před ním)
+        for k in range(5):
+            add(f"p{k}.jpg", f"2020-05-01 {8 + k:02d}:00:00", 50.08, 14.42, folder="tel")
+        evening = add("DSC1.jpg", "2020-05-01 22:00:00", folder="tel2")
+        # Jiný den, dvě města: žádný odhad
+        add("q1.jpg", "2020-06-01 06:00:00", 50.08, 14.42, folder="tel3")
+        add("q2.jpg", "2020-06-01 12:00:00", 49.19, 16.60, folder="tel3")
+        mixed = add("DSC2.jpg", "2020-06-01 21:00:00", folder="tel4")
+        # Složka jedné akce: snímek z dalšího dne a soubor bez data dostanou oblast složky, fotka z chatu ne
+        for k in range(4):
+            add(f"a{k}.jpg", f"2020-07-01 10:0{k}:00", 48.2, 16.37, folder="Viden", mtime=1.7e9)
+        nxt = add("DSC3.jpg", "2020-07-03 10:00:00", folder="Viden", mtime=1.7e9)
+        nodate = add("scan.jpg", "2023-11-14 22:13:20", folder="Viden", tsrc="mtime", mtime=1.7e9)
+        chat = add("IMG-20200701-WA0001.jpg", "2023-11-14 22:13:20", folder="Viden", tsrc="mtime", mtime=1.7e9)
+        # Dlouhodobá složka se neodhaduje
+        for k in range(4):
+            add(f"b{k}.jpg", f"2020-0{k + 1}-10 10:00:00", 48.2, 16.37, folder="Karta", mtime=1.7e9)
+        card = add("DSC4.jpg", "2020-09-20 10:00:00", folder="Karta", mtime=1.7e9)
+        # Datum souboru se v této složce kryje s EXIF časem → věří se mu
+        trusted = add("C0001.jpg", "2020-05-01 09:02:30", folder="tel", tsrc="mtime")
+        geo.infer_locations(db)
+        assert _row(db, evening)["gps_source"] == "area" and _row(db, evening)["gps_accuracy_m"] >= 1500
+        assert "složky" in _row(db, nxt)["gps_note"] and _row(db, nodate)["gps_source"] == "area"
+        assert _row(db, trusted)["gps_source"] == "nearby"
+        assert [_row(db, i)["gps_lat"] for i in (mixed, chat, card)] == [None] * 3
+        assert geo.infer_locations(db)["changed"] == 0
+        d = geo.location_diagnosis(db)
+        assert {y["year"] for y in d["years"]} == {"2020", "bez data"}
+
+
+def test_track_stay_covers_gap_in_timeline():
+    with tempfile.TemporaryDirectory() as t:
+        db = _db(Path(t))
+        gpx = b"""<gpx><trk><trkseg><trkpt lat="45.0" lon="13.0"><time>2024-07-15T06:00:00Z</time></trkpt>
+          <trkpt lat="45.001" lon="13.0"><time>2024-07-15T12:00:00Z</time></trkpt></trkseg></trk></gpx>"""
+        geo.import_track(db, "t.gpx", gpx)
+        mid = _add(db, "c.jpg", "2024-07-15 11:00:00", "Sony", tz=120)
+        geo.infer_locations(db)
+        assert _row(db, mid)["gps_source"] == "track" and "stejné místo" in _row(db, mid)["gps_note"]
+
+
+def test_old_fulltext_rows_are_realigned():
+    with tempfile.TemporaryDirectory() as t:
+        db = _db(Path(t))
+        ids = [_add(db, f"slon{k}.jpg", "2024-07-15 10:00:00", "X") for k in range(4)]
+        db.sync_fts_for_media_ids(ids)
+        with db.transaction() as tx:  # jako ve starší databázi: rowid nesouvisí s id média
+            tx.execute("CREATE TEMP TABLE c AS SELECT * FROM media_fts")
+            tx.execute("DELETE FROM media_fts")
+            tx.execute("INSERT INTO media_fts(rowid, media_id, filename) SELECT media_id + 1, media_id, filename FROM c")
+        db.close()
+        db = _db(Path(t))
+        q = "SELECT rowid, media_id FROM media_fts WHERE media_fts MATCH 'slon2' "
+        assert [tuple(r) for r in db._get_conn().execute(q)] == [(ids[2], ids[2])]
+        db.sync_fts_for_media_ids(ids)
+        assert db._get_conn().execute("SELECT COUNT(*) FROM media_fts").fetchone()[0] == 4

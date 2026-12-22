@@ -933,9 +933,6 @@ def estimate_from_line(line: _AnchorLine, t: float, track: bool = False) -> Opti
         acc = max(a.acc, 20.0) + 1.4 * g  # ~5 km/h pěšky
         return {"lat": a.lat, "lon": a.lon, "acc": acc, "via": a, "gap": g, "kind": "nearest"}
 
-    if track:
-        return None
-
     # Pobyt: stejné místo před i po (např. celý den na chatě, fotky z telefonu jen ráno a večer)
     if prev and nxt and gp <= STAY_MAX_GAP_SEC and gn <= STAY_MAX_GAP_SEC:
         d_km = km_between((prev.lat, prev.lon), (nxt.lat, nxt.lon))
@@ -944,6 +941,9 @@ def estimate_from_line(line: _AnchorLine, t: float, track: bool = False) -> Opti
             return {"lat": (prev.lat + nxt.lat) / 2, "lon": (prev.lon + nxt.lon) / 2,
                     "acc": 300.0 + d_km * 500.0, "via": near, "other": other,
                     "gap": min(gp, gn), "kind": "stay"}
+
+    if track:
+        return None
 
     # Oblast: body před i po (do 6 h), všechny v okruhu 15 km → aspoň město
     win = line.window(t - AREA_MAX_GAP_SEC, t + AREA_MAX_GAP_SEC)
@@ -1126,24 +1126,108 @@ def find_copy_locations(
     return out
 
 
+def _folders_with_true_mtime(rows: Sequence[Any]) -> set:
+    """
+    Složky, kde datum souboru odpovídá času pořízení: aspoň 5 snímků s EXIF časem a u ≥ 80 % z nich
+    se liší nejvýš o 2 min. Tam se dá věřit i datu souborů, které vlastní čas nemají.
+    """
+    votes: Dict[Tuple[Any, Any], List[bool]] = defaultdict(list)
+    for r in rows:
+        if r["taken_at_source"] == "exif" and r["mtime"]:
+            local = parse_local(r["taken_at"])
+            if local is not None:
+                try:
+                    diff = (dt.datetime.fromtimestamp(float(r["mtime"])) - local).total_seconds()
+                except (OSError, OverflowError, ValueError):
+                    continue
+                votes[(r["source_id"], r["folder"])].append(abs(diff) <= 120)
+    return {k for k, v in votes.items() if len(v) >= 5 and sum(v) >= 0.8 * len(v)}
+
+
+def _cluster(pts: Sequence[Tuple[float, float]]) -> Optional[Tuple[float, float, float]]:
+    """(střed, poloměr v km), pokud jsou všechny body v jedné oblasti."""
+    c = (float(np.median([p[0] for p in pts])), float(np.median([p[1] for p in pts])))
+    if any(abs(p[0] - c[0]) > 0.2 for p in pts):  # rychlé vyřazení (0,2° ≈ 22 km)
+        return None
+    spread = max(km_between(c, p) for p in pts)
+    return (round(c[0], 6), round(c[1], 6), spread) if spread <= DAY_AREA_MAX_KM else None
+
+
+FOLDER_MAX_DAYS = 3
+
+
+def _folder_area(
+    targets: Sequence[Dict[str, Any]], rows: Sequence[Any], desired: Dict[int, Any]
+) -> Dict[int, Tuple[float, float, str, Optional[float], str]]:
+    """
+    Složka z jedné krátké akce, jejíž snímky se známou polohou jsou všechny v jedné oblasti: oblast
+    dostane i zbytek. Delší složky (karta fotoaparátu, „Fotky“) se neodhadují.
+    """
+    wanted = {(t["source_id"], t["folder"]) for t in targets if t["folder"]}
+    pts: Dict[Any, List[Tuple[float, float]]] = defaultdict(list)
+    days: Dict[Any, List[dt.datetime]] = defaultdict(list)
+    size: Dict[Any, int] = defaultdict(int)
+    for r in rows:
+        key = (r["source_id"], r["folder"])
+        if key not in wanted:
+            continue
+        size[key] += 1
+        local = parse_local(r["taken_at"])
+        if local is not None and r["taken_at_source"] != "mtime":
+            days[key].append(local)
+        if r["gps_lat"] is not None and (r["gps_source"] or "exif") in ANCHOR_SOURCES:
+            pts[key].append((float(r["gps_lat"]), float(r["gps_lon"])))
+        else:
+            est = desired.get(int(r["id"]))
+            if est is not None and est[2] != "area":
+                pts[key].append((est[0], est[1]))
+    found: Dict[Any, Tuple[float, float, float]] = {}
+    for key, p in pts.items():
+        d = days[key]
+        if len(p) >= max(3, 0.1 * size[key]) and d and (max(d) - min(d)).days < FOLDER_MAX_DAYS:
+            c = _cluster(p)
+            if c is not None:
+                found[key] = c
+    out: Dict[int, Tuple[float, float, str, Optional[float], str]] = {}
+    for t in targets:
+        key = (t["source_id"], t["folder"])
+        c = found.get(key)
+        if c is not None:
+            out[int(t["id"])] = (c[0], c[1], "area", round(max(1500.0, c[2] * 1000.0), 0),
+                                 f"oblast ostatních snímků ze stejné složky ({len(pts[key])})")
+    return out
+
+
 def _day_area(
-    targets: Sequence[Dict[str, Any]], anchors: Sequence[Dict[str, Any]]
+    targets: Sequence[Dict[str, Any]], anchors: Sequence[Dict[str, Any]], track: Sequence[Any] = ()
 ) -> Dict[int, Tuple[float, float, str, Optional[float], str]]:
     """Soubor, u kterého je znám jen den: přibližná oblast, pokud se ten den fotilo na jednom místě."""
     by_day: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+    times: Dict[str, List[float]] = defaultdict(list)
     if targets:
         for a in anchors:
             by_day[str(a["taken_at"])[:10]].append((float(a["gps_lat"]), float(a["gps_lon"])))
+            times[str(a["taken_at"])[:10]].append(float(a["t"]))
+        for p in track:
+            local = dt.datetime.fromtimestamp(float(p["t_utc"]))
+            times[local.strftime("%Y-%m-%d")].append(local_to_epoch(local))
+            by_day[local.strftime("%Y-%m-%d")].append((float(p["lat"]), float(p["lon"])))
+    areas: Dict[str, Optional[Tuple[float, float, float]]] = {}
     out: Dict[int, Tuple[float, float, str, Optional[float], str]] = {}
     for t in targets:
-        pts = by_day.get(str(t["taken_at"])[:10]) or []
+        day = str(t["taken_at"])[:10]
+        pts = by_day.get(day) or []
         if len(pts) < 2:
             continue
-        c = (float(np.median([p[0] for p in pts])), float(np.median([p[1] for p in pts])))
-        spread = max(km_between(c, p) for p in pts)
-        if spread <= DAY_AREA_MAX_KM:
-            out[int(t["id"])] = (round(c[0], 6), round(c[1], 6), "area", round(max(500.0, spread * 1000.0), 0),
-                                 f"oblast fotek s GPS z téhož dne ({len(pts)})")
+        # Známý čas mimo dosah okolních bodů: pár bodů z jedné chvíle o zbytku dne nic neříká
+        if "utc" in t and (len(pts) < 3 or max(times[day]) - min(times[day]) < 2 * 3600):
+            continue
+        if day not in areas:
+            areas[day] = _cluster(pts)
+        c = areas[day]
+        if c is not None:
+            out[int(t["id"])] = (c[0], c[1], "area", round(max(1500.0, c[2] * 1000.0), 0),
+                                 f"oblast bodů s GPS z téhož dne ({len(pts)})")
     return out
 
 
@@ -1162,7 +1246,7 @@ def infer_locations(
     rows = conn.execute(
         """
         SELECT id, source_id, folder, filename, taken_at, taken_at_source, camera_model, gps_lat, gps_lon,
-               gps_source, gps_accuracy_m, gps_note, embedding_idx, tz_offset_min, media_type, thumb_rel_path
+               gps_source, gps_accuracy_m, gps_note, embedding_idx, tz_offset_min, media_type, thumb_rel_path, mtime
         FROM media_files WHERE status = 'ok'
         """
     ).fetchall()
@@ -1174,9 +1258,15 @@ def infer_locations(
     copy_from: List[Dict[str, Any]] = []
     copy_to: List[Dict[str, Any]] = []
     day_targets: List[Dict[str, Any]] = []
+    mtime_ok = _folders_with_true_mtime(rows)
+    mtime_used = 0
+    loose: List[Dict[str, Any]] = []  # bez polohy, ale patří do složky / dne (hrubý odhad nakonec)
     for r in rows:
         d = dict(r)
         local = parse_local(d["taken_at"])
+        chat = bool(_CHAT_NAME_RE.search(str(d["filename"])))
+        if d["taken_at_source"] == "mtime" and not chat and (d["source_id"], d["folder"]) in mtime_ok:
+            d["taken_at_source"] = "mtime_ok"
         src = d["gps_source"]
         has_file_gps = d["gps_lat"] is not None and d["gps_lon"] is not None and (src in ANCHOR_SOURCES or src is None)
         if d["media_type"] == "photo" and d["embedding_idx"] is not None and d["thumb_rel_path"]:
@@ -1188,13 +1278,17 @@ def infer_locations(
                 anchors.append(d)
             continue
         current[int(d["id"])] = (d["gps_lat"], d["gps_lon"], src, d["gps_accuracy_m"], d["gps_note"])
+        if not chat:
+            loose.append(d)
+        if d["taken_at_source"] == "mtime_ok":
+            mtime_used += 1
         if local is None or d["taken_at_source"] == "mtime":
             skipped_no_time += 1  # čas z data souboru (kopírování) — nedá se mu věřit
             continue
         d["t"] = local_to_epoch(local)
         if d["taken_at_source"] == "filename" and str(d["taken_at"]).endswith("00:00:00"):
             # V názvu je jen den. Přijaté fotky z WhatsAppu mohl vyfotit kdokoli kdekoli.
-            if not _CHAT_NAME_RE.search(str(d["filename"])):
+            if not chat:
                 day_targets.append(d)
             else:
                 skipped_no_time += 1
@@ -1250,7 +1344,8 @@ def infer_locations(
         src, est = min(candidates, key=lambda c: c[1]["acc"])
         note_parts: List[str] = []
         if src == "track":
-            note_parts.append(f"bod trasy {fmt_gap(est['gap'])} od záběru")
+            note_parts.append(f"trasa: stejné místo před i po záběru ({fmt_gap(est['gap'])})" if est["kind"] == "stay"
+                              else f"bod trasy {fmt_gap(est['gap'])} od záběru")
         else:
             via: _Anchor = est["via"]
             other: Optional[_Anchor] = est.get("other")
@@ -1271,6 +1366,17 @@ def infer_locations(
 
     if stop_event is not None and stop_event.is_set():
         return {"interrupted": True}
+
+    # Co zbylo: aspoň přibližná oblast podle téhož dne, potom podle zbytku složky
+    rest = [r for r in loose if desired.get(int(r["id"])) is None]
+    timed = [r for r in rest if "t" in r]
+    for mid, est_day in _day_area(timed, anchors, tp).items():
+        desired[mid] = est_day
+        counts["area"] += 1
+    rest = [r for r in rest if desired.get(int(r["id"])) is None]
+    for mid, est_dir in _folder_area(rest, rows, desired).items():
+        desired[mid] = est_dir
+        counts["area"] += 1
 
     # Zapsat jen změny (odvozené polohy, které už neplatí, smazat)
     updates: List[Tuple[Any, ...]] = []
@@ -1318,6 +1424,7 @@ def infer_locations(
         "by_source": dict(counts),
         "unresolved": sum(1 for v in desired.values() if v is None),
         "no_time": skipped_no_time,
+        "mtime_used": mtime_used,
         "clock_shifted_devices": devices_shifted,
         "changed": len(changed),
     }
@@ -1547,24 +1654,41 @@ def location_diagnosis(db: FindexDB) -> Dict[str, Any]:
     """Proč část archivu nemá polohu: počty podle příčiny a podle přístroje (kolik fotek jím pořízených ji má)."""
     reasons: Dict[str, int] = defaultdict(int)
     cams: Dict[str, Dict[str, int]] = {}
+    years: Dict[str, Dict[str, int]] = {}
+    groups: Dict[Tuple[Any, str], Dict[str, Any]] = {}
     for r in db._get_conn().execute(
         """
-        SELECT m.filename, m.folder, m.camera_model, m.gps_lat, m.gps_source, p.gps_state, p.version
+        SELECT m.id, m.source_id, m.taken_at, m.taken_at_source, m.filename, m.folder, m.camera_model, m.gps_lat, m.gps_source, p.gps_state, p.version
         FROM media_files m LEFT JOIN media_geo_probe p ON p.media_id = m.id WHERE m.status = 'ok'
         """
     ):
         exact = r["gps_lat"] is not None and (r["gps_source"] or "exif") in ANCHOR_SOURCES + ("copy",)
         name = str(r["filename"])
         if r["camera_model"]:
-            c = cams.setdefault(str(r["camera_model"]), {"total": 0, "exact": 0, "wiped": 0, "empty": 0, "none": 0})
+            c = cams.setdefault(str(r["camera_model"]), {"total": 0, "exact": 0, "from_file": 0, "estimated": 0,
+                                                          "wiped": 0, "empty": 0, "none": 0})
             c["total"] += 1
+            c["from_file"] += int(exact and (r["gps_source"] or "exif") in FILE_SOURCES)
+            c["estimated"] += int(not exact and r["gps_lat"] is not None)
             c["exact"] += int(exact)
             if not exact and r["gps_state"] in ("wiped", "empty", "none"):
                 c[str(r["gps_state"])] += 1
+        shot = bool(_SCREENSHOT_RE.search(f"{r['folder'] or ''}/{name}"))
+        has = r["gps_lat"] is not None
+        day = str(r["taken_at"] or "")[:10] if r["taken_at_source"] != "mtime" else ""
+        if not shot:
+            y = years.setdefault(day[:4] or "bez data", {"exact": 0, "estimated": 0, "missing": 0})
+            y["exact" if exact else "estimated" if has else "missing"] += 1
+        if not has and not shot and r["folder"]:
+            g = groups.setdefault((r["source_id"], str(r["folder"])), {"count": 0, "media_id": int(r["id"]), "from": "", "to": ""})
+            g["count"] += 1
+            if day:
+                g["from"] = min(g["from"] or day, day)
+                g["to"] = max(g["to"], day)
         if exact:
             continue
         path = f"{r['folder'] or ''}/{name}"
-        if _SCREENSHOT_RE.search(path):
+        if shot:
             why = "screenshot"
         elif _CHAT_NAME_RE.search(name) or "whatsapp" in path.lower():
             why = "chat"
@@ -1578,6 +1702,8 @@ def location_diagnosis(db: FindexDB) -> Dict[str, Any]:
         "missing": sum(reasons.values()),
         "reasons": [{"id": k, "label": v, "count": reasons[k]} for k, v in MISSING_REASONS.items() if reasons.get(k)],
         "cameras": sorted(({"camera": k, **v} for k, v in cams.items()), key=lambda c: -(c["total"] - c["exact"]))[:12],
+        "years": [{"year": k, **years[k]} for k in sorted(years, reverse=True)],
+        "folders": sorted(({"folder": k[1], **g} for k, g in groups.items() if g["count"] >= 5), key=lambda g: -g["count"])[:20],
     }
 
 

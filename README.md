@@ -222,6 +222,10 @@ polohu má. Co s tím:
 | WhatsApp, Messenger | Pokud je v archivu i originál, kopie polohu převezme sama. |
 | V souboru není nic | Naimportujte časovou osu Google nebo trasu GPX, případně polohu zadejte ručně. |
 
+Fotoaparáty bez GPS (třeba Sony ILCE-6300) dostanou aspoň odhad podle telefonu, trasy, téhož dne nebo ostatních snímků ze
+složky. Přehled ukazuje i roky, kde polohy chybí (pomůže starší historie polohy Google), a **největší složky bez polohy**,
+kterým ji nastavíte najednou.
+
 Po aktualizaci Findex sám znovu projde hlavičky souborů bez polohy (disk musí být připojený). Nic se nepřeindexovává.
 
 ## ✂️ Střih videa — hledání záběrů a export do Premiere / DaVinci

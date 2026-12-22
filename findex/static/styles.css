@@ -5904,3 +5904,7 @@ select { text-overflow: ellipsis; }
 .origin-row { display: flex; align-items: center; gap: 6px; }
 .origin-row .camera-item { flex: 1; min-width: 0; }
 .origin-only { flex: none; }
+.geo-why-h { margin: 14px 0 4px; font-size: 12.5px; font-weight: 600; }
+#geo-why-body .geo-why-folders { list-style: none; padding: 0; }
+.geo-why-folders li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.geo-why-name { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
