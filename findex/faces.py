@@ -873,13 +873,8 @@ def suggest_person_merges(
 
     sim_mat = mat @ mat.T
     pairs: List[Tuple[float, int, int]] = []
-    n = len(centroid_pids)
-    thr = float(min_similarity)
-    for i in range(n):
-        for j in range(i + 1, n):
-            sv = float(sim_mat[i, j])
-            if sv >= thr:
-                pairs.append((sv, centroid_pids[i], centroid_pids[j]))
+    for i, j in np.argwhere(np.triu(sim_mat >= float(min_similarity), k=1)):
+        pairs.append((float(sim_mat[i, j]), centroid_pids[i], centroid_pids[j]))
 
     pairs.sort(key=lambda t: t[0], reverse=True)
     out: List[Dict[str, Any]] = []

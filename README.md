@@ -265,6 +265,8 @@ analýza konkrétního videa spustit hned tlačítkem **Analyzovat**.
   pípání, ticho…* Funguje i v běžném dotazu („start rakety motor“). Řeč se hledá podle přepisu (Whisper).
 - **Akce (události):** fotky a videa se samy seskupí podle data a místa („Výlet Krkonoše, 12.–14. 7.“).
   Akci jde přejmenovat a kliknutím zobrazit všechno z ní. Záložka **Akce & alba**.
+  Počítají se jen vlastní záběry: screenshoty a soubory z WhatsAppu, Instagramu apod. akci netvoří. Přejmenované
+  nebo ručně sloučené akce zůstanou.
 - **Alba (vlastní výběry, třeba podklady pro jedno video):**
   - Nad výsledky v Galerii vyberte **cílové album** (nebo *+ Nové album…*). **Hvězdička** na kartě pak fotku/video
     jedním klikem přidá do alba nebo z něj odebere (karty v albu mají hvězdičku stále zvýrazněnou).
