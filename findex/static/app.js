@@ -2200,7 +2200,7 @@
     if (pan) locUi.map.setView([lat, lon], Math.max(locUi.map.getZoom(), 14));
   }
 
-  async function openLocationModal(d) {
+  async function openLocationModal(d, scope = "single") {
     locUi.media = d;
     locUi.latlon = null;
     $("#loc-save").disabled = true;
@@ -2224,6 +2224,8 @@
           inp.disabled = k !== "single" && n <= 1;
           inp.closest("label").classList.toggle("muted", inp.disabled);
         }
+        const want = document.querySelector(`input[name="loc-scope"][value="${scope}"]`);
+        if (want && !want.disabled) want.checked = true;
       })
       .catch(() => {});
     try {
@@ -2473,6 +2475,7 @@
   /** Přehled příčin: co polohu nemá a proč, a jak jsou na tom jednotlivé přístroje. */
   async function loadGeoWhy() {
     const box = $("#geo-why-body");
+    geoUi.whyFor = geoUi.st ? geoUi.st.finished_at : null;
     const fmt = (n) => Number(n || 0).toLocaleString("cs-CZ");
     let d;
     try {
@@ -2487,6 +2490,8 @@
     }
     const cams = (d.cameras || []).filter((c) => c.exact < c.total);
     const why = (c) => {
+      const seen = c.wiped + c.empty + c.none;
+      if (!c.from_file && seen >= 20 && c.none >= 0.95 * seen) return "nikdy ji nezapsal (přístroj bez GPS nebo vypnuté)";
       const top = [["wiped", "prázdné pole pro polohu"], ["empty", "vypnuté ukládání polohy"], ["none", "v souboru není"]]
         .filter(([k]) => c[k]).sort((a, b) => c[b[0]] - c[a[0]])[0];
       return top ? `${top[1]} (${fmt(c[top[0]])})` : "–";
@@ -2495,9 +2500,20 @@
       <p>Bez přesné polohy: ${fmt(d.missing)} ${pluralWord(d.missing, "soubor", "soubory", "souborů")}. Část z nich může mít odhad podle okolních fotek.</p>
       <ul>${d.reasons.map((r) => `<li><b>${fmt(r.count)}</b> · ${escHtml(r.label)}</li>`).join("")}</ul>
       ${cams.length ? `<div class="geo-why-scroll"><table class="geo-why-table">
-        <thead><tr><th scope="col">Přístroj</th><th scope="col">S přesnou polohou</th><th scope="col">Nejčastější důvod u zbytku</th></tr></thead>
-        <tbody>${cams.map((c) => `<tr><th scope="row">${escHtml(c.camera)}</th><td>${fmt(c.exact)} z ${fmt(c.total)}</td><td>${escHtml(why(c))}</td></tr>`).join("")}</tbody>
-      </table></div>` : ""}`;
+        <thead><tr><th scope="col">Přístroj</th><th scope="col">S přesnou polohou</th><th scope="col">Odhad</th><th scope="col">Nejčastější důvod u zbytku</th></tr></thead>
+        <tbody>${cams.map((c) => `<tr><th scope="row">${escHtml(c.camera)}</th><td>${fmt(c.exact)} z ${fmt(c.total)}</td><td>${fmt(c.estimated)}</td><td>${escHtml(why(c))}</td></tr>`).join("")}</tbody>
+      </table></div>` : ""}
+      ${(d.years || []).length ? `<h4 class="geo-why-h">Podle roku</h4>
+        <p>U let, kde polohy chybí, pomůže starší historie polohy Google nebo trasa z hodinek.</p>
+        <div class="geo-why-scroll"><table class="geo-why-table">
+        <thead><tr><th scope="col">Rok</th><th scope="col">Přesná</th><th scope="col">Odhad</th><th scope="col">Bez polohy</th></tr></thead>
+        <tbody>${d.years.map((y) => `<tr><th scope="row">${escHtml(y.year)}</th><td>${fmt(y.exact)}</td><td>${fmt(y.estimated)}</td><td>${fmt(y.missing)}</td></tr>`).join("")}</tbody>
+      </table></div>` : ""}
+      ${(d.folders || []).length ? `<h4 class="geo-why-h">Největší složky bez polohy</h4>
+        <p>Když je celá složka z jednoho místa, nastavíte ji najednou. Přesných poloh se to nedotkne.</p>
+        <ul class="geo-why-folders">${d.folders.map((g) => `<li><span class="geo-why-name" title="${escHtml(g.folder)}">${escHtml(g.folder)}</span>
+          <span>${fmt(g.count)}${g.from ? ` · ${escHtml(g.from === g.to ? g.from : `${g.from} – ${g.to}`)}` : ""}</span>
+          <button type="button" class="btn-link" data-media="${g.media_id}" aria-label="Nastavit polohu složce ${escHtml(g.folder)}">Nastavit polohu…</button></li>`).join("")}</ul>` : ""}`;
   }
 
   async function pollGeoStatus() {
@@ -2513,6 +2529,8 @@
       geoUi.wasRunning = true;
     } else {
       if (geoUi.wasRunning) mapUi.key = null;
+      // Přehled otevřený během dohledávání by jinak ukazoval stará čísla
+      if ($("#geo-why").open && geoUi.whyFor !== geoUi.st.finished_at) loadGeoWhy();
       geoUi.wasRunning = false;
       if (modalOpen) geoUi.timer = setTimeout(pollGeoStatus, 6000);
     }
@@ -10881,6 +10899,13 @@
       }
     }));
     $("#geo-from-phone").addEventListener("click", () => { $("#index-modal").classList.add("hidden"); openPhoneModal(); });
+    $("#geo-why-body").addEventListener("click", async (e) => {
+      const b = e.target.closest("button[data-media]");
+      if (!b) return;
+      await withBusy(b, async () => {
+        try { await openLocationModal(await apiJson(`/api/media/${b.dataset.media}`), "folder"); } catch (err) { showToast(err.message, "err"); }
+      });
+    });
     $("#geo-why").addEventListener("toggle", (e) => { if (e.currentTarget.open) loadGeoWhy(); });
     $("#btn-open-phone").addEventListener("click", openPhoneModal);
     $("#btn-settings-phone").addEventListener("click", openPhoneModal);

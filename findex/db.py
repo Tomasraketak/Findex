@@ -746,6 +746,7 @@ class FindexDB:
             conn.executescript(SCHEMA_SQL)
             conn.commit()
             self.rebuild_all_fts()
+        self._align_fts_rowids(conn)
         # „Tohle není obličej“ — sloupec a tabulky pro ruční opravy a učení (okamžité, bez přepisu tabulky)
         from findex.face_quality import ensure_schema as _ensure_face_quality
 
@@ -763,6 +764,28 @@ class FindexDB:
             logger.exception("Fulltext úseků videí nejde připravit")
             conn.rollback()
             self.segment_fts = False
+
+
+    @staticmethod
+    def _align_fts_rowids(conn: sqlite3.Connection) -> None:
+        """
+        Řádky fulltextu mají ``rowid`` = id média. ``media_id`` ve FTS5 nemá index, takže mazání podle něj
+        procházelo pro každý soubor celou tabulku. Starší databáze se tu jednou přerovnají (bez nové indexace).
+        """
+        if conn.execute("SELECT 1 FROM media_fts WHERE rowid <> media_id LIMIT 1").fetchone() is None:
+            return
+        cols = ("media_id, filename, rel_path, folder, city, country, camera_model, ocr_text, objects_text, "
+                "persons_text, ai_text, path_words")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(f"CREATE TEMP TABLE _fts_copy AS SELECT {cols} FROM media_fts GROUP BY media_id")
+            conn.execute("DELETE FROM media_fts")
+            conn.execute(f"INSERT INTO media_fts(rowid, {cols}) SELECT media_id, {cols} FROM _fts_copy")
+            conn.execute("DROP TABLE _fts_copy")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -902,12 +925,12 @@ class FindexDB:
                 if src_id != dst_id and new_rel in existing_dst:
                     other_id = existing_dst[new_rel]
                     if self._media_richness(conn, mid) > self._media_richness(conn, other_id):
-                        conn.execute("DELETE FROM media_fts WHERE media_id = ?", (other_id,))
+                        conn.execute("DELETE FROM media_fts WHERE rowid = ?", (other_id,))
                         conn.execute("DELETE FROM media_files WHERE id = ?", (other_id,))
                         existing_dst[new_rel] = mid
                         plan.append((mid, new_rel, new_folder))
                     else:
-                        conn.execute("DELETE FROM media_fts WHERE media_id = ?", (mid,))
+                        conn.execute("DELETE FROM media_fts WHERE rowid = ?", (mid,))
                         conn.execute("DELETE FROM media_files WHERE id = ?", (mid,))
                     deduped += 1
                     continue
@@ -989,7 +1012,7 @@ class FindexDB:
             for i in range(0, len(ids), 500):
                 chunk = ids[i : i + 500]
                 ph = ",".join("?" for _ in chunk)
-                tx.execute(f"DELETE FROM media_fts WHERE media_id IN ({ph})", chunk)
+                tx.execute(f"DELETE FROM media_fts WHERE rowid IN ({ph})", chunk)
                 tx.execute(f"DELETE FROM media_files WHERE id IN ({ph})", chunk)
         return {"deleted": len(ids), "thumbs": sorted(set(thumbs))}
 
@@ -1006,7 +1029,7 @@ class FindexDB:
         thumbs += [str(r[0]) for r in conn.execute(
             "SELECT thumb_rel_path FROM video_frames WHERE media_id = ? AND thumb_rel_path IS NOT NULL", (mid,))]
         with self.transaction() as tx:
-            tx.execute("DELETE FROM media_fts WHERE media_id = ?", (mid,))
+            tx.execute("DELETE FROM media_fts WHERE rowid = ?", (mid,))
             tx.execute("DELETE FROM media_files WHERE id = ?", (mid,))
         return sorted(set(thumbs))
 
@@ -1251,7 +1274,7 @@ class FindexDB:
                 return
 
         for mid in ids:
-            conn.execute("DELETE FROM media_fts WHERE media_id = ?", (mid,))
+            conn.execute("DELETE FROM media_fts WHERE rowid = ?", (mid,))
             row = conn.execute(
                 """
                 SELECT id, source_id, filename, rel_path, folder, city, country, camera_model, ocr_text, status
@@ -1314,11 +1337,12 @@ class FindexDB:
             conn.execute(
                 """
                 INSERT INTO media_fts (
-                    media_id, filename, rel_path, folder, city, country,
+                    rowid, media_id, filename, rel_path, folder, city, country,
                     camera_model, ocr_text, objects_text, persons_text, ai_text, path_words
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    mid,
                     mid,
                     str(row["filename"] or ""),
                     str(row["rel_path"] or ""),
