@@ -56,6 +56,7 @@ STAGE_LABELS = {
     "connecting": "Připojuji se k telefonu…",
     "scanning": "Hledám fotky a videa v telefonu…",
     "ready": "Vyberte, co a kam zkopírovat",
+    "locating": "Doplňuji polohy z telefonu…",
     "disk_scan": "Procházím cílový disk (kvůli duplicitám)…",
     "copying": "Kopíruji z telefonu…",
     "verifying": "Kontroluji duplicity na disku…",
@@ -958,7 +959,13 @@ class PhoneImportJob:
         start_index: Optional[Callable[[int], bool]] = None,
         skip_paths: Optional[Callable[[], List[Path]]] = None,
         helper_factory: Optional[Callable[[], PsHelper]] = None,
+        thumbs_dir: Optional[Path] = None,
+        temp_dir: Optional[Path] = None,
+        on_locations: Optional[Callable[[], None]] = None,
     ) -> None:
+        self.thumbs_dir = thumbs_dir
+        self.temp_dir = temp_dir
+        self.on_locations = on_locations
         self.db = db
         self.ensure_source = ensure_source
         self.start_index = start_index
@@ -991,6 +998,7 @@ class PhoneImportJob:
             "duplicates_after": 0, "safe_to_disconnect": False, "import_id": None,
             "index_started": False, "index_source_id": None, "speed_bps": 0, "eta_sec": None,
             "free_bytes": None, "started_at": None, "finished_at": None, "resume": None,
+            "loc_offer": None, "loc": None, "loc_result": None,
         }
 
     def _set(self, **kw: Any) -> None:
@@ -1054,7 +1062,8 @@ class PhoneImportJob:
             files.sort(key=lambda f: (copy_priority(f.rel_path), f.rel_path.lower()))
             self._files = files
             self._set(stage="ready", running=False, found=len(files), summary=self._summary(files),
-                      folders=self._folder_summary(files), resume=self._resume_info(files))
+                      folders=self._folder_summary(files), resume=self._resume_info(files),
+                      loc_offer=self._location_offer(files))
         except ImportStopped:
             self._close_backend()
             self._set(stage="stopped", running=False)
@@ -1186,6 +1195,74 @@ class PhoneImportJob:
             self._thread = threading.Thread(target=self._run_import, args=args, daemon=True, name="findex-phone-import")
             self._thread.start()
         return self.status()
+
+    # --- jen polohy ---
+
+    def _location_matches(self, files: List[PhoneFile], videos: bool = True) -> List[Any]:
+        from findex import phone_geo
+
+        known = self._known_map()
+        # Soubor, který z tohoto telefonu zkopíroval sám Findex, je na disku tentýž — polohu navíc nemá
+        empty = phone_geo.without_gps(self.db, self._device_key())
+        todo = [f for f in files if (videos or media_kind(f.name) == "photo") and not self._is_known(f, known)
+                and empty.get(f.rel_path) != (int(f.size), float(f.mtime))]
+        return phone_geo.plan_matches(phone_geo.load_targets(self.db), todo, media_kind)
+
+    def _location_offer(self, files: List[PhoneFile]) -> Optional[Dict[str, Any]]:
+        """Kolika souborům archivu bez polohy odpovídá něco v telefonu (podle názvu a času, bez čtení telefonu)."""
+        try:
+            matches = self._location_matches(files)
+        except Exception as exc:  # noqa: BLE001 — nabídka navíc nesmí shodit import
+            logger.warning("Hledání fotek bez polohy selhalo: %s", exc)
+            return None
+        out: Dict[str, Any] = {}
+        for kind in ("photo", "video"):
+            part = [m for m in matches if media_kind(m.file.name) == kind]
+            size = sum(max(0, m.file.size) for m in part)
+            out[kind] = {"files": len(part), "archive": len({t.id for m in part for t in m.targets}),
+                         "size_human": format_bytes_human(size)}
+        return out
+
+    def start_locations(self, videos: bool = False) -> Dict[str, Any]:
+        """Z telefonu přečte jen polohu fotek, které už v archivu jsou a polohu nemají. Nic neimportuje."""
+        with self._lock:
+            if self.busy:
+                raise PhoneImportError("S telefonem se už pracuje.")
+            if self._state["stage"] != "ready" or self._backend is None:
+                raise PhoneImportError("Nejdřív vyberte telefon a nechte najít fotky a videa.")
+            self._stop.clear()
+            self._set(stage="locating", running=True, error=None, loc={"done": 0, "total": 0, "filled": 0}, loc_result=None)
+            self._thread = threading.Thread(target=self._run_locations, args=(bool(videos),), daemon=True,
+                                            name="findex-phone-geo")
+            self._thread.start()
+        return self.status()
+
+    def _run_locations(self, videos: bool) -> None:
+        import tempfile
+
+        from findex import phone_geo
+
+        res: Dict[str, Any] = {"filled": 0, "error": None}
+        staging: Optional[Path] = None
+        try:
+            if self.temp_dir is not None:
+                Path(self.temp_dir).mkdir(parents=True, exist_ok=True)
+                for left in Path(self.temp_dir).glob("findex-poloha-*"):  # po pádu uprostřed doplňování
+                    shutil.rmtree(left, ignore_errors=True)
+            staging = Path(tempfile.mkdtemp(prefix="findex-poloha-", dir=self.temp_dir))
+            matches = self._location_matches(self._files, videos)
+            res = phone_geo.run(
+                self.db, matches, self._backend, self._device_key(), str(self._device.get("name") or "Telefon"),
+                staging, self.thumbs_dir, media_kind, self._stop, lambda ev: self._set(loc=ev), ImportStopped,
+            )
+            if res["filled"] and self.on_locations is not None:
+                self.on_locations()
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Doplnění poloh z telefonu selhalo")
+            res["error"] = str(exc)[:300]
+        finally:
+            self._set(stage="ready", running=False, loc_result=res, loc_offer=self._location_offer(self._files))
+            self.db.close()
 
     def stop(self) -> Dict[str, Any]:
         self._stop.set()

@@ -1527,6 +1527,15 @@
             <button type="button" class="btn-primary btn-xs" id="ph-resume-btn">Pokračovat v importu</button>
           </div>
           <div class="ph-summary" id="ph-summary"></div>
+          <div class="ph-loc hidden" id="ph-loc">
+            <div class="ph-loc-text">
+              <strong>Doplnit jen polohy</strong>
+              <span class="muted-xs" id="ph-loc-line"></span>
+              <label class="checkbox-label hidden" id="ph-loc-video-row"><input type="checkbox" id="ph-loc-videos" /><span id="ph-loc-video-text">I videa</span></label>
+            </div>
+            <button type="button" class="btn-secondary btn-xs" id="ph-loc-btn"><svg class="icon"><use href="#i-pin"/></svg>Doplnit polohy</button>
+          </div>
+          <p class="ph-loc-result hidden" id="ph-loc-result" role="status"></p>
           <details class="ph-folders-box" id="ph-folders-box">
             <summary>Složky v telefonu <span class="muted-xs" id="ph-folders-count"></span></summary>
             <div class="ph-folder-tools">
@@ -1555,6 +1564,14 @@
             <label class="checkbox-label"><input type="checkbox" id="ph-skip-dup" checked /><span>Nekopírovat to, co už na cílovém disku je (porovná obsah s celým diskem)</span></label>
             <label class="checkbox-label"><input type="checkbox" id="ph-index-after" checked /><span>Po zkopírování nové soubory zaindexovat</span></label>
           </div>
+        </section>
+
+        <!-- Jen polohy z originálů v telefonu -->
+        <section id="ph-step-loc" class="hidden">
+          <div class="index-stage-row"><strong id="ph-loc-stage">Doplňuji polohy z telefonu…</strong><span id="ph-loc-count"></span></div>
+          <progress id="ph-loc-progress" class="ph-loc-progress" aria-labelledby="ph-loc-stage"></progress>
+          <div class="index-current" id="ph-loc-current">&nbsp;</div>
+          <p class="muted-xs">Telefon nechte odemčený. Čte se z něj jen kvůli poloze, na disk se nic nepřidá.</p>
         </section>
 
         <!-- 3) Kopírování -->
@@ -1703,11 +1720,18 @@
               <input type="file" id="geo-track-file" accept=".gpx,.kml,.json,.zip" hidden />
               Importovat trasu nebo historii polohy…
             </label>
+            <button type="button" class="btn-link" id="geo-from-phone">Doplnit z telefonu…</button>
           </div>
+          <details class="geo-help" id="geo-why">
+            <summary class="muted-xs">Proč některé soubory polohu nemají</summary>
+            <div id="geo-why-body" class="muted-xs" aria-live="polite"></div>
+          </details>
           <details class="geo-help">
             <summary class="muted-xs">Odkud se poloha bere a jak ji doplnit</summary>
             <ul class="muted-xs">
               <li><b>Ze souboru</b> — GPS v EXIF (telefony), soubory vedle fotek (.xmp z Lightroomu, .json z Google Fotek), DJI titulky .SRT, Sony .XML, telemetrie GoPro.</li>
+              <li><b>Z originálu v telefonu</b> — když je na disku kopie bez polohy. Připojte telefon kabelem a zvolte „Doplnit z telefonu…“.</li>
+              <li><b>Z jiné kopie téže fotky</b> — třeba verze z WhatsAppu ji převezme od originálu v archivu.</li>
               <li><b>Podle fotek ze stejné doby</b> — když telefon s GPS fotil ve stejné chvíli jako fotoaparát. Posun hodin fotoaparátu (jiné časové pásmo) se pozná podle podobných záběrů.</li>
               <li><b>Z trasy</b> — GPX ze Stravy / Garminu / hodinek nebo historie polohy Google.
                 Android: <i>Nastavení → Poloha → Služby určování polohy → Časová osa → Exportovat data časové osy</i>.
@@ -2065,7 +2089,7 @@
               <li><b>Trasa</b> spojí místa v pořadí, jak jste je fotili. Nejlepší je s vybraným rokem nebo akcí z galerie.</li>
               <li>Vpravo jsou fotky z výřezu. <b>Zobrazit v galerii</b> otevře jen je.</li>
             </ul>
-            <p>Na mapě platí i filtry z galerie. Fotkám bez polohy ji doplníte v okně <b>Indexovat → Poloha</b> (trasa z hodinek, historie polohy) nebo ručně v detailu fotky.</p>
+            <p>Na mapě platí i filtry z galerie. Fotkám bez polohy ji doplníte v okně <b>Indexovat → Poloha</b> (z telefonu, z trasy hodinek, z historie polohy) nebo ručně v detailu fotky. Tamtéž uvidíte, proč ji některé soubory nemají.</p>
           </div>
         </details>
         <details class="help-sec" id="help-strih">
@@ -2115,6 +2139,7 @@
           <summary>Import z telefonu a alba</summary>
           <div class="help-text">
             <p><b>Z telefonu</b> v horní liště zkopíruje fotky z telefonu na kabelu. V telefonu zůstanou a co už máte, se přeskočí.</p>
+            <p><b>Doplnit jen polohy</b> nic nekopíruje. K fotkám, které už v archivu jsou bez polohy, ji přečte z originálů v telefonu.</p>
             <p><b>Alba</b> plníte v galerii hvězdičkou. V záložce Akce a alba z alba uděláte složku pro DaVinci Resolve.</p>
           </div>
         </details>

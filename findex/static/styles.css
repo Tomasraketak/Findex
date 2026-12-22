@@ -5871,3 +5871,30 @@ select { text-overflow: ellipsis; }
   .topbar-right { gap: 4px; }
   #btn-export-catalog { display: none; }
 }
+
+/* Doplnění jen poloh z telefonu + přehled, proč poloha chybí */
+.ph-loc {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  margin: 12px 0;
+  border-radius: 10px;
+  border: 1px solid var(--color-line-strong);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.ph-loc.hidden { display: none; }
+.ph-loc-text { display: grid; gap: 4px; min-width: 0; }
+.ph-loc .btn-secondary { flex-shrink: 0; }
+.ph-loc-result { margin: 0 0 12px; font-size: 13px; line-height: 1.45; }
+.ph-loc-result.warn { color: var(--color-accent-soft); }
+.ph-loc-progress { width: 100%; accent-color: var(--color-accent); margin: 8px 0; }
+.geo-actions { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
+.geo-why-scroll { overflow-x: auto; margin-top: 8px; }
+.geo-why-table { width: 100%; border-collapse: collapse; }
+.geo-why-table th, .geo-why-table td { text-align: left; padding: 4px 12px 4px 0; font-weight: 400; vertical-align: top; }
+.geo-why-table thead th { font-weight: 600; }
+.geo-why-table tbody tr { border-top: 1px solid var(--color-line-strong); }
+@media (max-width: 560px) { .ph-loc { flex-direction: column; align-items: stretch; } }

@@ -2118,6 +2118,8 @@
     exif: "ze souboru (GPS)",
     sidecar: "z doprovodného souboru",
     gopro: "z GPS telemetrie kamery",
+    phone: "z originálu v telefonu",
+    copy: "z jiné kopie téže fotky",
     manual: "zadaná ručně",
     track: "odhad podle importované trasy",
     nearby: "odhad podle fotek ze stejné doby",
@@ -2372,7 +2374,10 @@
     const fmt = (n) => Number(n || 0).toLocaleString("cs-CZ");
     const parts = [`s polohou ${fmt(t.with_location)} z ${fmt(t.media)}`];
     if (t.from_file) parts.push(`ze souboru ${fmt(t.from_file)}`);
-    if (t.derived) parts.push(`odhadnuto ${fmt(t.derived)}`);
+    if (t.from_phone) parts.push(`z telefonu ${fmt(t.from_phone)}`);
+    const nCopy = (t.by_source || {}).copy || 0;
+    if (nCopy) parts.push(`z jiné kopie ${fmt(nCopy)}`);
+    if (t.derived - nCopy > 0) parts.push(`odhadnuto ${fmt(t.derived - nCopy)}`);
     if (t.manual) parts.push(`ručně ${fmt(t.manual)}`);
     $("#geo-line").textContent = parts.join(" · ");
     const running = !!st.running;
@@ -2406,10 +2411,12 @@
       const bits = [];
       const found = (r.probe && r.probe.found) || {};
       const nFound = (found.sidecar || 0) + (found.gopro || 0);
+      if (found.exif) bits.push(`nově přečteno ze souborů: ${fmt(found.exif)}`);
       if (nFound) bits.push(`ze souborů vedle fotek a telemetrie: ${fmt(nFound)}`);
-      if (r.probe && r.probe.time_fixed) bits.push(`opraven čas u ${fmt(r.probe.time_fixed)} videí z telefonu`);
+      if (r.probe && r.probe.time_fixed) bits.push(`opraven čas u ${fmt(r.probe.time_fixed)} souborů`);
       if (r.infer) {
         const bs = r.infer.by_source || {};
+        if (bs.copy) bits.push(`z jiné kopie téže fotky: ${fmt(bs.copy)}`);
         if (bs.nearby) bits.push(`podle fotek ze stejné doby: ${fmt(bs.nearby)}`);
         if (bs.track) bits.push(`podle trasy: ${fmt(bs.track)}`);
         if (bs.area) bits.push(`přibližně (okolí): ${fmt(bs.area)}`);
@@ -2442,6 +2449,36 @@
       li.appendChild(del);
       list.appendChild(li);
     }
+  }
+
+  /** Přehled příčin: co polohu nemá a proč, a jak jsou na tom jednotlivé přístroje. */
+  async function loadGeoWhy() {
+    const box = $("#geo-why-body");
+    const fmt = (n) => Number(n || 0).toLocaleString("cs-CZ");
+    let d;
+    try {
+      d = await apiJson("/api/geo/diagnosis");
+    } catch (e) {
+      box.textContent = e.message;
+      return;
+    }
+    if (!d.missing) {
+      box.textContent = "Všechny soubory mají přesnou polohu.";
+      return;
+    }
+    const cams = (d.cameras || []).filter((c) => c.exact < c.total);
+    const why = (c) => {
+      const top = [["wiped", "prázdné pole pro polohu"], ["empty", "vypnuté ukládání polohy"], ["none", "v souboru není"]]
+        .filter(([k]) => c[k]).sort((a, b) => c[b[0]] - c[a[0]])[0];
+      return top ? `${top[1]} (${fmt(c[top[0]])})` : "–";
+    };
+    box.innerHTML = `
+      <p>Bez přesné polohy: ${fmt(d.missing)} ${pluralWord(d.missing, "soubor", "soubory", "souborů")}. Část z nich může mít odhad podle okolních fotek.</p>
+      <ul>${d.reasons.map((r) => `<li><b>${fmt(r.count)}</b> · ${escHtml(r.label)}</li>`).join("")}</ul>
+      ${cams.length ? `<div class="geo-why-scroll"><table class="geo-why-table">
+        <thead><tr><th scope="col">Přístroj</th><th scope="col">S přesnou polohou</th><th scope="col">Nejčastější důvod u zbytku</th></tr></thead>
+        <tbody>${cams.map((c) => `<tr><th scope="row">${escHtml(c.camera)}</th><td>${fmt(c.exact)} z ${fmt(c.total)}</td><td>${escHtml(why(c))}</td></tr>`).join("")}</tbody>
+      </table></div>` : ""}`;
   }
 
   async function pollGeoStatus() {
@@ -10305,9 +10342,9 @@
   }
 
   function phoneShow(step) {
-    ["device", "scan", "ready", "copy", "done"].forEach((s) => $(`#ph-step-${s}`).classList.toggle("hidden", s !== step));
+    ["device", "scan", "ready", "loc", "copy", "done"].forEach((s) => $(`#ph-step-${s}`).classList.toggle("hidden", s !== step));
     $("#ph-start").classList.toggle("hidden", step !== "ready");
-    $("#ph-stop").classList.toggle("hidden", !(step === "copy" || step === "scan"));
+    $("#ph-stop").classList.toggle("hidden", !(step === "copy" || step === "scan" || step === "loc"));
     $("#ph-back").classList.toggle("hidden", !(step === "ready" || step === "done"));
     phoneUi.step = step;
   }
@@ -10447,6 +10484,38 @@
     renderPhoneResume(st.resume);
   }
 
+  /** „Doplnit jen polohy“: kolika fotkám archivu bez polohy odpovídá originál v telefonu, a výsledek posledního běhu. */
+  function renderPhoneLocations(st, prev) {
+    const fmt = (n) => Number(n || 0).toLocaleString("cs-CZ");
+    const files = (n) => `${fmt(n)} ${pluralWord(n, "soubor", "soubory", "souborů")}`;
+    const o = st.loc_offer;
+    const p = (o && o.photo) || { files: 0 }, v = (o && o.video) || { files: 0 };
+    const r = st.loc_result;
+    $("#ph-loc").classList.toggle("hidden", !(p.files || v.files));
+    $("#ph-loc-line").textContent = p.files
+      ? `V archivu je ${fmt(p.archive)} ${pluralWord(p.archive, "fotka", "fotky", "fotek")} bez přesné polohy, ke kterým je v telefonu nejspíš originál. Přečte se ${files(p.files)} (${p.size_human}), nic se nezkopíruje.`
+      : "Fotky jsou hotové, zbývají videa.";
+    $("#ph-loc-video-row").classList.toggle("hidden", !v.files);
+    $("#ph-loc-video-text").textContent = `I videa: ${files(v.files)}, ${v.size_human || ""} (trvá déle)`;
+    if (!p.files && v.files) $("#ph-loc-videos").checked = true;
+    const box = $("#ph-loc-result");
+    box.classList.toggle("hidden", !r);
+    if (!r) return;
+    const bits = [r.filled ? `Poloha doplněna u ${fmt(r.filled)} ${pluralWord(r.filled, "souboru", "souborů", "souborů")}.` : "Žádná poloha se nedoplnila."];
+    if (r.no_gps) bits.push(`Bez polohy i v telefonu: ${files(r.no_gps)}.`);
+    if (r.wiped) bits.push(`S prázdným polem pro polohu i v telefonu: ${files(r.wiped)}.`);
+    if (r.different) bits.push(`Stejný název, ale jiná fotka: ${files(r.different)}.`);
+    if (r.errors) bits.push(`Nešlo přečíst: ${files(r.errors)}.`);
+    if (r.stopped) bits.push("Zastaveno, příště se naváže.");
+    if (r.error) bits.push(r.error);
+    box.textContent = bits.join(" ");
+    box.classList.toggle("warn", Boolean(r.error));
+    if (prev && prev.stage === "locating") {
+      showToast(bits[0], r.error ? "err" : "ok");
+      pollGeoStatus();
+    }
+  }
+
   /** Nedokončený import z tohoto telefonu: ukáže, kolik zbývá, a nabídne pokračovat se stejným nastavením. */
   function renderPhoneResume(r) {
     const box = $("#ph-resume");
@@ -10495,7 +10564,17 @@
         phoneUi.readyKey = key;
         renderPhoneReady(st);
       }
+      renderPhoneLocations(st, prev);
       phoneShow("ready");
+      return;
+    }
+    if (stage === "locating") {
+      phoneShow("loc");
+      const l = st.loc || {};
+      const bar = $("#ph-loc-progress");
+      if (l.total) { bar.max = l.total; bar.value = l.done || 0; } else bar.removeAttribute("value");
+      $("#ph-loc-count").textContent = l.total ? `${l.done.toLocaleString("cs-CZ")} / ${l.total.toLocaleString("cs-CZ")}` : "";
+      $("#ph-loc-current").textContent = `Doplněno ${(l.filled || 0).toLocaleString("cs-CZ")}${l.current ? " · " + l.current : ""}`;
       return;
     }
     if ((stage === "error" || stage === "stopped") && !st.import_id) {
@@ -10693,6 +10772,18 @@
     $("#ph-resume-btn").addEventListener("click", (e) => {
       if (applyPhoneResume()) startPhoneImport(e.currentTarget);
     });
+    $("#ph-loc-btn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+      try {
+        const st = await apiJson("/api/import/locations", { method: "POST", body: JSON.stringify({ videos: $("#ph-loc-videos").checked }) });
+        phoneUi.status = st;
+        renderPhoneStatus(st, null);
+        pollPhone();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    }));
+    $("#geo-from-phone").addEventListener("click", () => { $("#index-modal").classList.add("hidden"); openPhoneModal(); });
+    $("#geo-why").addEventListener("toggle", (e) => { if (e.currentTarget.open) loadGeoWhy(); });
     $("#btn-open-phone").addEventListener("click", openPhoneModal);
     $("#btn-settings-phone").addEventListener("click", openPhoneModal);
     $("#phone-close").addEventListener("click", closePhoneModal);

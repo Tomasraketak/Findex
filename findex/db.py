@@ -409,7 +409,8 @@ CREATE TABLE IF NOT EXISTS media_geo_probe (
     media_id INTEGER PRIMARY KEY REFERENCES media_files(id) ON DELETE CASCADE,
     version INTEGER NOT NULL,
     mtime REAL,
-    probed_at TEXT NOT NULL
+    probed_at TEXT NOT NULL,
+    gps_state TEXT  -- proč soubor polohu nemá: found / wiped / empty / none / error
 );
 
 -- Akce: automaticky seskupené fotky a videa podle času a místa
@@ -719,6 +720,7 @@ class FindexDB:
             "custom_object_examples": [("vec_dim", "INTEGER")],
             "media_files": [("gps_source", "TEXT"), ("gps_accuracy_m", "REAL"), ("gps_note", "TEXT"),
                             ("tz_offset_min", "INTEGER")],
+            "media_geo_probe": [("gps_state", "TEXT")],
             "custom_objects": [("learn_json", "TEXT")],
             "clip_projects": [("music_path", "TEXT"), ("music_offset", "REAL"), ("music_volume", "REAL"),
                               ("audio_mode", "TEXT"), ("music_beats_json", "TEXT"),
@@ -1025,13 +1027,13 @@ class FindexDB:
             (source_id, rel_path),
         ).fetchone()
         has_gps = record.get("gps_lat") is not None and record.get("gps_lon") is not None
-        if existing is not None and not has_gps and existing["gps_source"] == "manual":
-            # Ručně zadaná poloha přežije přeindexování změněného souboru (pokud soubor sám polohu nemá)
+        if existing is not None and not has_gps and existing["gps_source"] in ("manual", "phone"):
+            # Poloha zadaná ručně nebo převzatá z telefonu přežije přeindexování změněného souboru (pokud soubor sám polohu nemá)
             record = {
                 **record,
                 **{k: existing[k] for k in ("gps_lat", "gps_lon", "city", "admin1", "country_code", "country")},
             }
-            geo_extra = ("manual", existing["gps_accuracy_m"], existing["gps_note"])
+            geo_extra = (existing["gps_source"], existing["gps_accuracy_m"], existing["gps_note"])
         else:
             geo_extra = ((record.get("gps_source") or "exif") if has_gps else None,
                          record.get("gps_accuracy_m") if has_gps else None,

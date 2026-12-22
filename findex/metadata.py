@@ -46,7 +46,7 @@ _GPS_TAG_NAMES = {k: v for k, v in ExifTags.GPSTAGS.items()}
 
 # Běžné vzory data v názvech souborů z telefonů a fotoaparátů
 _FILENAME_DATE_PATTERNS = [
-    re.compile(r"(?<!\d)(20\d{2}|19\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])[-_ T.]?([01]\d|2[0-3])[-_.]?([0-5]\d)[-_.]?([0-5]\d)(?!\d)"),
+    re.compile(r"(?<!\d)(20\d{2}|19\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])[-_ T.]?([01]\d|2[0-3])[-_.]?([0-5]\d)[-_.]?([0-5]\d)(?:\d{3})?(?!\d)"),  # i s milisekundami (Motorola, Pixel)
     re.compile(r"(?<!\d)(20\d{2}|19\d{2})[-_.](0[1-9]|1[0-2])[-_.](0[1-9]|[12]\d|3[01])(?!\d)"),
 ]
 
@@ -246,20 +246,34 @@ def mtime_to_iso(mtime: float) -> str:
         return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _dms_to_decimal(dms: Any, ref: str) -> Optional[float]:
-    if not isinstance(dms, (tuple, list)) or len(dms) < 3:
+def gps_value_to_decimal(value: Any, ref: str = "") -> Optional[float]:
+    """
+    EXIF souřadnice → desetinné stupně. Přijme i nestandardní zápisy z telefonů: sekundy ``0/0``,
+    jen stupně a minuty, jen desetinné stupně nebo text („50,5.052N“).
+    """
+    if isinstance(value, bytes):
+        value = value.split(b"\x00", 1)[0].decode("ascii", "ignore")
+    if isinstance(value, str):
+        nums: List[Optional[float]] = [_safe_float(p) for p in re.findall(r"-?\d+(?:\.\d+)?", value)]
+        ref = value.strip()[-1:] if value.strip()[-1:].upper() in ("N", "S", "E", "W") else ref
+    elif isinstance(value, (tuple, list)):
+        nums = [_safe_float(v) for v in value[:3]]
+    else:
+        nums = [_safe_float(value)]
+    if not nums or nums[0] is None:
         return None
-    deg = _safe_float(dms[0])
-    minutes = _safe_float(dms[1])
-    sec = _safe_float(dms[2])
-    if deg is None or minutes is None or sec is None:
-        return None
-    dec = deg + minutes / 60.0 + sec / 3600.0
-    if ref.upper() in ("S", "W"):
-        dec = -abs(dec)
-    if not math.isfinite(dec):
-        return None
-    return round(dec, 6)
+    deg = nums[0]
+    if len(nums) == 1:
+        if deg == int(deg):
+            return None  # jen celé stupně = chyba až 100 km, to není poloha
+        dec = abs(deg)
+    else:
+        if nums[1] is None:
+            return None
+        dec = abs(deg) + nums[1] / 60.0 + ((nums[2] or 0.0) if len(nums) > 2 else 0.0) / 3600.0
+    if deg < 0 or ref.strip().upper()[:1] in ("S", "W"):
+        dec = -dec
+    return round(dec, 6) if math.isfinite(dec) else None
 
 
 def _format_camera_model(make: str, model: str) -> str:
@@ -408,20 +422,16 @@ def extract_photo_metadata(
             if software:
                 exif_summary["software"] = software
 
-            # GPS Sub-IFD (0x8825)
-            gps_ifd = {}
-            try:
-                gps_ifd = exif.get_ifd(0x8825) or {}
-            except Exception:
-                gps_ifd = {}
-
-            if gps_ifd:
-                lat_ref = _clean_str(gps_ifd.get(1, "N")) or "N"
-                lon_ref = _clean_str(gps_ifd.get(3, "E")) or "E"
-                gps_lat = _dms_to_decimal(gps_ifd.get(2), lat_ref)
-                gps_lon = _dms_to_decimal(gps_ifd.get(4), lon_ref)
-                if tz_offset_min is None and chosen_dt:
-                    tz_offset_min = _tz_from_gps_time(gps_ifd, chosen_dt)
+    except Exception:
+        pass
+    # GPS zvlášť: chyba v jiné části EXIFu nesmí polohu zahodit
+    try:
+        gps_ifd = img.getexif().get_ifd(0x8825) or {}
+        if gps_ifd:
+            gps_lat = gps_value_to_decimal(gps_ifd.get(2), _clean_str(gps_ifd.get(1, "N")) or "N")
+            gps_lon = gps_value_to_decimal(gps_ifd.get(4), _clean_str(gps_ifd.get(3, "E")) or "E")
+            if tz_offset_min is None and taken_at:
+                tz_offset_min = _tz_from_gps_time(gps_ifd, taken_at)
     except Exception:
         pass
     gps_lat, gps_lon = valid_gps(gps_lat, gps_lon)
@@ -498,19 +508,36 @@ def _tz_from_gps_time(gps_ifd: Dict[Any, Any], local_dt: str) -> Optional[int]:
     return None
 
 
+def _iso6709_number(text: str, deg_digits: int) -> float:
+    """±DD.DDDD, ±DDMM.MMM nebo ±DDMMSS.S → desetinné stupně (podle počtu číslic před tečkou)."""
+    sign = -1.0 if text[0] == "-" else 1.0
+    whole, _, frac = text[1:].partition(".")
+    if len(whole) <= deg_digits:
+        return float(text)
+    deg, rest = whole[:deg_digits], whole[deg_digits:]
+    if len(rest) <= 2:
+        return sign * (float(deg) + float(f"{rest}.{frac or 0}") / 60.0)
+    return sign * (float(deg) + float(rest[:2]) / 60.0 + float(f"{rest[2:]}.{frac or 0}") / 3600.0)
+
+
 def _parse_iso6709_location(loc_str: str) -> Tuple[Optional[float], Optional[float]]:
-    if not loc_str:
-        return None, None
-    m = _ISO6709_RE.search(loc_str.strip())
+    m = _ISO6709_RE.search((loc_str or "").strip())
     if not m:
         return None, None
     try:
-        lat = round(float(m.group(1)), 6)
-        lon = round(float(m.group(2)), 6)
-        if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
-            return lat, lon
-    except Exception:
-        pass
+        return valid_gps(_iso6709_number(m.group(1), 2), _iso6709_number(m.group(2), 3))
+    except ValueError:
+        return None, None
+
+
+def gps_from_video_tags(tags: Dict[str, str]) -> Tuple[Optional[float], Optional[float]]:
+    """Poloha ze všech značek videa, které ji můžou nést (Android, iPhone, jazykové varianty ``location-ces``)."""
+    for k, v in tags.items():
+        key = str(k).lower()
+        if key.startswith("location") or "iso6709" in key or key in ("\u00a9xyz", "xyz"):
+            lat, lon = _parse_iso6709_location(str(v))
+            if lat is not None:
+                return lat, lon
     return None, None
 
 
@@ -644,14 +671,7 @@ def extract_video_metadata(
 
                 camera_make = tags.get("com.apple.quicktime.make", "") or tags.get("make", "")
                 camera_model = tags.get("com.apple.quicktime.model", "") or tags.get("model", "")
-                loc_tag = (
-                    tags.get("location")
-                    or tags.get("com.apple.quicktime.location.iso6709")
-                    or tags.get("location-eng")
-                    or ""
-                )
-                if loc_tag:
-                    gps_lat, gps_lon = _parse_iso6709_location(loc_tag)
+                gps_lat, gps_lon = gps_from_video_tags(tags)
                 probed = True
         except Exception:
             probed = False
@@ -671,9 +691,7 @@ def extract_video_metadata(
                     taken_at_source = "video_meta"
                 camera_make = meta.get("com.apple.quicktime.make", "")
                 camera_model = meta.get("com.apple.quicktime.model", "")
-                loc_tag = meta.get("location") or meta.get("com.apple.quicktime.location.iso6709") or ""
-                if loc_tag:
-                    gps_lat, gps_lon = _parse_iso6709_location(loc_tag)
+                gps_lat, gps_lon = gps_from_video_tags(meta)
 
                 if container.streams.video:
                     vs = container.streams.video[0]

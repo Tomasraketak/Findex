@@ -202,6 +202,9 @@ určení jazyka: čeština se neplete se slovenštinou a polštinou a jazyk se v
 | Rozhraní | 🟠 | V okně užším než asi 1 000 bodů překrývala tlačítka záložky Střih a Duplicity. |
 | Export | 🟡 | Dva souběžné exporty rejstříku si přepisovaly stejný soubor. |
 | Poloha | 🟡 | Nahrání trasy nemělo limit velikosti (teď 1 GB). |
+| Poloha | 🔴 | Platná poloha se zahodila, když měla sekundy zapsané jako 0/0, byla jen ve stupních a minutách nebo v XMP, nebo když byla vadná jiná část EXIFu. Starší soubory se teď projdou znovu. |
+| Poloha | 🟠 | Část JSON souborů z Google Fotek (zkrácené názvy, číslované a upravené kopie) se nenapárovala. |
+| Poloha | 🟠 | Fotkám z WhatsAppu se poloha odhadovala, jako by vznikly o půlnoci. |
 
 Přibyla Nápověda ve Findexu, **Vylepšit starší soubory**, úpravy přímo na časové ose, 11 přechodů, 9 efektů, kontrola před
 renderem, rok, místo a trasa na mapě a šest nástrojů pro AI.
