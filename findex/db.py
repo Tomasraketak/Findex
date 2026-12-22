@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from findex.czech import fold, fts_variants
+from findex.origin import ORIGINS, register_sql as register_origin_sql
 from findex.place_names import place_labels
 
 SCHEMA_VERSION = 1
@@ -628,6 +629,7 @@ class FindexDB:
             conn.execute("PRAGMA temp_store = MEMORY;")
             # LOWER() v SQLite umí jen ASCII: „česko“ ani „cesko“ by nenašlo „Česko“
             conn.create_function("fold", 1, _fold_sql, deterministic=True)
+            register_origin_sql(conn)
             self._local.conn = conn
         return conn
 
@@ -1688,8 +1690,15 @@ class FindexDB:
                 "SELECT COUNT(*) FROM media_files WHERE status = 'ok' AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL AND NOT (gps_lat = 0 AND gps_lon = 0)"
             ).fetchone()[0]
         )
+        own_geo_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM media_files WHERE status = 'ok' AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL "
+                "AND NOT (gps_lat = 0 AND gps_lon = 0) AND media_origin(filename, folder, camera_model, media_type) = 'camera'"
+            ).fetchone()[0]
+        )
         return {
             "with_gps": geo_count,
+            "with_gps_own": own_geo_count,
             "total_files": int(media_row["total_files"] or 0),
             "photos": int(media_row["photos"] or 0),
             "videos": int(media_row["videos"] or 0),
@@ -1789,6 +1798,15 @@ class FindexDB:
             ).fetchone()[0]
         )
 
+        origin_counts = {
+            str(r[0]): int(r[1])
+            for r in conn.execute(
+                "SELECT media_origin(filename, folder, camera_model, media_type) AS o, COUNT(*) "
+                "FROM media_files WHERE status = 'ok' GROUP BY o"
+            )
+        }
+        origins = [{"id": k, "label": v, "count": origin_counts.get(k, 0)} for k, v in ORIGINS.items()]
+
         years = [
             {
                 "year": str(r["yr"]),
@@ -1846,6 +1864,7 @@ class FindexDB:
             "countries": countries,
             "cameras": cameras,
             "unknown_camera_count": unknown_camera_count,
+            "origins": origins,
             "years": years,
             "folders": folders,
             "sources": sources,

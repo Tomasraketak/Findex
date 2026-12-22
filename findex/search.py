@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from findex.origin import CAMERA, ORIGINS
 from findex.coco_cz import strip_diacritics
 from findex.czech import fold, fts_variants, match_coco_spans, name_in_query, query_tokens, to_english, word_matches
 from findex.analysis import (
@@ -50,6 +51,9 @@ def _fold(text: str) -> str:
     return strip_diacritics(str(text or "")).lower()
 
 logger = logging.getLogger(__name__)
+
+
+ORIGIN_SQL = "media_origin(m.filename, m.folder, m.camera_model, m.media_type)"
 
 
 @dataclass
@@ -88,6 +92,7 @@ class SearchQuery:
     collection_id: Optional[int] = None    # jen z jedné kolekce (oblíbené, B-roll…)
     months: List[int] = field(default_factory=list)  # jen tyto měsíce (léto = 6, 7, 8) v libovolném roce
     best_of_series: bool = False           # ze série podobných fotek jen nejlepší snímek
+    exclude_origins: List[str] = field(default_factory=list)  # skryté původy (screenshot, chat…), viz origin.py
 
 
 # Kolik přidat před a za nalezený úsek (1FPS vzorky → skutečný záběr je o kousek delší)
@@ -491,6 +496,11 @@ class SearchEngine:
             )
             params.append(coid)
 
+        excluded = sorted({o for o in sq.exclude_origins if o in ORIGINS})
+        if excluded:
+            clauses.append(f"{ORIGIN_SQL} NOT IN ({','.join('?' for _ in excluded)})")
+            params.extend(excluded)
+
         if sq.best_of_series:
             clauses.append("m.id NOT IN (SELECT media_id FROM photo_series_items WHERE is_best = 0)")
         if sq.usable_only:
@@ -770,6 +780,7 @@ class SearchEngine:
             or sq.collection_id is not None
             or sq.months
             or sq.best_of_series
+            or sq.exclude_origins
         )
 
     def matching_ids(self, sq: SearchQuery) -> List[int]:
@@ -795,9 +806,10 @@ class SearchEngine:
             # Rychlá cesta: 1 indexovaný SQL dotaz místo načítání všech ID a 30+ dotazů IN (...)
             total_all = int(conn.execute("SELECT COUNT(*) FROM media_files WHERE status = 'ok'").fetchone()[0])
             cur = conn.execute(
-                """
-                SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path, gps_source, gps_accuracy_m
-                FROM media_files
+                f"""
+                SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path, gps_source, gps_accuracy_m,
+                       {ORIGIN_SQL} AS origin
+                FROM media_files m
                 WHERE status = 'ok' AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL
                   AND NOT (gps_lat = 0 AND gps_lon = 0)
                 ORDER BY taken_at DESC
@@ -812,14 +824,15 @@ class SearchEngine:
                     points.append(
                         [int(r["id"]), round(float(r["gps_lat"]), 6), round(float(r["gps_lon"]), 6),
                          "v" if r["media_type"] == "video" else "p", (r["taken_at"] or "")[:10], r["thumb_rel_path"],
-                         int(r["gps_accuracy_m"] or 1) if est else 0]
+                         int(r["gps_accuracy_m"] or 1) if est else 0,
+                         int(r["origin"] != CAMERA)]
                     )
             return {
                 "points": points,
                 "total": total_gps,
                 "without_gps": max(0, total_all - total_gps),
                 "approx": approx,
-                "fields": ["id", "lat", "lon", "type", "date", "thumb", "approx_m"],
+                "fields": ["id", "lat", "lon", "type", "date", "thumb", "approx_m", "foreign"],
             }
 
         if (sq.q or "").strip():
@@ -833,8 +846,9 @@ class SearchEngine:
             ph = ",".join("?" for _ in chunk)
             for r in conn.execute(
                 f"""
-                SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path, gps_source, gps_accuracy_m
-                FROM media_files WHERE id IN ({ph}) AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL
+                SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path, gps_source, gps_accuracy_m,
+                       {ORIGIN_SQL} AS origin
+                FROM media_files m WHERE id IN ({ph}) AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL
                   AND NOT (gps_lat = 0 AND gps_lon = 0)
                 """,
                 chunk,
@@ -849,12 +863,13 @@ class SearchEngine:
                     points.append(
                         [int(r["id"]), round(float(r["gps_lat"]), 6), round(float(r["gps_lon"]), 6),
                          "v" if r["media_type"] == "video" else "p", (r["taken_at"] or "")[:10], r["thumb_rel_path"],
-                         int(r["gps_accuracy_m"] or 1) if est else 0]
+                         int(r["gps_accuracy_m"] or 1) if est else 0,
+                         int(r["origin"] != CAMERA)]
                     )
         # Podle celého času, ne jen data: na pořadí v rámci dne stojí spojnice cesty
         points = [points[i] for i in sorted(range(len(points)), key=times.__getitem__, reverse=True)]
         return {"points": points, "total": total_gps, "without_gps": max(0, len(ids) - total_gps),
-                "approx": approx, "fields": ["id", "lat", "lon", "type", "date", "thumb", "approx_m"]}
+                "approx": approx, "fields": ["id", "lat", "lon", "type", "date", "thumb", "approx_m", "foreign"]}
 
     def map_places(self, limit: int = 2000) -> List[Dict[str, Any]]:
         """Města a státy z indexu s ohraničením na mapě — pro skok na místo i bez internetu."""

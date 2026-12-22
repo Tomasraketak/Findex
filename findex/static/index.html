@@ -271,6 +271,16 @@
           </div>
         </div>
 
+        <div class="filter-group">
+          <div class="filter-label-row">
+            <label class="filter-label">Původ souboru</label>
+            <span class="muted-xs">odškrtnuté se skryjí</span>
+          </div>
+          <div class="origin-list" id="filter-origins" role="group" aria-label="Původ souboru">
+            <div class="muted-xs">Zatím žádné soubory</div>
+          </div>
+        </div>
+
         <div class="filter-group hidden" id="filter-sources-group">
           <label class="filter-label">Zdroj (disk / složka)</label>
           <div class="src-chips" id="filter-sources"></div>
@@ -611,6 +621,7 @@
           <select id="map-year" class="select-sm" aria-label="Rok"><option value="">Všechny roky</option></select>
           <input type="search" id="map-place" class="input-xs" list="map-places" placeholder="Najít místo…" aria-label="Najít místo, kde jste fotili" autocomplete="off" />
           <datalist id="map-places"></datalist>
+          <button type="button" class="btn-ghost btn-xs" id="map-foreign" aria-pressed="false" title="Ukázat na mapě i screenshoty a soubory z WhatsAppu, Instagramu apod.">I přijaté a screenshoty</button>
           <button type="button" class="btn-ghost btn-xs" id="map-route" aria-pressed="false" title="Spojí místa v pořadí, jak jste je fotili">Trasa</button>
           <button type="button" class="btn-secondary btn-xs" id="map-fit" title="Ukázat všechna místa">Celý archiv</button>
         </div>
@@ -2086,6 +2097,7 @@
             <ul>
               <li><b>Heatmapa</b> ukazuje, kde fotíte nejvíc. <b>Tečky</b> ukazují jednotlivá místa, <b>Obojí</b> je spojí.</li>
               <li><b>Rok</b> omezí mapu na jeden rok, <b>Najít místo</b> skočí na město nebo stát z vašich fotek.</li>
+              <li>Screenshoty a soubory z WhatsAppu, Instagramu apod. mapa neukazuje. Zapnete je tlačítkem <b>I přijaté a screenshoty</b>. V galerii je skryjete ve filtru <b>Původ souboru</b>.</li>
               <li><b>Trasa</b> spojí místa v pořadí, jak jste je fotili. Nejlepší je s vybraným rokem nebo akcí z galerie.</li>
               <li>Vpravo jsou fotky z výřezu. <b>Zobrazit v galerii</b> otevře jen je.</li>
             </ul>

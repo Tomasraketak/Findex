@@ -5,10 +5,20 @@
 (() => {
   "use strict";
 
+  const ORIGIN_SHORT = { camera: "z foťáku", screenshot: "screenshoty", chat: "z chatů", social: "ze sítí", other: "stažené a ostatní" };
+  function savedExcludedOrigins() {
+    try {
+      const v = JSON.parse(localStorage.getItem("findex-exclude-origins") || "[]");
+      return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
   const state = {
     tab: "gallery",
     status: null,
-    facets: { objects: [], persons: [], locations: [], countries: [], cameras: [], unknown_camera_count: 0, years: [], folders: [] },
+    facets: { objects: [], persons: [], locations: [], countries: [], cameras: [], unknown_camera_count: 0, origins: [], years: [], folders: [] },
     search: {
       q: "",
       mode: "all",
@@ -19,6 +29,7 @@
       time_to: "",
       location: "",
       cameras: [],
+      exclude_origins: savedExcludedOrigins(),
       folder: "",
       objects: [],
       person_ids: [],
@@ -315,7 +326,8 @@
       if (verEl) verEl.textContent = `Verze programu: ${data.build || "?"}`;
       $("#header-stats").textContent = `${s.photos.toLocaleString("cs-CZ")} fotek · ${s.videos.toLocaleString("cs-CZ")} videí · ${s.total_size_human}`;
       $("#nav-people-count").textContent = s.persons;
-      if (s.with_gps != null) $("#nav-map-count").textContent = s.with_gps;
+      const gpsShown = mapUi.showForeign ? s.with_gps : s.with_gps_own;
+      if (gpsShown != null) $("#nav-map-count").textContent = gpsShown;
       $("#nav-dups-count").textContent = s.duplicate_groups;
       updateGalleryOnboarding();
       renderSidebarSources();
@@ -432,6 +444,7 @@
     locSel.value = prevLoc;
 
     renderSidebarCameras();
+    renderSidebarOrigins();
     renderSidebarSources();
 
     // Složky
@@ -655,6 +668,10 @@
         runSearch(true);
       });
     }
+    if (state.search.exclude_origins.length) {
+      const hidden = state.search.exclude_origins.map((id) => ORIGIN_SHORT[id] || id).join(", ");
+      addChip(`Skryto: ${hidden}`, () => setExcludedOrigins([]));
+    }
     for (const sid of state.search.source_ids) {
       addChip(`Zdroj: ${sourceAlias(sid) || sid}`, () => {
         state.search.source_ids = state.search.source_ids.filter((x) => x !== sid);
@@ -719,6 +736,7 @@
     if (state.search.time_to) params.set("time_to", state.search.time_to);
     if (state.search.location) params.set("location", state.search.location);
     for (const cam of state.search.cameras) params.append("camera", cam);
+    if (state.search.exclude_origins.length) params.set("exclude_origin", state.search.exclude_origins.join(","));
     if (state.search.folder) params.set("folder", state.search.folder);
     if (state.search.objects.length) params.set("objects", state.search.objects.join(","));
     if (state.search.person_ids.length) params.set("person_ids", state.search.person_ids.join(","));
@@ -824,6 +842,7 @@
       sp.set("media_type", state.search.media_type);
       if (state.search.source_ids.length) sp.set("source_ids", state.search.source_ids.join(","));
       for (const cam of state.search.cameras) sp.append("camera", cam);
+      if (state.search.exclude_origins.length) sp.set("exclude_origin", state.search.exclude_origins.join(","));
       appendVideoFilterParams(sp);
       sp.delete("min_duration");
       sp.delete("max_duration");
@@ -4940,6 +4959,45 @@
     }
   }
 
+  function setExcludedOrigins(ids) {
+    state.search.exclude_origins = ids;
+    try {
+      localStorage.setItem("findex-exclude-origins", JSON.stringify(ids));
+    } catch (_) {}
+    renderSidebarOrigins();
+    runSearch(true);
+  }
+
+  function renderSidebarOrigins() {
+    const wrap = $("#filter-origins");
+    if (!wrap) return;
+    const all = (state.facets && state.facets.origins) || [];
+    const excluded = state.search.exclude_origins;
+    wrap.innerHTML = "";
+    for (const o of all) {
+      if (!o.count && !excluded.includes(o.id)) continue;
+      const shown = !excluded.includes(o.id);
+      const row = document.createElement("div");
+      row.className = "origin-row";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `camera-item${shown ? " active" : ""}`;
+      btn.setAttribute("aria-pressed", shown ? "true" : "false");
+      btn.title = `${shown ? "Skrýt" : "Zobrazit"}: ${o.label}`;
+      btn.innerHTML = `<span class="camera-check" aria-hidden="true">${icon("check")}</span><span class="camera-name">${escHtml(o.label)}</span><span class="chip-count">${Number(o.count).toLocaleString("cs-CZ")}</span>`;
+      btn.onclick = () => setExcludedOrigins(shown ? [...excluded, o.id] : excluded.filter((x) => x !== o.id));
+      const only = document.createElement("button");
+      only.type = "button";
+      only.className = "btn-link origin-only";
+      only.textContent = "jen";
+      only.title = `Zobrazit jen: ${o.label}`;
+      only.onclick = () => setExcludedOrigins(all.filter((x) => x.id !== o.id).map((x) => x.id));
+      row.append(btn, only);
+      wrap.appendChild(row);
+    }
+    if (!wrap.childElementCount) wrap.innerHTML = '<div class="muted-xs">Zatím žádné soubory</div>';
+  }
+
   function renderSidebarSources() {
     const list = sourcesList();
     const facetCounts = new Map(((state.facets && state.facets.sources) || []).map((f) => [f.id, f.count]));
@@ -5527,7 +5585,15 @@
     tilesOk: 0, tilesBad: 0, focus: null, hover: null, pendingFocus: null, moveTimer: null,
     loadSeq: 0, panelScrollBound: false,
     allPoints: [], year: "", route: false, routeLayer: null, places: null,
+    showForeign: localStorage.getItem("findex-map-foreign") === "1",
   };
+
+  /** Body, které se smějí ukázat: screenshoty a přijaté soubory jen po zapnutí. */
+  function mapBasePoints() {
+    // „jen screenshoty“ v galerii = uživatel je chce vidět, i na mapě
+    if (mapUi.showForeign || state.search.exclude_origins.includes("camera")) return mapUi.allPoints;
+    return mapUi.allPoints.filter((p) => !p[7]);
+  }
 
   // --- Rok, trasa a skok na místo ---
 
@@ -5536,14 +5602,15 @@
     const y = mapUi.year;
     mapUi.clusterPoints = null;
     $("#map-cluster-clear")?.classList.add("hidden");
-    indexMapPoints(y ? mapUi.allPoints.filter((p) => (y === "?" ? !p[4] : p[4] && p[4].startsWith(y))) : mapUi.allPoints);
+    const base = mapBasePoints();
+    indexMapPoints(y ? base.filter((p) => (y === "?" ? !p[4] : p[4] && p[4].startsWith(y))) : base);
     if (refit && mapUi.points.length) fitMapToPoints();
     applyMapLayer();
   }
 
   function fillMapYears() {
     const counts = new Map();
-    for (const p of mapUi.allPoints) {
+    for (const p of mapBasePoints()) {
       const y = p[4] ? p[4].slice(0, 4) : "?";
       counts.set(y, (counts.get(y) || 0) + 1);
     }
@@ -6518,7 +6585,7 @@
     return Boolean(
       q.q || q.media_type !== "all" || q.date_from || q.date_to || q.time_from || q.time_to || q.location ||
         q.cameras.length || q.folder || q.objects.length || q.person_ids.length || q.custom_object_ids.length || q.source_ids.length ||
-        q.similar || q.sound || q.shot_type || q.event_id || q.collection_id || q.usable_only || q.best_of_series ||
+        q.similar || q.exclude_origins.length || q.sound || q.shot_type || q.event_id || q.collection_id || q.usable_only || q.best_of_series ||
         Object.values(q.vf).some(Boolean)
     );
   }
@@ -6549,10 +6616,12 @@
     mapUi.allPoints = data.points || [];
     fillMapYears();
     applyMapYear(false);
-    if (!hasGalleryFilters()) $("#nav-map-count").textContent = data.total;
+    if (!hasGalleryFilters()) $("#nav-map-count").textContent = mapBasePoints().length;
     const empty = !mapUi.points.length;
     $("#map-empty").classList.toggle("hidden", !empty);
-    $("#map-empty-text").textContent = hasGalleryFilters()
+    $("#map-empty-text").textContent = mapUi.allPoints.length && !mapBasePoints().length
+      ? "Polohu mají jen screenshoty a přijaté soubory. Zapnete je tlačítkem „I přijaté a screenshoty“."
+      : hasGalleryFilters()
       ? "Žádná fotka odpovídající filtrům z galerie nemá uloženou polohu."
       : "Fotky z mobilu mají polohu v EXIF obvykle uloženou — po indexaci se tu objeví.";
     if (mapUi.pendingFocus) {
@@ -6573,6 +6642,8 @@
     if (hasGalleryFilters()) notes.push("Platí filtry z galerie.");
     if (mapUi.year) notes.push(mapUi.year === "?" ? "Jen soubory bez data." : `Jen rok ${mapUi.year}.`);
     if (nApprox) notes.push(`${countFiles(nApprox)} má polohu jen odhadnutou (duté tečky).`);
+    const hiddenForeign = mapUi.allPoints.length - mapBasePoints().length;
+    if (hiddenForeign) notes.push(`Screenshoty a přijaté soubory s polohou (${hiddenForeign.toLocaleString("cs-CZ")}) jsou skryté.`);
     if (mapUi.withoutGps) notes.push(`${countFiles(mapUi.withoutGps)} nemá polohu, na mapě nejsou.`);
     $("#map-filters-note").textContent = notes.join(" ");
     $("#map-to-gallery").disabled = n === 0;
@@ -6655,6 +6726,12 @@
       state.search.date_to = `${mapUi.year}-12-31`;
       if ($("#filter-date-from")) $("#filter-date-from").value = state.search.date_from;
       if ($("#filter-date-to")) $("#filter-date-to").value = state.search.date_to;
+    }
+    // Galerie má ukázat přesně to, co bylo na mapě (jen pro tuto chvíli, do nastavení se neukládá)
+    if (mapBasePoints().length < mapUi.allPoints.length) {
+      const foreign = ((state.facets && state.facets.origins) || []).map((o) => o.id).filter((id) => id !== "camera");
+      state.search.exclude_origins = [...new Set([...state.search.exclude_origins, ...foreign])];
+      renderSidebarOrigins();
     }
     switchTab("gallery");
     runSearch(true);
@@ -9056,6 +9133,9 @@
       state.search.time_to = "";
       state.search.location = "";
       state.search.cameras = [];
+      state.search.exclude_origins = [];
+      localStorage.removeItem("findex-exclude-origins");
+      renderSidebarOrigins();
       state.search.folder = "";
       state.search.objects = [];
       state.search.person_ids = [];
@@ -9423,6 +9503,23 @@
     $("#map-year").addEventListener("change", (e) => {
       mapUi.year = e.target.value;
       applyMapYear(true);
+    });
+    const foreignBtn = $("#map-foreign");
+    const syncForeignBtn = () => {
+      foreignBtn.setAttribute("aria-pressed", String(mapUi.showForeign));
+      foreignBtn.classList.toggle("active", mapUi.showForeign);
+    };
+    syncForeignBtn();
+    foreignBtn.addEventListener("click", () => {
+      mapUi.showForeign = !mapUi.showForeign;
+      try {
+        localStorage.setItem("findex-map-foreign", mapUi.showForeign ? "1" : "0");
+      } catch (_) {}
+      syncForeignBtn();
+      fillMapYears();
+      applyMapYear(false);
+      if (!hasGalleryFilters()) $("#nav-map-count").textContent = mapBasePoints().length;
+      $("#map-empty").classList.toggle("hidden", mapUi.points.length > 0);
     });
     $("#map-route").addEventListener("click", () => {
       mapUi.route = !mapUi.route;
@@ -9899,7 +9996,7 @@
     return {
       q: s.q, mode: s.mode !== "all" ? s.mode : "", media_type: s.media_type !== "all" ? s.media_type : "",
       date_from: s.date_from, date_to: s.date_to, time_from: s.time_from, time_to: s.time_to,
-      location: s.location, cameras: s.cameras, folder: s.folder, objects: s.objects, person_ids: s.person_ids,
+      location: s.location, cameras: s.cameras, exclude_origins: s.exclude_origins, folder: s.folder, objects: s.objects, person_ids: s.person_ids,
       custom_object_ids: s.custom_object_ids, source_ids: s.source_ids, view: s.view !== "files" ? s.view : "",
       vf: Object.values(s.vf).some(Boolean) ? s.vf : null, usable_only: s.usable_only, sound: s.sound,
       shot_type: s.shot_type, event_id: s.event_id, collection_id: s.collection_id, sort: s.sort !== "relevance" ? s.sort : "",
@@ -9942,7 +10039,7 @@
     Object.assign(s, {
       q: p.q || "", mode: p.mode || "all", media_type: p.media_type || "all",
       date_from: p.date_from || "", date_to: p.date_to || "", time_from: p.time_from || "", time_to: p.time_to || "",
-      location: p.location || "", cameras: savedCams, folder: p.folder || "", objects: p.objects || [],
+      location: p.location || "", cameras: savedCams, exclude_origins: p.exclude_origins || [], folder: p.folder || "", objects: p.objects || [],
       person_ids: p.person_ids || [], custom_object_ids: p.custom_object_ids || [], source_ids: p.source_ids || [],
       view: p.view || "files", vf: p.vf || { duration: "", orientation: "", resolution: "", fps: "" },
       usable_only: Boolean(p.usable_only), sound: p.sound || "", shot_type: p.shot_type || "",
@@ -9957,6 +10054,7 @@
     $("#filter-time-to").value = s.time_to;
     $("#filter-location").value = s.location;
     renderSidebarCameras();
+    renderSidebarOrigins();
     $("#filter-folder").value = s.folder;
     $("#sort-select").value = s.sort;
     $("#vf-duration").value = s.vf.duration || "";

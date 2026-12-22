@@ -356,7 +356,7 @@ def test_api_end_to_end():
         assert "IMG_1.jpg" in d["gps_note"]
         assert c.get(f"/api/media/{ids['IMG_1.jpg']}").json()["gps_source"] == "exif"
         pts = c.get("/api/map/points").json()
-        assert pts["approx"] == 1 and len(pts["points"][0]) == 7
+        assert pts["approx"] == 1 and len(pts["points"][0]) == 8
 
         # Import trasy pro druhý den (bez fotek z telefonu)
         gpx = b"""<gpx><trk><trkseg>

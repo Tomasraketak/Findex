@@ -2470,6 +2470,9 @@ def create_app(
                 out.append(c)
         return out
 
+    def _csv(raw: Optional[str]) -> List[str]:
+        return [x.strip() for x in (raw or "").split(",") if x.strip()]
+
     @app.get("/api/search")
     def api_search(
         q: str = Query(default=""),
@@ -2504,6 +2507,7 @@ def create_app(
         smart: bool = Query(default=False, description="Hledání přirozenou větou (osoby, místa, data v dotazu)"),
         months: Optional[str] = Query(default=None, description="Čárkou oddělené měsíce 1–12"),
         best_of_series: bool = Query(default=False, description="Ze série podobných fotek jen nejlepší"),
+        exclude_origin: Optional[str] = Query(default=None, description="Skrýt: screenshot,chat,social,other,camera"),
     ) -> Dict[str, Any]:
         obj_list = [o.strip() for o in (objects or "").split(",") if o.strip()]
         pid_list: List[int] = []
@@ -2545,6 +2549,7 @@ def create_app(
             collection_id=collection_id,
             months=_ids(months),
             best_of_series=best_of_series,
+            exclude_origins=_csv(exclude_origin),
         )
         understood = _apply_smart(sq, smart)
         res = search_engine.search(sq)
@@ -2587,6 +2592,7 @@ def create_app(
         smart: bool = Query(default=False, description="Hledání přirozenou větou (osoby, místa, data v dotazu)"),
         months: Optional[str] = Query(default=None, description="Čárkou oddělené měsíce 1–12"),
         best_of_series: bool = Query(default=False, description="Ze série podobných fotek jen nejlepší"),
+        exclude_origin: Optional[str] = Query(default=None, description="Skrýt: screenshot,chat,social,other,camera"),
     ) -> Response:
         """Hromadný export všech vyfiltrovaných výsledků (CSV / TXT / JSON) včetně cest, osob, AI popisů a hodnocení."""
         import datetime as _dt
@@ -2630,6 +2636,7 @@ def create_app(
                 collection_id=collection_id,
                 months=_ids(months),
                 best_of_series=best_of_series,
+                exclude_origins=_csv(exclude_origin),
             )
             _apply_smart(sq_page, smart)
             return sq_page
@@ -2701,6 +2708,7 @@ def create_app(
         min_fps: Optional[float] = Query(default=None, ge=0),
         limit: int = Query(default=60, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
+        exclude_origin: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
         """Vizuálně podobné fotky / záběry k fotce nebo k danému místu ve videu."""
         sq = SearchQuery(
@@ -2711,6 +2719,7 @@ def create_app(
             orientation=orientation or None,
             min_resolution=min_resolution or None,
             min_fps=min_fps or None,
+            exclude_origins=_csv(exclude_origin),
             limit=limit,
             offset=offset,
         )
@@ -2749,6 +2758,7 @@ def create_app(
         smart: bool = Query(default=False, description="Hledání přirozenou větou (osoby, místa, data v dotazu)"),
         months: Optional[str] = Query(default=None, description="Čárkou oddělené měsíce 1–12"),
         best_of_series: bool = Query(default=False, description="Ze série podobných fotek jen nejlepší"),
+        exclude_origin: Optional[str] = Query(default=None, description="Skrýt: screenshot,chat,social,other,camera"),
     ) -> Response:
         """Všechna místa, kde vznikly fotky/videa odpovídající filtrům galerie (kompaktní gzip JSON)."""
         sq = SearchQuery(
@@ -2778,6 +2788,7 @@ def create_app(
             collection_id=collection_id,
             months=_ids(months),
             best_of_series=best_of_series,
+            exclude_origins=_csv(exclude_origin),
         )
         _apply_smart(sq, smart)
         data = search_engine.map_points(sq)

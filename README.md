@@ -34,6 +34,12 @@ označíte v detailu fotky klávesou `M`; nejisté nálezy potvrdíte v **Moje p
 **4. Mapa.** Vyberte rok, skočte na místo přes **Najít místo** (česky, třeba „Vídeň“), **Trasa** spojí fotky podle času.
 Klikněte na shluk a **Zobrazit v galerii** otevře přesně ty fotky.
 
+**Screenshoty a přijaté fotky.** Ve filtru **Původ souboru** odškrtněte, co nechcete vidět (snímky obrazovky,
+WhatsApp, Instagram, stažené), nebo klikněte na **jen** a zobrazte právě to. Volba se pamatuje. Na **Mapě** se tyto
+soubory neukazují, dokud nezapnete **I přijaté a screenshoty**. Původ se pozná podle názvu, složky a foťáku v EXIF,
+takže fotka od někoho jiného, která si údaje o foťáku ponechala, se počítá jako vyfocená (skryjete ji přes
+**Zařízení**).
+
 **5. Střih videa.**
 1. V galerii přepněte na **Záběry z videí** a klikněte na **+**. Přesný úsek vyberete v přehrávači: `I` začátek, `O` konec, `P` přidat.
 2. V záložce **Střih** zvolte formát (9:16 Reels, 16:9 YouTube) a seřaďte záběry.
