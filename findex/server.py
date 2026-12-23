@@ -793,8 +793,8 @@ def create_app(
                 finally:
                     db.close()
             threading.Thread(target=_build_series, name="findex-series", daemon=True).start()
-        if db.get_meta("events_built", "0") != "2":
-            threading.Thread(target=lambda: (_rebuild_events(), db.set_meta("events_built", "2")), daemon=True).start()
+        if db.get_meta("events_built", "0") != "3":
+            threading.Thread(target=lambda: (_rebuild_events(), db.set_meta("events_built", "3")), daemon=True).start()
         if db.get_meta("transcripts_cleaned", "0") != "1":
             def _clean_old_transcripts() -> None:
                 try:

@@ -1512,7 +1512,7 @@ class FindexDB:
 
         with self.transaction() as conn:
             target = conn.execute(
-                "SELECT id, name, is_named, cover_face_id FROM persons WHERE id = ?",
+                "SELECT id, name, is_named, is_hidden, cover_face_id FROM persons WHERE id = ?",
                 (target_person_id,),
             ).fetchone()
             if not target:
@@ -1538,11 +1538,16 @@ class FindexDB:
                         final_named = 1
                         break
 
+            # Fotky cílové osoby mají ve fulltextu její jméno už teď: přepisují se, jen když se mění jméno nebo skrytí
+            # (jinak by každé sloučení do osoby s tisíci fotkami trvalo vteřiny)
+            changed = [*sources]
+            if final_name != str(target["name"]) or target["is_hidden"]:
+                changed.append(int(target_person_id))
             affected = [
                 int(r["media_id"])
                 for r in conn.execute(
-                    f"SELECT DISTINCT media_id FROM faces WHERE person_id IN ({placeholders}) OR person_id = ?",
-                    tuple(sources) + (target_person_id,),
+                    f"SELECT DISTINCT media_id FROM faces WHERE person_id IN ({','.join('?' for _ in changed)})",
+                    tuple(changed),
                 ).fetchall()
             ]
 

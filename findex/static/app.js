@@ -4089,10 +4089,33 @@
     } catch (_) {}
   }
 
+  /**
+   * Úpravy osob (sloučení, přejmenování, skrytí) se na obrazovce projeví hned a na server jdou po jedné.
+   * Seznam načtený mezitím by už sloučené osoby vrátil zpět: proto se zahodí a načte se až po poslední úpravě.
+   */
+  const peopleSync = { epoch: 0, mergedInto: new Map(), done: 0, lastName: "", timer: null };
+
+  function resolvePersonId(id) {
+    while (peopleSync.mergedInto.has(id)) id = peopleSync.mergedInto.get(id);
+    return id;
+  }
+
+  /** Načte data osob; vrátí null, když je mezitím předběhla úprava (nové načtení se naplánuje samo). */
+  async function fetchPeopleData(url) {
+    const epoch = peopleSync.epoch;
+    if (!apiQueue.pending) {
+      const data = await apiJson(url);
+      if (!apiQueue.pending && epoch === peopleSync.epoch) return data;
+    }
+    schedulePeopleReload();
+    return null;
+  }
+
   async function loadPeople() {
     const includeHidden = $("#toggle-hidden-people").checked;
     try {
-      const data = await apiJson(`/api/persons?include_hidden=${includeHidden}`);
+      const data = await fetchPeopleData(`/api/persons?include_hidden=${includeHidden}`);
+      if (!data) return;
       state.people.items = data.persons || [];
       renderPeopleGrid();
       loadPersonSuggestions();
@@ -4102,15 +4125,45 @@
     }
   }
 
+  const pairKey = (pair) => [Math.min(pair.target.id, pair.source.id), Math.max(pair.target.id, pair.source.id)].join(":");
+
   async function loadPersonSuggestions() {
     try {
-      const data = await apiJson("/api/persons/suggestions?min_similarity=0.42&limit=12");
-      state.people.suggestions = data.suggestions || [];
-      renderPersonSuggestions();
+      const data = await fetchPeopleData("/api/persons/suggestions?min_similarity=0.42&limit=12");
+      if (!data) return;
+      // Zobrazené návrhy zůstanou na svém místě, nové přibudou na konec (ať tlačítko neuteče pod myší)
+      const order = new Map((state.people.suggestions || []).map((p, i) => [pairKey(p), i]));
+      const pos = (p) => order.get(pairKey(p)) ?? Infinity;
+      state.people.suggestions = (data.suggestions || []).sort((a, b) => (pos(a) === pos(b) ? 0 : pos(a) - pos(b)));
     } catch (_) {
       state.people.suggestions = [];
-      renderPersonSuggestions();
     }
+    renderPersonSuggestions();
+  }
+
+  /** Srovná děti kontejneru podle seznamu a nezměněné karty nechá být (nebliká a stíhá i stovky osob). */
+  function reconcileCards(box, list, keyOf, sigOf, build) {
+    const old = new Map([...box.children].map((el) => [el.dataset.key, el]));
+    let at = box.firstElementChild;
+    for (const item of list) {
+      const key = String(keyOf(item));
+      const sig = sigOf(item);
+      let el = old.get(key);
+      old.delete(key);
+      if (!el || el.cardSig !== sig) {
+        const fresh = build(item);
+        fresh.dataset.key = key;
+        fresh.cardSig = sig;
+        if (el) {
+          if (at === el) at = fresh;
+          el.replaceWith(fresh);
+        }
+        el = fresh;
+      }
+      if (el === at) at = at.nextElementSibling;
+      else box.insertBefore(el, at);
+    }
+    old.forEach((el) => el.remove());
   }
 
   function renderPersonSuggestions() {
@@ -4118,13 +4171,11 @@
     const listEl = $("#people-suggestions-list");
     if (!box || !listEl) return;
     const active = (state.people.suggestions || []).filter((pair) => {
-      const key = [Math.min(pair.target.id, pair.source.id), Math.max(pair.target.id, pair.source.id)].join(":");
-      return !state.people.dismissedPairs.has(key);
+      return !state.people.dismissedPairs.has(pairKey(pair));
     });
     box.classList.toggle("hidden", !active.length);
-    listEl.innerHTML = "";
-    for (const pair of active) {
-      const key = [Math.min(pair.target.id, pair.source.id), Math.max(pair.target.id, pair.source.id)].join(":");
+    reconcileCards(listEl, active, pairKey, JSON.stringify, (pair) => {
+      const key = pairKey(pair);
       const card = document.createElement("div");
       card.className = "suggest-pair";
       const simPct = Math.round((pair.similarity || 0) * 100);
@@ -4158,43 +4209,73 @@
         } catch (_) {}
         renderPersonSuggestions();
       });
-      card.querySelector(".act-merge-pair").addEventListener("click", () => queuePairMerge(pair));
-      listEl.appendChild(card);
-    }
+      card.querySelector(".act-merge-pair").addEventListener("click", () => queueMerge(pair.target.id, [pair.source.id]));
+      return card;
+    });
   }
 
-  /**
-   * Sloučení z návrhů: karta zmizí hned, požadavky jdou na server po jednom a seznam se obnoví
-   * až po posledním kliknutí. Další návrhy se stejnou osobou se přesměrují na cílovou osobu.
-   */
-  let peopleReloadTimer = null;
   function schedulePeopleReload() {
-    clearTimeout(peopleReloadTimer);
-    peopleReloadTimer = setTimeout(async () => {
+    clearTimeout(peopleSync.timer);
+    peopleSync.timer = setTimeout(async () => {
       if (apiQueue.pending > 0) return schedulePeopleReload();
+      if (peopleSync.done) {
+        showToast(peopleSync.done === 1 ? `Sloučeno do osoby „${peopleSync.lastName}“` : `Sloučení hotová: ${peopleSync.done}`);
+        peopleSync.done = 0;
+      }
       await Promise.all([loadPeople(), loadFacets(), loadStatus()]);
     }, 1200);
   }
 
-  function queuePairMerge(pair) {
-    const targetId = pair.target.id;
-    const sourceId = pair.source.id;
-    const targetName = pair.target.name;
-    // Zbylé návrhy: kdo ukazoval na sloučenou osobu, teď ukazuje na cíl (a dvojice cíl–cíl zmizí)
-    state.people.suggestions = (state.people.suggestions || [])
-      .map((p) => ({
-        ...p,
-        target: p.target.id === sourceId ? pair.target : p.target,
-        source: p.source.id === sourceId ? pair.target : p.source,
-      }))
-      .filter((p) => p.target.id !== p.source.id);
-    state.people.items = (state.people.items || []).filter((p) => p.id !== sourceId);
+  /** Změna osob: hned na obrazovku, na server do fronty, seznam se obnoví až po poslední úpravě. */
+  function queuePeopleChange(url, options, errText, onOk, onFail = () => {}) {
+    peopleSync.epoch += 1;
     renderPersonSuggestions();
-    apiQueue
-      .push("/api/persons/merge", { method: "POST", body: JSON.stringify({ target_id: targetId, source_ids: [sourceId] }) })
-      .then(() => showToast(`Sloučeno do osoby „${targetName}“`))
-      .catch((e) => showToast(`Sloučení se nepovedlo: ${e.message}`, "err"))
+    renderPeopleGrid();
+    schedulePeopleReload();
+    return apiQueue
+      .push(url, options)
+      .then(onOk)
+      .catch((e) => {
+        onFail();
+        showToast(`${errText}: ${e.message}`, "err");
+      })
       .finally(schedulePeopleReload);
+  }
+
+  /** Sloučení osob ze všech míst (návrhy, okno Sloučit, výběr více osob, přejmenování na existující jméno). */
+  function queueMerge(targetId, sourceIds, newName = null) {
+    const target = resolvePersonId(targetId);
+    const sources = [...new Set(sourceIds.map(resolvePersonId))].filter((id) => id !== target);
+    if (!sources.length) return;
+    const items = state.people.items || [];
+    const gone = items.filter((p) => sources.includes(p.id));
+    const old = items.find((p) => p.id === target);
+    const named = [old, ...gone].find((p) => p && p.is_named);
+    const name = newName || (named || old || { name: "" }).name;
+    const sum = (k) => [old, ...gone].reduce((n, p) => n + ((p && p[k]) || 0), 0);
+    const merged = old && {
+      ...old, name, is_named: Boolean(newName || named), is_hidden: false,
+      photo_count: sum("photo_count"), video_count: sum("video_count"), media_count: sum("media_count"),
+    };
+    sources.forEach((id) => peopleSync.mergedInto.set(id, target));
+    state.people.items = items.filter((p) => !sources.includes(p.id)).map((p) => (p.id === target ? merged : p));
+    state.people.mergeSelection = [...new Set(state.people.mergeSelection.map(resolvePersonId))];
+    // Zbylé návrhy: kdo ukazoval na sloučenou osobu, teď ukazuje na cíl (opakované dvojice a cíl–cíl zmizí)
+    const seen = new Set();
+    const side = (p) => (resolvePersonId(p.id) === target ? { ...p, ...merged, id: target } : p);
+    state.people.suggestions = (state.people.suggestions || [])
+      .map((p) => ({ ...p, target: side(p.target), source: side(p.source) }))
+      .filter((p) => p.target.id !== p.source.id && !seen.has(pairKey(p)) && seen.add(pairKey(p)));
+    queuePeopleChange(
+      "/api/persons/merge",
+      { method: "POST", body: JSON.stringify({ target_id: target, source_ids: sources, new_name: newName }) },
+      "Sloučení se nepovedlo",
+      (res) => {
+        peopleSync.done += 1;
+        peopleSync.lastName = res.target_name || name;
+      },
+      () => sources.forEach((id) => peopleSync.mergedInto.delete(id))
+    ).then(updateMergeBanner);
   }
 
   async function dissolvePerson(p) {
@@ -4226,9 +4307,8 @@
     const list = state.people.items.filter((p) => !q || p.name.toLowerCase().includes(q));
 
     $("#people-empty").classList.toggle("hidden", list.length > 0);
-    grid.innerHTML = "";
-
-    for (const p of list) {
+    const sigOf = (p) => JSON.stringify([p, state.people.mergeMode, Math.min(state.people.mergeSelection.indexOf(p.id), 1)]);
+    reconcileCards(grid, list, (p) => p.id, sigOf, (p) => {
       const selIdx = state.people.mergeSelection.indexOf(p.id);
       const card = document.createElement("div");
       card.className = `person-card${selIdx >= 0 ? " selected" : ""}${p.is_hidden ? " hidden-person" : ""}`;
@@ -4285,7 +4365,7 @@
       if (notFaceBtn) {
         notFaceBtn.onclick = async () => {
           if (!confirm(`Opravdu „${p.name}“ nejsou obličeje? Výřezy se schovají a Findex se z nich naučí poznávat podobné chyby.`)) return;
-          card.classList.add("saving");
+          peopleSync.epoch += 1;
           state.people.items = state.people.items.filter((x) => x.id !== p.id);
           card.remove();
           try {
@@ -4301,21 +4381,17 @@
       card.querySelector(".act-dissolve").onclick = () => dissolvePerson(p);
       card.querySelector(".act-rename").onclick = () => openRenameModal(p);
       card.querySelector(".act-merge").onclick = () => openDirectMergeModal(p);
-      card.querySelector(".act-hide").onclick = async () => {
-        try {
-          await apiJson(`/api/persons/${p.id}`, {
-            method: "PATCH",
-            body: JSON.stringify({ is_hidden: !p.is_hidden }),
-          });
-          showToast(p.is_hidden ? "Osoba obnovena" : "Shluk skryt jako šum");
-          await Promise.all([loadPeople(), loadFacets(), loadStatus()]);
-        } catch (e) {
-          showToast(e.message, "err");
-        }
+      card.querySelector(".act-hide").onclick = () => {
+        const hide = !p.is_hidden;
+        const showHidden = $("#toggle-hidden-people").checked;
+        state.people.items = state.people.items.flatMap((x) => (x.id !== p.id ? [x] : hide && !showHidden ? [] : [{ ...x, is_hidden: hide }]));
+        if (hide) state.people.suggestions = (state.people.suggestions || []).filter((s) => s.target.id !== p.id && s.source.id !== p.id);
+        queuePeopleChange(`/api/persons/${p.id}`, { method: "PATCH", body: JSON.stringify({ is_hidden: hide }) }, "Změna se nepovedla",
+          () => showToast(hide ? "Shluk skryt jako šum" : "Osoba obnovena"));
       };
 
-      grid.appendChild(card);
-    }
+      return card;
+    });
   }
 
   function updateMergeBanner() {
@@ -9324,23 +9400,14 @@
       updateMergeBanner();
       renderPeopleGrid();
     });
-    $("#btn-confirm-merge").addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
-      if (state.people.mergeSelection.length < 2) return;
-      const [target_id, ...source_ids] = state.people.mergeSelection;
-      try {
-        const res = await apiJson("/api/persons/merge", {
-          method: "POST",
-          body: JSON.stringify({ target_id, source_ids }),
-        });
-        showToast(`Sloučeno ${res.merged} shluk(y) do „${res.target_name}“`);
-        state.people.mergeMode = false;
-        state.people.mergeSelection = [];
-        updateMergeBanner();
-        await Promise.all([loadPeople(), loadFacets(), loadStatus()]);
-      } catch (e) {
-        showToast(e.message, "err");
-      }
-    }).then(updateMergeBanner));
+    $("#btn-confirm-merge").addEventListener("click", () => {
+      const [targetId, ...sourceIds] = state.people.mergeSelection;
+      if (!sourceIds.length) return;
+      state.people.mergeMode = false;
+      state.people.mergeSelection = [];
+      updateMergeBanner();
+      queueMerge(targetId, sourceIds);
+    });
     $("#btn-run-cluster").addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
       try {
         const res = await apiJson("/api/persons/cluster", {
@@ -9358,28 +9425,13 @@
     $("#merge-person-close").addEventListener("click", closeDirectMergeModal);
     $("#merge-person-cancel").addEventListener("click", closeDirectMergeModal);
     $("#merge-target-search").addEventListener("input", renderDirectMergeTargets);
-    $("#merge-person-form").addEventListener("submit", async (e) => {
+    $("#merge-person-form").addEventListener("submit", (e) => {
       e.preventDefault();
       const dm = state.people.directMerge;
       if (!dm.source || !dm.targetId) return;
       const newName = ($("#merge-result-name").value || "").trim() || null;
-      await withBusy($("#merge-person-submit"), async () => {
-        try {
-          const res = await apiJson("/api/persons/merge", {
-            method: "POST",
-            body: JSON.stringify({
-              target_id: dm.targetId,
-              source_ids: [dm.source.id],
-              new_name: newName,
-            }),
-          });
-          closeDirectMergeModal();
-          showToast(`Osoby sloučeny do „${res.target_name}“`);
-          await Promise.all([loadPeople(), loadFacets(), loadStatus()]);
-        } catch (err) {
-          showToast(err.message, "err");
-        }
-      });
+      closeDirectMergeModal();
+      queueMerge(dm.targetId, [dm.source.id], newName);
     });
 
     // Rename modal (při shodě se jménem jiné osoby nabídne rovnou sloučení do jedné)
@@ -9387,32 +9439,22 @@
     $("#rename-close").addEventListener("click", closeRename);
     $("#rename-cancel").addEventListener("click", closeRename);
     $("#rename-person-input").addEventListener("input", updateRenameMergeHint);
-    $("#rename-form").addEventListener("submit", async (e) => {
+    $("#rename-form").addEventListener("submit", (e) => {
       e.preventDefault();
-      const pid = Number($("#rename-person-id").value);
+      const pid = resolvePersonId(Number($("#rename-person-id").value));
       const name = $("#rename-person-input").value.trim();
       if (!name) return;
       const existing = findExistingPersonByName(name, pid);
-      try {
-        if (existing) {
-          const res = await apiJson("/api/persons/merge", {
-            method: "POST",
-            body: JSON.stringify({ target_id: existing.id, source_ids: [pid] }),
-          });
-          closeRename();
-          showToast(`Sloučeno do existující osoby „${res.target_name}“`);
-        } else {
-          await apiJson(`/api/persons/${pid}`, {
-            method: "PATCH",
-            body: JSON.stringify({ name }),
-          });
-          closeRename();
-          showToast(`Osoba přejmenována na „${name}“`);
-        }
-        await Promise.all([loadPeople(), loadFacets(), loadStatus()]);
-      } catch (err) {
-        showToast(err.message, "err");
+      closeRename();
+      if (existing) {
+        queueMerge(existing.id, [pid]);
+        return;
       }
+      const rename = (p) => (p.id === pid ? { ...p, name, is_named: true } : p);
+      state.people.items = state.people.items.map(rename);
+      state.people.suggestions = (state.people.suggestions || []).map((p) => ({ ...p, target: rename(p.target), source: rename(p.source) }));
+      queuePeopleChange(`/api/persons/${pid}`, { method: "PATCH", body: JSON.stringify({ name }) }, "Přejmenování se nepovedlo",
+        () => showToast(`Osoba přejmenována na „${name}“`));
     });
 
     // Duplicity

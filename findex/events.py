@@ -12,6 +12,9 @@ Pravidla seskupování:
    se počítají jako jedna akce/trip, dokud se nevrátíte zpět do domovské země (nebo nenastane
    pauza delší než ``event_trip_max_gap_days``).
 
+Akce vzniká z vlastních záběrů: screenshoty a soubory z WhatsAppu, Instagramu apod. (``origin.py``) se
+nepočítají. Skupina hlavně z fotek bez foťáku, bez data pořízení i bez polohy (stažené) akcí také není.
+
 Přepočítává se po každé indexaci; ručně přejmenované akce si název nechají (pozná se podle toho,
 že sdílí většinu souborů).
 """
@@ -29,6 +32,7 @@ from findex.czech import fold
 from findex.db import FindexDB, utc_now_iso
 
 MIN_EVENT_MEDIA = 3
+NOT_EVENT_ORIGINS = ("screenshot", "chat", "social")
 
 _CZ_ALIASES = {"cz", "cesko", "ceska republika", "czechia", "czech republic"}
 
@@ -299,18 +303,27 @@ def rebuild_events(
 ) -> Dict[str, Any]:
     conn = db._get_conn()
     dismissed_media = {int(r[0]) for r in conn.execute("SELECT media_id FROM event_dismissed_media")}
+    old_of: Dict[int, int] = {int(r["media_id"]): int(r["event_id"]) for r in conn.execute("SELECT media_id, event_id FROM event_media")}
+    old_events = {int(r["id"]): r for r in conn.execute("SELECT * FROM events WHERE COALESCE(dismissed, 0) = 0")}
     raw = conn.execute(
         """
         SELECT m.id, m.taken_at, m.gps_lat, m.gps_lon, m.city, m.country, m.country_code, m.folder, m.media_type,
-               COALESCE(m.duration_sec, 0) AS dur, a.quality
+               COALESCE(m.duration_sec, 0) AS dur, a.quality, m.taken_at_source,
+               media_origin(m.filename, m.folder, m.camera_model, m.media_type) AS origin
         FROM media_files m LEFT JOIN media_analysis a ON a.media_id = m.id
         WHERE m.status = 'ok' AND m.taken_at IS NOT NULL AND m.taken_at != ''
         """
     ).fetchall()
+    # Akci, kterou uživatel přejmenoval nebo sloučil, chtěl: když stojí jen na přijatých souborech, zůstane
+    own_count = Counter(old_of.get(int(r["id"])) for r in raw if r["origin"] not in NOT_EVENT_ORIGINS)
+    wanted = {eid for eid, e in old_events.items() if e["custom_name"] or e["manual_merged"]}
+    foreign_ok = {eid for eid in wanted if own_count[eid] < MIN_EVENT_MEDIA}
     rows = []
     for r in raw:
         mid = int(r["id"])
         if mid in dismissed_media:
+            continue
+        if r["origin"] in NOT_EVENT_ORIGINS and old_of.get(mid) not in foreign_ok:
             continue
         t = _parse(r["taken_at"])
         if t is None:
@@ -327,6 +340,8 @@ def rebuild_events(
             "type": r["media_type"],
             "dur": float(r["dur"] or 0),
             "quality": r["quality"],
+            "unsure": r["origin"] == "other" and r["taken_at_source"] == "mtime" and r["media_type"] == "photo"
+            and r["gps_lat"] is None and not r["city"],
         })
     rows.sort(key=lambda r: (r["t"], r["id"]))
     clusters = [
@@ -341,10 +356,8 @@ def rebuild_events(
             trip_max_gap_days=trip_max_gap_days,
         )
         if len(c) >= MIN_EVENT_MEDIA
+        and (2 * sum(r["unsure"] for r in c) <= len(c) or any(old_of.get(r["id"]) in wanted for r in c))
     ]
-
-    old_of: Dict[int, int] = {int(r["media_id"]): int(r["event_id"]) for r in conn.execute("SELECT media_id, event_id FROM event_media")}
-    old_events = {int(r["id"]): r for r in conn.execute("SELECT * FROM events WHERE COALESCE(dismissed, 0) = 0")}
 
     # Ručně sloučené akce si svoje spojení uchovají i po budoucí indexaci / přepočtu
     locked_eids = {eid for eid, r in old_events.items() if "manual_merged" in r.keys() and r["manual_merged"]}
