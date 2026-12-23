@@ -17,6 +17,7 @@ Zásady:
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import json
@@ -25,10 +26,13 @@ import os
 import queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -59,6 +63,7 @@ STAGE_LABELS = {
     "locating": "Doplňuji polohy z telefonu…",
     "disk_scan": "Procházím cílový disk (kvůli duplicitám)…",
     "copying": "Kopíruji z telefonu…",
+    "reconnecting": "Telefon se odpojil. Čekám, až se zase připojí…",
     "verifying": "Kontroluji duplicity na disku…",
     "indexing": "Spouštím indexaci nových souborů…",
     "done": "Hotovo",
@@ -478,29 +483,52 @@ class MtpBackend:
         self.storage = storage
         self.helper = helper or PsHelper()
         self.stall_timeout = 60.0
+        # iPhone při přenosu převádí formáty, takže velikost neodpovídá; jinde menší soubor = nedokončený
+        self.exact_size = not re.search(r"iphone|ipad|apple", device_name, re.I)
+        self.incomplete: List[Dict[str, Any]] = []  # složky, které telefon nevydal celé
 
-    def scan(self, stop: threading.Event, progress: Callable[[int, int], None]) -> List[PhoneFile]:
+    def scan(self, stop: threading.Event, progress: Callable[[int, int], None],
+             known: Optional[Dict[str, Tuple[int, float]]] = None, only: Optional[List[str]] = None) -> List[PhoneFile]:
+        """``known``: soubory, u kterých se velikost a datum nečtou znovu. ``only``: projít jen tyto složky."""
         out: List[PhoneFile] = []
+        known = known or {}
+        self.incomplete = []
 
         def on_msg(msg: Dict[str, Any]) -> None:
             if stop.is_set():
                 raise ImportStopped()
+            if msg.get("bad") is not None and not skip_phone_dir(str(msg["bad"])):
+                self.incomplete.append({"folder": str(msg["bad"]), "got": int(msg.get("got") or 0),
+                                        "expect": int(msg.get("expect") or 0)})
             for f in _as_list(msg.get("f")):
                 rel = str(f.get("p") or "")
                 if not rel or skip_phone_dir(rel.rsplit("/", 1)[0] if "/" in rel else ""):
                     continue
                 if media_kind(rel) is None or rel.rsplit("/", 1)[-1].startswith("."):
                     continue
+                if f.get("k") and rel in known:
+                    out.append(PhoneFile(key=str(f.get("i")), rel_path=rel, size=known[rel][0], mtime=known[rel][1]))
+                    continue
                 out.append(PhoneFile(key=str(f.get("i")), rel_path=rel, size=int(f.get("s") if f.get("s") is not None else -1),
                                      mtime=float(f.get("t") or 0)))
             progress(int(msg.get("dirs") or 0), len(out))
 
-        self.helper.request(
-            {"cmd": "scan", "device": self.device_path, "device_name": self.device_name, "storage": self.storage,
-             "exts": sorted(SUPPORTED_EXTENSIONS)},
-            on_message=on_msg,
-            timeout=180.0,
-        )
+        cmd: Dict[str, Any] = {"cmd": "scan", "device": self.device_path, "device_name": self.device_name,
+                               "storage": self.storage, "exts": sorted(SUPPORTED_EXTENSIONS)}
+        if only is not None:
+            cmd["only"] = sorted(set(only))
+        list_file: Optional[Path] = None
+        try:
+            if known:  # seznam jde souborem: starý PowerShell nepřečte JSON větší než 2 MB
+                fd, tmp_name = tempfile.mkstemp(prefix="findex-telefon-", suffix=".txt")
+                list_file = Path(tmp_name)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fo:
+                    fo.write("\n".join(known))
+                cmd["known_file"] = str(list_file)
+            self.helper.request(cmd, on_message=on_msg, timeout=600.0)
+        finally:
+            if list_file is not None:
+                _unlink_quiet(list_file)
         return out
 
     def fetch(self, f: PhoneFile, staging: Path, stop: threading.Event, on_bytes: Callable[[int], None]) -> Path:
@@ -525,7 +553,8 @@ class MtpBackend:
                 if sz != last_size:
                     last_size, last_change = sz, now
                     on_bytes(max(0, sz))
-                complete = (f.size >= 0 and sz == f.size) or (now - last_change >= 2.0 and sz > 0)
+                partial = self.exact_size and 0 <= sz < f.size  # telefon se zasekl uprostřed souboru
+                complete = (f.size >= 0 and sz == f.size) or (now - last_change >= 2.0 and sz > 0 and not partial)
                 if complete:
                     # Windows: soubor, který kopírování ještě drží otevřený, nejde přejmenovat
                     done_path = p.with_name(p.name + ".done")
@@ -544,6 +573,36 @@ class MtpBackend:
 
     def close(self) -> None:
         self.helper.close()
+
+
+@contextlib.contextmanager
+def keep_awake() -> Any:
+    """Windows: počítač během čtení z telefonu neusne (uspání telefon odpojí). Displej zhasnout může."""
+    k32 = None
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            k32.SetThreadExecutionState(0x80000000 | 0x00000001)  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Uspání nejde potlačit: %s", exc)
+            k32 = None
+    try:
+        yield
+    finally:
+        if k32 is not None:
+            k32.SetThreadExecutionState(0x80000000)
+
+
+def group_folders(paths: Iterable[str]) -> List[Dict[str, Any]]:
+    """Soubory → nejhlubší společné složky pod kořenem disku (``E:\\Zaloha\\Telefon`` · 3 210 souborů)."""
+    groups: Dict[Tuple[str, ...], List[str]] = {}
+    for p in paths:
+        parent = Path(p).parent
+        groups.setdefault(tuple(os.path.normcase(x) for x in parent.parts[:2]), []).append(str(parent))
+    out = [{"folder": os.path.commonpath(v), "files": len(v)} for v in groups.values()]
+    return sorted(out, key=lambda g: -g["files"])
 
 
 def _path_inside(child: Path, parent: Path) -> bool:
@@ -936,6 +995,10 @@ def target_rel_dir(f: PhoneFile, layout: str) -> str:
     return f"{y}/{y}-{m}"
 
 
+def file_month(f: PhoneFile) -> str:
+    return target_rel_dir(f, "date").rsplit("/", 1)[-1]
+
+
 def _unique_target(dir_path: Path, name: str, taken: set) -> Path:
     stem, ext = os.path.splitext(name)
     cand = dir_path / name
@@ -962,7 +1025,14 @@ class PhoneImportJob:
         thumbs_dir: Optional[Path] = None,
         temp_dir: Optional[Path] = None,
         on_locations: Optional[Callable[[], None]] = None,
+        visibility: Optional[Callable[[List[str]], Dict[str, Tuple[str, Optional[int]]]]] = None,
     ) -> None:
+        # cesty na disku → ("ok" | "unindexed" | "outside", id zdroje): je soubor ve Findexu opravdu vidět?
+        self.visibility = visibility
+        self._spec: Dict[str, Any] = {}
+        self._hits: Dict[str, str] = {}  # soubor v telefonu → kde na disku už je
+        self.reconnect_wait = 15.0
+        self.reconnect_limit = 12 * 3600.0
         self.thumbs_dir = thumbs_dir
         self.temp_dir = temp_dir
         self.on_locations = on_locations
@@ -999,6 +1069,7 @@ class PhoneImportJob:
             "index_started": False, "index_source_id": None, "speed_bps": 0, "eta_sec": None,
             "free_bytes": None, "started_at": None, "finished_at": None, "resume": None,
             "loc_offer": None, "loc": None, "loc_result": None,
+            "incomplete": [], "hidden": None, "reconnects": 0,
         }
 
     def _set(self, **kw: Any) -> None:
@@ -1045,6 +1116,8 @@ class PhoneImportJob:
             name = str(spec.get("device_name") or spec.get("name") or spec.get("path") or "Telefon")
             storage = str(spec.get("storage_name") or spec.get("storage") or "")
             self._device = {"name": name, "storage": storage, "kind": spec.get("kind")}
+            self._spec = dict(spec)
+            self._hits = {}
             self._set(stage="connecting", running=True, device=name, storage=storage, started_at=time.time())
             self._thread = threading.Thread(target=self._run_scan, args=(spec,), daemon=True, name="findex-phone-scan")
             self._thread.start()
@@ -1057,11 +1130,15 @@ class PhoneImportJob:
         try:
             self._backend = self._open_backend(spec)
             self._set(stage="scanning")
-            files = self._backend.scan(self._stop, lambda d, n: self._set(dirs=d, found=n))
+            with keep_awake():
+                files = self._scan_backend(self._backend, lambda d, n: self._set(dirs=d, found=n))
             # Originály z fotoaparátu první: když je stejná fotka i ve WhatsAppu, zůstane ta z DCIM
             files.sort(key=lambda f: (copy_priority(f.rel_path), f.rel_path.lower()))
             self._files = files
+            known = self._known_map()
+            self._hits = {f.rel_path: w for f in files if (w := self._is_known(f, known))}
             self._set(stage="ready", running=False, found=len(files), summary=self._summary(files),
+                      incomplete=list(getattr(self._backend, "incomplete", [])), hidden=self._hidden_info(self._hits.values()),
                       folders=self._folder_summary(files), resume=self._resume_info(files),
                       loc_offer=self._location_offer(files))
         except ImportStopped:
@@ -1072,13 +1149,41 @@ class PhoneImportJob:
             self._close_backend()
             self._set(stage="error", running=False, error=str(exc))
 
+    def _scan_backend(self, backend: Any, progress: Callable[[int, int], None], only: Optional[List[str]] = None) -> List[PhoneFile]:
+        if backend.kind != "mtp":
+            return backend.scan(self._stop, progress)
+        # Fotky s datem v názvu, které už na disku jsou: v telefonu se pod stejným jménem nezmění
+        known = {}
+        for rel, hit in self._known_map().items():
+            name = rel.rsplit("/", 1)[-1]
+            if hit[0] >= 0 and _LOOSE_DATE.search(Path(name).stem) and self._is_known(PhoneFile("", rel, hit[0], hit[1]), {rel: hit}):
+                known[rel] = (hit[0], hit[1])
+        return backend.scan(self._stop, progress, known=known, only=only)
+
+    def _hidden_info(self, paths: Iterable[str]) -> Optional[Dict[str, Any]]:
+        """Soubory z telefonu, které na disku jsou, ale Findex je neukazuje (mimo jeho složky / nezaindexované)."""
+        if self.visibility is None:
+            return None
+        try:
+            vis = self.visibility(sorted(set(paths)))
+        except Exception as exc:  # noqa: BLE001 — jen informace navíc
+            logger.warning("Kontrola, co je ve Findexu vidět, selhala: %s", exc)
+            return None
+        outside = [p for p, (state, _sid) in vis.items() if state == "outside"]
+        waiting = Counter(sid for state, sid in vis.values() if state == "unindexed")
+        if not outside and not waiting:
+            return None
+        return {"outside": len(outside), "folders": group_folders(outside)[:20], "unindexed": sum(waiting.values()),
+                "source_ids": sorted(int(s) for s in waiting if s is not None)}
+
     def _known_map(self) -> Dict[str, Tuple[int, float, str]]:
         """Soubory z tohoto telefonu, které už někdy dorazily (cesta v telefonu → velikost, čas, kde jsou)."""
         conn = self.db._get_conn()
         out: Dict[str, Tuple[int, float, str]] = {}
         for r in conn.execute(
-            "SELECT phone_path, size, mtime, COALESCE(dest_path, dup_of) AS where_ FROM phone_import_files "
-            "WHERE device_key=? AND status IN ('copied','duplicate','known') ORDER BY id",
+            "SELECT phone_path, size, mtime, CASE WHEN status='deleted' THEN dup_of ELSE COALESCE(dest_path, dup_of) END "
+            "AS where_ FROM phone_import_files "
+            "WHERE device_key=? AND status IN ('copied','duplicate','known','deleted') ORDER BY id",
             (self._device_key(),),
         ):
             if r["where_"]:
@@ -1090,16 +1195,19 @@ class PhoneImportJob:
         if not hit:
             return None
         size, mtime, where = hit
-        if f.size < 0 or size != f.size:
+        sizes = {s for s in (f.size, size) if s >= 0}  # telefon velikost někdy nehlásí
+        if len(sizes) > 1:
             return None
-        if f.mtime and mtime and abs(f.mtime - mtime) > 2:
-            return None
+        if f.mtime and mtime:
+            # Windows hlásí čas z telefonu podle právě platného pásma: po změně času se posune o celé hodiny
+            diff = abs(f.mtime - mtime)
+            if diff > 14 * 3600 + 2 or min(diff % 3600, 3600 - diff % 3600) > 2:
+                return None
         try:
-            if Path(where).is_file() and Path(where).stat().st_size == f.size:
-                return where
+            st = os.stat(where)
         except OSError:
             return None
-        return None
+        return where if stat.S_ISREG(st.st_mode) and (not sizes or st.st_size in sizes) else None
 
     def _resume_info(self, files: List[PhoneFile]) -> Optional[Dict[str, Any]]:
         """Nedokončený poslední import z tohoto telefonu → co zbývá a s jakým nastavením pokračovat."""
@@ -1117,8 +1225,7 @@ class PhoneImportJob:
         except (ValueError, IndexError, KeyError):
             folders = None
         chosen = [f for f in files if folders is None or f.folder in set(folders)]
-        known = self._known_map()
-        remaining = [f for f in chosen if not self._is_known(f, known)]
+        remaining = [f for f in chosen if f.rel_path not in self._hits]
         if not remaining:
             return None
         return {
@@ -1132,22 +1239,26 @@ class PhoneImportJob:
     def _summary(self, files: List[PhoneFile]) -> Dict[str, Any]:
         photos = sum(1 for f in files if media_kind(f.name) == "photo")
         size = sum(max(0, f.size) for f in files)
-        known = self._known_map()
-        n_known = sum(1 for f in files if self._is_known(f, known))
+        n_known = sum(1 for f in files if f.rel_path in self._hits)
+        months: Dict[str, Dict[str, Any]] = {}
+        for f in files:
+            m = months.setdefault(file_month(f), {"files": 0, "known": 0})
+            m["files"] += 1
+            m["known"] += int(f.rel_path in self._hits)
         return {
             "files": len(files), "photos": photos, "videos": len(files) - photos,
             "bytes": size, "size_human": format_bytes_human(size), "known": n_known,
+            "months": [{"month": k, **months[k]} for k in sorted(months, reverse=True)],
         }
 
     def _folder_summary(self, files: List[PhoneFile]) -> List[Dict[str, Any]]:
-        known = self._known_map()
         groups: Dict[str, Dict[str, Any]] = {}
         for f in files:
             g = groups.setdefault(f.folder, {"folder": f.folder, "files": 0, "photos": 0, "videos": 0, "bytes": 0, "known": 0})
             g["files"] += 1
             g["photos" if media_kind(f.name) == "photo" else "videos"] += 1
             g["bytes"] += max(0, f.size)
-            if self._is_known(f, known):
+            if f.rel_path in self._hits:
                 g["known"] += 1
         out = sorted(groups.values(), key=lambda g: (-g["files"], g["folder"].lower()))
         for g in out:
@@ -1238,8 +1349,6 @@ class PhoneImportJob:
         return self.status()
 
     def _run_locations(self, videos: bool) -> None:
-        import tempfile
-
         from findex import phone_geo
 
         res: Dict[str, Any] = {"filled": 0, "error": None}
@@ -1294,12 +1403,13 @@ class PhoneImportJob:
     # --- vlastní import ---
 
     def _record(self, import_id: int, f: PhoneFile, status: str, dest: Optional[Path] = None,
-                dup_of: Optional[Path] = None, error: Optional[str] = None) -> int:
+                dup_of: Optional[Path] = None, error: Optional[str] = None, size: Optional[int] = None) -> int:
         with self.db.transaction() as conn:
+            # Velikost, kterou telefon nehlásil, je po přenosu známá — příště se soubor pozná
             cur = conn.execute(
                 "INSERT INTO phone_import_files(import_id, device_key, phone_path, size, mtime, dest_path, status, dup_of, error) "
                 "VALUES (?,?,?,?,?,?,?,?,?)",
-                (import_id, self._device_key(), f.rel_path, int(f.size), float(f.mtime),
+                (import_id, self._device_key(), f.rel_path, int(f.size if f.size >= 0 or size is None else size), float(f.mtime),
                  str(dest) if dest else None, status, str(dup_of) if dup_of else None, error),
             )
             return int(cur.lastrowid)
@@ -1326,36 +1436,53 @@ class PhoneImportJob:
         status, message = "done", ""
         new_files: List[Tuple[int, Path, PhoneFile]] = []
         hc = HashCache()
+        index: Optional[DiskIndex] = None
+        wheres: List[str] = []  # všechny soubory z telefonu, které na disku jsou
+        awake = keep_awake()
+        awake.__enter__()
         try:
-            # 1) Rejstřík celého cílového disku (kvůli duplicitám)
-            root = Path(scan_root) if scan_root else disk_scan_root(dest)
-            self._set(disk_root=str(root))
-            index = DiskIndex()
-            skip = [dest / STAGING_DIR_NAME] + (self.skip_paths() if self.skip_paths else [])
-            index.scan(root, skip=skip, stop=self._stop, progress=lambda d, n: self._set(disk_files=n))
-            self._set(disk_files=index.files)
-
-            # 2) Kopírování
-            self._set(stage="copying")
+            # 1) Co už dřív dorazilo, se jen zapíše (najednou) a nic se kvůli tomu nečte
             known = self._known_map()
-            taken: set = set()
-            t0 = time.monotonic()
-            bytes_base = 0
-            consecutive_errors = 0
-            for i, f in enumerate(files):
-                if self._stop.is_set():
-                    raise ImportStopped()
-                self._set(current=f.rel_path, done=i)
+            todo: Any = deque()
+            rows = []
+            for f in files:
                 where = self._is_known(f, known)
                 if where and not skip_dup and not _path_inside(Path(where), dest):
                     where = None  # bez přeskakování duplicit se nepřeskočí kopie v jiné složce — jen v této
                 if where:
-                    self._record(import_id, f, "known", dup_of=Path(where))
-                    with self._lock:
-                        self._state["skipped_known"] += 1
-                    bytes_base += max(0, f.size)
-                    self._set(bytes_done=bytes_base)
-                    continue
+                    wheres.append(where)
+                    rows.append((import_id, self._device_key(), f.rel_path, int(f.size), float(f.mtime), "known", where))
+                else:
+                    todo.append((f, 0))
+            if rows:
+                with self.db.transaction() as conn:
+                    conn.executemany(
+                        "INSERT INTO phone_import_files(import_id, device_key, phone_path, size, mtime, status, dup_of) "
+                        "VALUES (?,?,?,?,?,?,?)", rows)
+            finished = len(rows)
+            self._set(skipped_known=len(rows), done=finished, bytes_total=sum(max(0, f.size) for f, _ in todo))
+
+            # 2) Rejstřík celého cílového disku (kvůli duplicitám) — jen když je co kopírovat
+            root = Path(scan_root) if scan_root else disk_scan_root(dest)
+            self._set(disk_root=str(root))
+            if todo and skip_dup:
+                index = DiskIndex()
+                skip = [dest / STAGING_DIR_NAME] + (self.skip_paths() if self.skip_paths else [])
+                index.scan(root, skip=skip, stop=self._stop, progress=lambda d, n: self._set(disk_files=n))
+                self._set(disk_files=index.files)
+
+            # 3) Kopírování
+            self._set(stage="copying")
+            taken: set = set()
+            t0 = time.monotonic()
+            bytes_base = 0
+            consecutive_errors = 0
+            progressed = True  # přenesl se od posledního připojení aspoň jeden soubor?
+            while todo:
+                if self._stop.is_set():
+                    raise ImportStopped()
+                f, tries = todo.popleft()
+                self._set(current=f.rel_path, done=finished)
                 need = max(0, f.size) + MIN_FREE_BYTES
                 try:
                     free = shutil.disk_usage(dest).free
@@ -1378,26 +1505,51 @@ class PhoneImportJob:
                 try:
                     staged = self._backend.fetch(f, staging, self._stop, on_bytes)
                     consecutive_errors = 0
+                    progressed = True
                 except ImportStopped:
                     raise
                 except Exception as exc:  # noqa: BLE001
                     consecutive_errors += 1
-                    self._record(import_id, f, "error", error=str(exc)[:300])
-                    self._add_error(f"{f.rel_path}: {exc}")
-                    bytes_base += max(0, f.size)
-                    if consecutive_errors >= 3 and self._backend is not None and self._backend.kind == "mtp":
-                        raise PhoneImportError(
-                            "Telefon přestal odpovídat (3 soubory po sobě se nezkopírovaly). Zkontrolujte kabel, "
-                            "odemkněte telefon a spusťte import znovu — co už je zkopírované, se přeskočí."
-                        ) from exc
+                    if tries == 0:
+                        todo.append((f, 1))  # zkusí se ještě jednou, až budou hotové ostatní
+                    else:
+                        self._record(import_id, f, "error", error=str(exc)[:300])
+                        self._add_error(f"{f.rel_path}: {exc}")
+                        finished += 1
+                        bytes_base += max(0, f.size)
+                    if self._backend is not None and self._backend.kind == "mtp":
+                        dead = self._backend.helper.proc.poll() is not None
+                        if progressed and (dead or consecutive_errors >= 3):
+                            # Odpojený kabel, zamčený telefon, uspaný počítač: počkat a navázat
+                            t_wait = time.monotonic()
+                            fresh = self._reconnect([x for x, _ in todo])
+                            t0 += time.monotonic() - t_wait
+                            kept: Any = deque()
+                            for x, n in todo:
+                                if x.rel_path in fresh:
+                                    kept.append((fresh[x.rel_path], n))
+                                else:
+                                    msg = "telefon ho po novém připojení už nenabízí"
+                                    self._record(import_id, x, "error", error=msg)
+                                    self._add_error(f"{x.rel_path}: {msg}")
+                                    finished += 1
+                                    bytes_base += max(0, x.size)
+                            todo = kept
+                            consecutive_errors, progressed = 0, False
+                        elif dead or consecutive_errors >= 10:
+                            raise PhoneImportError(
+                                "Telefon přestal odpovídat (soubory se po sobě nedaří zkopírovat). Zkontrolujte kabel, "
+                                "odemkněte telefon a spusťte import znovu — co už je zkopírované, se přeskočí."
+                            ) from exc
                     continue
+                finished += 1
                 size = staged.stat().st_size
                 bytes_base += max(0, f.size if f.size >= 0 else size)
                 self._set(bytes_done=bytes_base)
 
                 # Shoduje se obsahem s něčím, co už na disku je?
                 dup: Optional[Path] = None
-                if skip_dup:
+                if index is not None:
                     for cand in index.candidates(size):
                         if hc.same_content(staged, cand, self._stop):
                             dup = cand
@@ -1405,7 +1557,8 @@ class PhoneImportJob:
                 if dup is not None:
                     hc.forget(staged)
                     _unlink_quiet(staged)
-                    self._record(import_id, f, "duplicate", dup_of=dup)
+                    self._record(import_id, f, "duplicate", dup_of=dup, size=size)
+                    wheres.append(str(dup))
                     with self._lock:
                         self._state["skipped_duplicates"] += 1
                     continue
@@ -1425,9 +1578,10 @@ class PhoneImportJob:
                     except OSError:
                         pass
                 taken.add(os.path.normcase(str(target)))
-                row_id = self._record(import_id, f, "copied", dest=target)
+                row_id = self._record(import_id, f, "copied", dest=target, size=size)
                 new_files.append((row_id, target, f))
-                index.add(target, size)
+                if index is not None:
+                    index.add(target, size)
                 with self._lock:
                     self._state["copied"] += 1
             self._set(done=len(files), current=None)
@@ -1437,6 +1591,7 @@ class PhoneImportJob:
             logger.warning("Import z telefonu selhal: %s", exc)
             status, message = "error", str(exc)
         finally:
+            awake.__exit__(None, None, None)
             # Telefon už není potřeba — spojení zavřít a oznámit, že jde odpojit
             self._close_backend()
             _wait_and_clear(staging, seconds=3.0)
@@ -1452,7 +1607,7 @@ class PhoneImportJob:
         if new_files and status != "stopped":
             self._set(stage="verifying")
             try:
-                dups = self._post_check(new_files, hc)
+                dups = self._post_check(new_files, hc, index)
             except ImportStopped:
                 pass
             except Exception as exc:  # noqa: BLE001
@@ -1472,6 +1627,14 @@ class PhoneImportJob:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Indexace po importu se nespustila: %s", exc)
                 self._add_error(f"Indexace se nespustila: {exc}")
+        # Co z telefonu na disku je, ale Findex to neukazuje (třeba z importu přerušeného v noci)
+        hidden = self._hidden_info(wheres)
+        if hidden and index_after and status != "stopped" and self.start_index is not None:
+            for sid in hidden["source_ids"]:
+                if sid != source_id:
+                    started = self.start_index(int(sid))
+                    self._set(index_started=bool(started) or self._state["index_started"], index_source_id=int(sid))
+        self._set(hidden=hidden, incomplete=self._state["incomplete"])
 
         with self._lock:
             st = self._state
@@ -1488,13 +1651,99 @@ class PhoneImportJob:
             finished_at=time.time(), stop_message=message if status == "stopped" else None,
         )
 
-    def _post_check(self, new_files: List[Tuple[int, Path, PhoneFile]], hc: HashCache) -> int:
+    def _reconnect(self, left: List[PhoneFile]) -> Dict[str, PhoneFile]:
+        """Čeká na znovu připojený telefon a vrátí zbylé soubory s novými odkazy (cesta v telefonu → soubor)."""
+        self._close_backend()
+        deadline = time.monotonic() + self.reconnect_limit
+        self._set(stage="reconnecting", current=None, eta_sec=None)
+        want = {f.rel_path for f in left}
+        error = ""
+        while time.monotonic() < deadline:
+            if self._stop.wait(self.reconnect_wait):
+                raise ImportStopped()
+            backend = None
+            try:
+                backend = self._open_backend(self._spec)
+                found = self._scan_backend(backend, lambda d, n: None, only=[f.folder for f in left])
+                fresh = {f.rel_path: f for f in found if f.rel_path in want}
+                if fresh or not want:
+                    self._backend = backend
+                    self._set(stage="copying", reconnects=self._state["reconnects"] + 1)
+                    return fresh
+            except ImportStopped:
+                if backend is not None:
+                    backend.close()
+                raise
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
+                logger.info("Telefon zatím není připojený: %s", exc)
+            if backend is not None:
+                backend.close()
+        raise PhoneImportError(
+            "Telefon se odpojil a znovu se nepřipojil. Připojte ho a spusťte import znovu — co už je zkopírované, "
+            f"se přeskočí. {error}".strip()
+        )
+
+    def find_file(self, query: str, limit: int = 8) -> Dict[str, Any]:
+        """„Kde je moje fotka?“: co se s ní stalo při importu — v telefonu, v historii importů, na disku, ve Findexu."""
+        q = re.split(r"[\\/]", query.strip())[-1].lower()
+        if len(q) < 4:
+            raise PhoneImportError("Zadejte aspoň 4 znaky z názvu souboru.")
+        scanned = [f for f in self._files if q in f.name.lower()] if self._files else []
+        items: Dict[Tuple[str, str], Dict[str, Any]] = {
+            (self._device_key(), f.rel_path): {"phone_path": f.rel_path, "in_phone": True} for f in scanned[:limit]}
+        esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        conn = self.db._get_conn()
+        for r in conn.execute(
+            "SELECT p.*, i.started_at, i.device FROM phone_import_files p JOIN phone_imports i ON i.id = p.import_id "
+            "WHERE p.phone_path LIKE ? ESCAPE '\\' ORDER BY p.id DESC LIMIT 400", (f"%{esc}%",)
+        ):
+            key = (str(r["device_key"]), str(r["phone_path"]))
+            if key not in items and len(items) >= limit:
+                continue
+            it = items.setdefault(key, {"phone_path": key[1], "in_phone": None})
+            if "status" in it:
+                continue  # platí poslední záznam
+            where = r["dup_of"] if r["status"] == "deleted" else (r["dest_path"] or r["dup_of"])
+            it.update(status=str(r["status"]), device=str(r["device"]), when=r["started_at"], error=r["error"],
+                      where=where, on_disk=bool(where) and Path(where).is_file())
+        for it in items.values():
+            it["findex"] = None
+            if it.get("on_disk") and self.visibility is not None:
+                it["findex"] = self.visibility([it["where"]])[it["where"]][0]
+            it["verdict"] = self._verdict(it)
+        archive = [str(r["rel_path"]) for r in conn.execute(
+            "SELECT rel_path FROM media_files WHERE filename LIKE ? ESCAPE '\\' AND status='ok' LIMIT ?", (f"%{esc}%", limit))]
+        if not items:
+            note = ("Telefon takový soubor při posledním načtení nenabídl." if self._files else
+                    "V historii importů není. Připojte telefon, nechte načíst fotky a zkuste to znovu.")
+        else:
+            note = ""
+        return {"query": query.strip(), "items": list(items.values()), "archive": archive, "note": note}
+
+    @staticmethod
+    def _verdict(it: Dict[str, Any]) -> str:
+        st = it.get("status")
+        if st is None:
+            return "V telefonu je a ještě se nekopírovala. Zkopíruje se při importu."
+        if st == "error":
+            return f"Nepodařilo se zkopírovat: {it.get('error') or 'neznámá chyba'}. Při dalším importu se zkusí znovu."
+        if not it.get("on_disk"):
+            return "Dřív se zkopírovala, ale na disku teď není (přesunutá, smazaná nebo odpojený disk)."
+        if it.get("findex") == "outside":
+            return "Na disku už je, ale ve složce, kterou Findex neprochází. Proto ji nevidíte."
+        if it.get("findex") == "unindexed":
+            return "Na disku je, jen ještě není zaindexovaná. Spusťte indexaci."
+        return "Je na disku i ve Findexu." if it.get("findex") == "ok" else "Je na disku."
+
+    def _post_check(self, new_files: List[Tuple[int, Path, PhoneFile]], hc: HashCache, index: Optional[DiskIndex] = None) -> int:
         """Porovná nové soubory s celým diskem (už bez telefonu). Shody jen zapíše jako nabídku."""
         root = Path(self._state.get("disk_root") or "")
-        index = DiskIndex()
         new_set = {os.path.normcase(str(p)) for _, p, _ in new_files}
         skip = self.skip_paths() if self.skip_paths else []
-        index.scan(root, skip=skip, stop=self._stop)
+        if index is None:  # po importu s přeskakováním duplicit se použije rejstřík, který už je hotový
+            index = DiskIndex()
+            index.scan(root, skip=skip, stop=self._stop)
         found = 0
         ordered = sorted(new_files, key=lambda t: t[0])
         earlier_new: set = set()

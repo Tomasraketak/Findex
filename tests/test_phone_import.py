@@ -402,3 +402,100 @@ def test_resume_after_crash_and_disconnect(env):
         assert _wait(job2)["resume"] is None
     finally:
         job2.shutdown()
+
+
+def test_mtp_reconnects_reports_incomplete_folders_and_skips_known_reads(env, monkeypatch):
+    """Telefon se v noci odpojí: import počká, naváže a dokončí se. Neúplně přečtená složka se ohlásí."""
+    script = env["tmp"] / "fake_helper.py"
+    helper = textwrap.dedent(FAKE_HELPER)
+    # Druhé kopírování shodí pomocníka (jen jednou), telefon se pak „nenajde“ ještě při prvním novém pokusu
+    helper = helper.replace('    elif c == "copy":\n', '''    elif c == "copy":
+        log = open(os.environ["FAKE_LOG"], "a"); log.write("c"); log.close()
+        if os.path.getsize(os.environ["FAKE_LOG"]) == 2: sys.exit(1)
+''').replace('        batch = []\n', '''        n = os.environ["FAKE_LOG"] + ".scan"
+        with open(n, "a") as fo: fo.write("s")
+        if os.path.getsize(n) == 2:
+            send({"done": True, "error": "DEVICE_NOT_FOUND"}); continue
+        known = open(cmd["known_file"], encoding="utf-8").read().split("\\n") if cmd.get("known_file") else []
+        batch = []
+''').replace('                batch.append({"i"', '''                if rel in known:
+                    batch.append({"i": i, "p": rel, "k": 1}); continue
+                batch.append({"i"''').replace('        send({"dirs": 3,', '        send({"bad": "DCIM/Camera", "got": 2, "expect": 9})\n        send({"dirs": 3,')
+    script.write_text(helper, encoding="utf-8")
+    log = env["tmp"] / "log"
+    log.write_text("")
+    monkeypatch.setenv("FAKE_PHONE_DIR", str(env["phone"]))
+    monkeypatch.setenv("FAKE_LOG", str(log))
+    before = _snapshot(env["phone"])
+    job = pm.PhoneImportJob(env["db"], helper_factory=lambda: pm.PsHelper(cmd=[sys.executable, "-u", str(script)], start_timeout=20))
+    job.reconnect_wait = 0.05
+    spec = {"kind": "mtp", "device_path": "x", "device_name": "Redmi", "storage": "Interní úložiště"}
+    try:
+        job.scan(spec)
+        st = _wait(job)
+        assert st["incomplete"] == [{"folder": "DCIM/Camera", "got": 2, "expect": 9}]
+        job.start(str(env["dest"]), scan_root=str(env["disk"]))
+        st = _wait(job)
+        assert st["stage"] == "done" and st["reconnects"] == 1 and st["errors"] == 0, st
+        assert st["copied"] == 3 and st["skipped_duplicates"] == 2 and st["done"] == st["total"] == 5
+        # Podruhé: známé soubory s datem v názvu přijdou bez velikosti a doplní se z historie
+        job.scan(spec)
+        st = _wait(job)
+        assert st["summary"]["known"] == 5 and st["summary"]["bytes"] == sum(v[1] for k, v in before.items() if k.startswith(
+            ("DCIM/Camera/IMG", "DCIM/Camera/VID", "Pictures/")))
+        assert _snapshot(env["phone"]) == before
+    finally:
+        job.shutdown()
+
+
+def test_known_files_survive_time_shift_and_disk_is_not_scanned_again(env, monkeypatch):
+    job, phone, dest = env["job"], env["phone"], env["dest"]
+    spec = {"kind": "fs", "path": str(phone), "device_name": "Pixel"}
+    job.scan(spec)
+    _wait(job)
+    job.start(str(dest), scan_root=str(env["disk"]))
+    _wait(job)
+    for p in phone.rglob("*"):  # změna letního času: všechny časy o hodinu jinak
+        if p.is_file():
+            os.utime(p, (p.stat().st_mtime + 3600,) * 2)
+    job.scan(spec)
+    assert _wait(job)["summary"]["known"] == 5
+    monkeypatch.setattr(pm.DiskIndex, "scan", lambda *a, **k: pytest.fail("disk se nemá procházet"))
+    job.start(str(dest), scan_root=str(env["disk"]))
+    st = _wait(job)
+    assert st["stage"] == "done" and st["skipped_known"] == 5 and st["copied"] == 0
+    f = pm.PhoneFile("", "a.jpg", 10, 1000.0)
+    (env["tmp"] / "a.jpg").write_bytes(b"x" * 10)
+    where = str(env["tmp"] / "a.jpg")
+    assert job._is_known(f, {"a.jpg": (10, 1000.0 + 1800, where)}) is None  # půlhodina není změna pásma
+    assert job._is_known(pm.PhoneFile("", "a.jpg", -1, 1000.0), {"a.jpg": (10, 1000.0, where)}) == where
+    assert job._is_known(f, {"a.jpg": (11, 1000.0, where)}) is None
+
+
+def test_files_outside_findex_are_reported_and_findable(env):
+    db, phone, dest, disk = env["db"], env["phone"], env["dest"], env["disk"]
+    started = []
+
+    def visibility(paths):
+        return {p: ("outside", None) if "Stare" in p else ("unindexed", 3) for p in paths}
+
+    job = pm.PhoneImportJob(db, start_index=lambda s: started.append(s) or True, visibility=visibility)
+    try:
+        spec = {"kind": "fs", "path": str(phone), "device_name": "Pixel"}
+        job.scan(spec)
+        st = _wait(job)
+        assert {m["month"]: (m["files"], m["known"]) for m in st["summary"]["months"]} == {"2024-08": (4, 0), "2024-09": (1, 0)}
+        assert "ještě se nekopírovala" in job.find_file("shot.png")["items"][0]["verdict"]
+        job.start(str(dest), scan_root=str(disk))
+        st = _wait(job)
+        # shot.png byl přeskočen jako duplicita souboru ve složce, kterou Findex neprochází
+        assert st["hidden"]["outside"] == 1 and st["hidden"]["folders"] == [{"folder": str(disk / "Stare"), "files": 1}]
+        assert started == [3]
+        res = job.find_file("shot.png")
+        assert "Findex neprochází" in res["items"][0]["verdict"] and res["items"][0]["where"].endswith("existing.png")
+        assert "zaindexovaná" in job.find_file("DCIM/Camera/img_20240812_101010.JPG")["items"][0]["verdict"]
+        assert job.find_file("IMG_20190101_000000.jpg")["note"].startswith("Telefon takový soubor")
+        with pytest.raises(pm.PhoneImportError):
+            job.find_file("a")
+    finally:
+        job.shutdown()

@@ -77,6 +77,26 @@ function Invoke-Scan($cmd) {
     $exts = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($e in $cmd.exts) { [void]$exts.Add(([string]$e).ToLowerInvariant()) }
 
+    # Files that Findex already has: only their names are read (size and date need extra slow calls)
+    $known = New-Object 'System.Collections.Generic.HashSet[string]'
+    if ($cmd.known_file) {
+        foreach ($k in [System.IO.File]::ReadAllLines([string]$cmd.known_file, $utf8)) { [void]$known.Add($k) }
+    }
+    # Optional: walk only these folders (used when an interrupted import reconnects)
+    $only = $null
+    $walk = New-Object 'System.Collections.Generic.HashSet[string]'
+    if ($cmd.only -ne $null) {
+        $only = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($o in $cmd.only) {
+            [void]$only.Add([string]$o)
+            $part = ''
+            foreach ($seg in ([string]$o).Split('/')) {
+                if ($part) { $part = $part + '/' + $seg } else { $part = $seg }
+                [void]$walk.Add($part)
+            }
+        }
+    }
+
     $stack = New-Object System.Collections.Stack
     $stack.Push(@($root.GetFolder, ''))
     $batch = New-Object System.Collections.ArrayList
@@ -87,43 +107,74 @@ function Invoke-Scan($cmd) {
         $folder = $pair[0]
         $rel = [string]$pair[1]
         $dirs++
-        $list = $null
-        try { $list = $folder.Items() } catch { continue }
-        foreach ($it in $list) {
-            $name = [string](Get-Prop $it 'System.FileName')
-            if (-not $name) { $name = [string]$it.Name }
-            if (-not $name -or $name.StartsWith('.')) { continue }
-            if ($rel) { $childRel = $rel + '/' + $name } else { $childRel = $name }
-            if ($it.IsFolder) {
-                $low = $childRel.ToLowerInvariant()
-                if ($low -eq 'android/data' -or $low -eq 'android/obb') { continue }
-                try { $stack.Push(@($it.GetFolder, $childRel)) } catch { }
-                continue
-            }
-            $dot = $name.LastIndexOf('.')
-            if ($dot -lt 0) { continue }
-            if (-not $exts.Contains($name.Substring($dot).ToLowerInvariant())) { continue }
-            $size = [int64]-1
+        # A phone sometimes returns only a part of a big folder (or fails in the middle). Read the folder
+        # again until everything the phone reports was seen; what still fails is reported, never hidden.
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+        $raw = 0
+        $expect = 0
+        $bad = 0
+        for ($try = 0; $try -lt 3; $try++) {
+            if ($try -gt 0) { Start-Sleep -Milliseconds (700 * $try) }
+            $raw = 0
+            $bad = 0
+            $failed = $false
             try {
-                $sz = Get-Prop $it 'System.Size'
-                if ($sz -eq $null) { $sz = $it.Size }
-                if ($sz -ne $null) { $size = [int64]$sz }
-            } catch { $size = [int64]-1 }
-            $t = [int64]0
-            try {
-                $dt = Get-Prop $it 'System.DateModified'
-                if ($dt -eq $null) { $dt = $it.ModifyDate }
-                if ($dt -is [datetime]) { $t = ([DateTimeOffset]$dt.ToUniversalTime()).ToUnixTimeSeconds() }
-            } catch { $t = [int64]0 }
-            $id = [string]$script:nextId
-            $script:nextId++
-            $script:items[$id] = $it
-            [void]$batch.Add(@{ i = $id; p = $childRel; s = $size; t = $t })
-            $count++
-            if ($batch.Count -ge 200) {
-                Send @{ f = $batch; dirs = $dirs; n = $count }
-                $batch = New-Object System.Collections.ArrayList
-            }
+                foreach ($it in $folder.Items()) {
+                    $raw++
+                    try {
+                        $name = [string](Get-Prop $it 'System.FileName')
+                        if (-not $name) { $name = [string]$it.Name }
+                        if (-not $name) { $bad++; continue }
+                        if ($seen.Contains($name)) { continue }
+                        if ($name.StartsWith('.')) { [void]$seen.Add($name); continue }
+                        if ($rel) { $childRel = $rel + '/' + $name } else { $childRel = $name }
+                        if ($it.IsFolder) {
+                            $low = $childRel.ToLowerInvariant()
+                            if ($low -ne 'android/data' -and $low -ne 'android/obb' -and ($only -eq $null -or $walk.Contains($childRel))) {
+                                $stack.Push(@($it.GetFolder, $childRel))
+                            }
+                            [void]$seen.Add($name)
+                            continue
+                        }
+                        [void]$seen.Add($name)
+                        if ($only -ne $null -and -not $only.Contains($rel)) { continue }
+                        $dot = $name.LastIndexOf('.')
+                        if ($dot -lt 0) { continue }
+                        if (-not $exts.Contains($name.Substring($dot).ToLowerInvariant())) { continue }
+                        $id = [string]$script:nextId
+                        $script:nextId++
+                        $script:items[$id] = $it
+                        if ($known.Contains($childRel)) {
+                            [void]$batch.Add(@{ i = $id; p = $childRel; k = 1 })
+                        } else {
+                            $size = [int64]-1
+                            try {
+                                $sz = Get-Prop $it 'System.Size'
+                                if ($sz -eq $null) { $sz = $it.Size }
+                                if ($sz -ne $null) { $size = [int64]$sz }
+                            } catch { $size = [int64]-1 }
+                            $t = [int64]0
+                            try {
+                                $dt = Get-Prop $it 'System.DateModified'
+                                if ($dt -eq $null) { $dt = $it.ModifyDate }
+                                if ($dt -is [datetime]) { $t = ([DateTimeOffset]$dt.ToUniversalTime()).ToUnixTimeSeconds() }
+                            } catch { $t = [int64]0 }
+                            [void]$batch.Add(@{ i = $id; p = $childRel; s = $size; t = $t })
+                        }
+                        $count++
+                        if ($batch.Count -ge 200) {
+                            Send @{ f = $batch; dirs = $dirs; n = $count }
+                            $batch = New-Object System.Collections.ArrayList
+                        }
+                    } catch { $bad++ }
+                }
+            } catch { $failed = $true }
+            # Ask for the count only now: meanwhile the phone had time to list the whole folder
+            try { $expect = [Math]::Max($raw, [int]$folder.Items().Count) } catch { $failed = $true }
+            if (-not $failed -and $bad -eq 0 -and $raw -ge $expect) { break }
+        }
+        if ($failed -or $bad -gt 0 -or $raw -lt $expect) {
+            Send @{ bad = $rel; got = $seen.Count; expect = $expect; dirs = $dirs; n = $count }
         }
         if (($dirs % 25) -eq 0) { Send @{ dirs = $dirs; n = $count } }
     }

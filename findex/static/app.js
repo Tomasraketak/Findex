@@ -10640,6 +10640,63 @@
     $("#ph-folders-box").open = (st.folders || []).length <= 8;
     updatePhoneStartText();
     renderPhoneResume(st.resume);
+    const fmt = (n) => Number(n || 0).toLocaleString("cs-CZ");
+    $("#ph-months").innerHTML = (s.months || []).map((m) => `<tr><th scope="row">${escHtml(m.month)}</th><td>${fmt(m.files)}</td>
+      <td>${fmt(m.known)}</td><td>${fmt(m.files - m.known)}</td></tr>`).join("");
+    const bad = st.incomplete || [];
+    $("#ph-incomplete").classList.toggle("hidden", !bad.length);
+    $("#ph-incomplete").innerHTML = bad.length ? `<strong>Telefon nevydal všechny soubory</strong>
+      <ul>${bad.slice(0, 8).map((b) => `<li>${escHtml(b.folder || "(kořen úložiště)")}${b.expect > b.got ? `: načteno ${fmt(b.got)} z ${fmt(b.expect)} položek` : ""}</li>`).join("")}</ul>
+      <p>Odemkněte telefon, odpojte a znovu připojte kabel a nechte fotky načíst znovu.</p>` : "";
+    renderPhoneHidden($("#ph-hidden-ready"), st.hidden);
+  }
+
+  /** Soubory z telefonu, které na disku jsou, ale Findex je neukazuje: proč a jak to napravit. */
+  function renderPhoneHidden(box, h) {
+    const files = (n) => `${Number(n).toLocaleString("cs-CZ")} ${pluralWord(n, "soubor", "soubory", "souborů")}`;
+    box.classList.toggle("hidden", !h);
+    if (!h) { box.innerHTML = ""; return; }
+    box.innerHTML = `${h.outside ? `<strong>Na disku už jsou, ale Findex je nevidí: ${files(h.outside)}</strong>
+      <p>Znovu se nekopírují. Leží ve složkách, které Findex neprochází. Přidejte je a zaindexují se.</p>
+      <ul>${h.folders.map((g) => `<li><span class="geo-why-name">${escHtml(g.folder)}</span> <span>${files(g.files)}</span>
+        <button type="button" class="btn-link" data-add-source="${escHtml(g.folder)}" aria-label="Přidat do Findexu složku ${escHtml(g.folder)}">Přidat do Findexu</button></li>`).join("")}</ul>` : ""}
+      ${h.unindexed ? `<p>Na disku, ale zatím nezaindexováno: ${files(h.unindexed)}.
+        <button type="button" class="btn-link" data-index-sources="${escHtml(h.source_ids.join(","))}">Zaindexovat</button></p>` : ""}`;
+  }
+
+  async function onPhoneHiddenClick(e) {
+    const b = e.target.closest("button[data-add-source], button[data-index-sources]");
+    if (!b) return;
+    await withBusy(b, async () => {
+      try {
+        let ids = (b.dataset.indexSources || "").split(",").filter(Boolean).map(Number);
+        if (b.dataset.addSource) {
+          const r = await apiJson("/api/sources", { method: "POST", body: JSON.stringify({ root: b.dataset.addSource }) });
+          ids = [r.source.id];
+          b.replaceWith("přidáno");
+        }
+        await apiJson("/api/index/start", { method: "POST", body: JSON.stringify({ source_ids: ids }) });
+        showToast("Indexace běží — průběh uvidíte v horní liště.");
+        pollIndexStatus();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+  }
+
+  async function findPhoneFile(e) {
+    e.preventDefault();
+    const out = $("#ph-find-result");
+    await withBusy($("#ph-find-btn"), async () => {
+      try {
+        const r = await apiJson(`/api/import/find?name=${encodeURIComponent($("#ph-find-name").value.trim())}`);
+        out.innerHTML = `${r.note ? `<p>${escHtml(r.note)}</p>` : ""}
+          ${r.items.map((i) => `<div><b>${escHtml(i.phone_path)}</b><p>${escHtml(i.verdict)}</p>${i.where ? `<p class="muted-xs">Na disku: ${escHtml(i.where)}</p>` : ""}</div>`).join("")}
+          ${r.archive.length ? `<p class="muted-xs">Ve Findexu: ${r.archive.map(escHtml).join(", ")}</p>` : `<p class="muted-xs">Ve Findexu soubor s tímto názvem není.</p>`}`;
+      } catch (err) {
+        out.textContent = err.message;
+      }
+    });
   }
 
   /** „Doplnit jen polohy“: kolika fotkám archivu bez polohy odpovídá originál v telefonu, a výsledek posledního běhu. */
@@ -10755,6 +10812,7 @@
       $("#ph-fill").style.width = `${pct}%`;
       $("#ph-current").textContent = stage === "disk_scan"
         ? `${st.disk_root || ""} — zatím ${st.disk_files.toLocaleString("cs-CZ")} fotek a videí`
+        : stage === "reconnecting" ? "Připojte a odemkněte telefon (Přenos souborů). Import pak sám pokračuje."
         : `${st.done.toLocaleString("cs-CZ")} / ${st.total.toLocaleString("cs-CZ")}${st.current ? " · " + st.current : ""}`;
       $("#ph-stat-copied").textContent = st.copied.toLocaleString("cs-CZ");
       $("#ph-stat-dup").textContent = (st.skipped_duplicates + st.skipped_known).toLocaleString("cs-CZ");
@@ -10789,6 +10847,7 @@
     else if (st.index_source_id) idx = "Indexace nových souborů se spustí, jakmile doběhne ta, která právě běží.";
     else if (stage === "done" && st.copied && !$("#ph-index-after").checked) idx = "Indexace je vypnutá — spusťte ji tlačítkem Indexovat, až budete chtít.";
     $("#ph-index-line").textContent = idx;
+    renderPhoneHidden($("#ph-hidden-done"), st.running ? null : st.hidden);
     const errs = st.error_list || [];
     $("#ph-errors").classList.toggle("hidden", !errs.length);
     $("#ph-errors").innerHTML = errs.map((e) => `<li>${escHtml(e)}</li>`).join("");
@@ -10871,6 +10930,7 @@
     $("#ph-done-line").textContent = `${imp.device || "Telefon"} → ${imp.dest_root || ""}`;
     $("#ph-index-line").textContent = "";
     $("#ph-errors").classList.add("hidden");
+    renderPhoneHidden($("#ph-hidden-done"), null);
     phoneUi.dupsFor = null;
     loadPhoneDups(importId);
   }
@@ -10927,6 +10987,9 @@
   }
 
   function bindPhoneEvents() {
+    $("#ph-hidden-ready").addEventListener("click", onPhoneHiddenClick);
+    $("#ph-hidden-done").addEventListener("click", onPhoneHiddenClick);
+    $("#ph-find").addEventListener("submit", findPhoneFile);
     $("#ph-resume-btn").addEventListener("click", (e) => {
       if (applyPhoneResume()) startPhoneImport(e.currentTarget);
     });
