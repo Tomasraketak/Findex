@@ -26,6 +26,11 @@ def test_index_busts_cache_and_reports_build():
         assert r.status_code == 200
         assert "no-store" in r.headers["cache-control"]
         assert f"/static/app.js?v={ver}" in r.text and f"/static/styles.css?v={ver}" in r.text
+        assert f"/static/favicon.svg?v={ver}" in r.text and f"/favicon.ico?v={ver}" in r.text
+        svg = client.get(f"/static/favicon.svg?v={ver}")
+        assert svg.status_code == 200 and "svg" in svg.headers["content-type"] and "<svg" in svg.text
+        ico = client.get(f"/favicon.ico?v={ver}")
+        assert ico.status_code == 200 and ico.content[:4] == b"\x00\x00\x01\x00"
         js = client.get(f"/static/app.js?v={ver}")
         assert js.status_code == 200 and js.headers["cache-control"] == "no-cache"
         assert client.get("/api/status").json()["build"] == ver

@@ -984,10 +984,25 @@ def create_app(
         html = index_html.read_text(encoding="utf-8")
         html = html.replace('/static/styles.css"', f'/static/styles.css?v={ver}"')
         html = html.replace('/static/app.js"', f'/static/app.js?v={ver}"')
+        html = html.replace('/static/favicon.svg"', f'/static/favicon.svg?v={ver}"')
+        html = html.replace('"/favicon.ico"', f'"/favicon.ico?v={ver}"')
         return Response(
             content=html,
             media_type="text/html; charset=utf-8",
             headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def serve_favicon() -> FileResponse:
+        ico = STATIC_DIR / "favicon.ico"
+        if not ico.is_file():
+            ico = STATIC_DIR.parent.parent / "app_icon.ico"
+        if not ico.is_file():
+            raise HTTPException(status_code=404, detail="Favicon chybí.")
+        return FileResponse(
+            str(ico),
+            media_type="image/x-icon",
+            headers={"Cache-Control": "public, max-age=86400"},
         )
 
     @app.get("/api/ping", include_in_schema=False)
