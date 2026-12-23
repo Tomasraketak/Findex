@@ -221,6 +221,15 @@ class _FrameIndex:
     media: np.ndarray   # int64, -1 = vektor už nikomu nepatří
     ts: np.ndarray      # float64, nan = fotka
     frame: np.ndarray   # int64, -1 = fotka
+    _buf_media: np.ndarray
+    _buf_ts: np.ndarray
+    _buf_frame: np.ndarray
+    photo_count: int = 0
+    photo_max_id: int = 0
+    photo_emb_total: float = 0.0
+    vf_count: int = 0
+    vf_max_id: int = 0
+    vf_emb_total: float = 0.0
 
 
 @dataclass
@@ -302,6 +311,9 @@ class SearchEngine:
         self._frame_index_lock = threading.Lock()
         # Hledání podle zvuku (CLAP) — nastaví server, když je k dispozici analýza záběrů
         self.sound_search: Optional[Any] = None
+        # Sdílení už načteného SigLIP 2 enkodéru během běžící indexace (šetří VRAM a nebrzdí hledání)
+        self.shared_text_encoder: Optional[Any] = None
+        self.is_gpu_busy: Optional[Any] = None
 
     def _get_vision(self) -> VisionPipeline:
         if self._vision is None:
@@ -330,13 +342,25 @@ class SearchEngine:
         if cached is not None:
             return cached
         try:
-            vision = self._get_vision()
-            vec = vision.encode_text(clean)
+            encode_fn = None
+            if self.shared_text_encoder is not None:
+                vec = self.shared_text_encoder(clean)
+                if vec is not None:
+                    encode_fn = self.shared_text_encoder
+                elif self.is_gpu_busy is not None and self.is_gpu_busy():
+                    # GPU právě drží indexace bez dostupného SigLIP — nenačítat druhou kopii modelu
+                    return None
+            if encode_fn is None:
+                vision = self._get_vision()
+                encode_fn = vision.encode_text
+                vec = encode_fn(clean)
             english = to_english(clean) if vec is not None and self.visual_store.model_name != "mock-vision-64d" else None
             if english:
-                # Průměr českého a anglického dotazu: na COCO mAP 0,625 → 0,695
-                both = np.asarray(vec, dtype=np.float32) + np.asarray(vision.encode_text(english), dtype=np.float32)
-                vec = both / max(1e-12, float(np.linalg.norm(both)))
+                en_vec = encode_fn(english)
+                if en_vec is not None:
+                    # Průměr českého a anglického dotazu: na COCO mAP 0,625 → 0,695
+                    both = np.asarray(vec, dtype=np.float32) + np.asarray(en_vec, dtype=np.float32)
+                    vec = both / max(1e-12, float(np.linalg.norm(both)))
             if vec is not None:
                 if len(self._text_cache) > 256:
                     self._text_cache.clear()
@@ -621,12 +645,18 @@ class SearchEngine:
     def _frames(self, conn: Any) -> _FrameIndex:
         """
         Mapa vektor → médium v RAM. Dřív se skládala z databáze při každém dotazu (u 300 tisíc snímků sekundy);
-        teď se načte jednou a znovu až po změně (nové soubory, smazaný zdroj).
+        teď se načte jednou a během indexace se jen přírůstkově doplňuje (``WHERE id > ?``) bez plného skenu.
         """
         n = self.visual_store.count
-        a = conn.execute("SELECT COUNT(*), MAX(id), TOTAL(embedding_idx) FROM media_files WHERE embedding_idx IS NOT NULL").fetchone()
-        b = conn.execute("SELECT COUNT(*), MAX(id) FROM video_frames").fetchone()
-        key = (n, *tuple(a), *tuple(b))
+        a = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0), TOTAL(embedding_idx) FROM media_files WHERE embedding_idx IS NOT NULL"
+        ).fetchone()
+        b = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0), TOTAL(embedding_idx) FROM video_frames WHERE embedding_idx IS NOT NULL"
+        ).fetchone()
+        p_cnt, p_max, p_tot = int(a[0]), int(a[1]), float(a[2])
+        vf_cnt, vf_max, vf_tot = int(b[0]), int(b[1]), float(b[2])
+        key = (n, p_cnt, p_max, p_tot, vf_cnt, vf_max, vf_tot)
         cur = self._frame_index
         if cur is not None and cur.key == key:
             return cur
@@ -634,14 +664,103 @@ class SearchEngine:
             cur = self._frame_index
             if cur is not None and cur.key == key:
                 return cur
-            media = np.full(n, -1, dtype=np.int64)
-            ts = np.full(n, np.nan, dtype=np.float64)
-            frame = np.full(n, -1, dtype=np.int64)
+
+            # Přírůstková cesta (typická během indexace): přibyly nové řádky s id > max_id, nic se nemazalo
+            if (
+                cur is not None
+                and n >= cur.media.shape[0]
+                and p_cnt >= cur.photo_count
+                and p_max >= cur.photo_max_id
+                and vf_cnt >= cur.vf_count
+                and vf_max >= cur.vf_max_id
+            ):
+                new_p = (
+                    conn.execute(
+                        "SELECT embedding_idx, id FROM media_files WHERE embedding_idx IS NOT NULL AND id > ?",
+                        (cur.photo_max_id,),
+                    ).fetchall()
+                    if p_max > cur.photo_max_id
+                    else []
+                )
+                new_vf = (
+                    conn.execute(
+                        "SELECT embedding_idx, media_id, id, timestamp_sec FROM video_frames WHERE embedding_idx IS NOT NULL AND id > ?",
+                        (cur.vf_max_id,),
+                    ).fetchall()
+                    if vf_max > cur.vf_max_id
+                    else []
+                )
+                delta_p_tot = sum(float(r[0]) for r in new_p)
+                delta_vf_tot = sum(float(r[0]) for r in new_vf)
+                if (
+                    cur.photo_count + len(new_p) == p_cnt
+                    and abs((cur.photo_emb_total + delta_p_tot) - p_tot) < 0.5
+                    and cur.vf_count + len(new_vf) == vf_cnt
+                    and abs((cur.vf_emb_total + delta_vf_tot) - vf_tot) < 0.5
+                ):
+                    prev_n = int(cur.media.shape[0])
+                    can_reuse = (
+                        n <= cur._buf_media.shape[0]
+                        and all(int(r[0]) >= prev_n for r in new_p if 0 <= int(r[0]) < n)
+                        and all(int(r[0]) >= prev_n for r in new_vf if 0 <= int(r[0]) < n)
+                    )
+                    if can_reuse:
+                        buf_m, buf_t, buf_f = cur._buf_media, cur._buf_ts, cur._buf_frame
+                        if n > prev_n:
+                            buf_m[prev_n:n] = -1
+                            buf_t[prev_n:n] = np.nan
+                            buf_f[prev_n:n] = -1
+                    else:
+                        cap = max(n + max(n // 4, 256), 1024) if n > 0 else 0
+                        buf_m = np.full(cap, -1, dtype=np.int64)
+                        buf_t = np.full(cap, np.nan, dtype=np.float64)
+                        buf_f = np.full(cap, -1, dtype=np.int64)
+                        if prev_n > 0:
+                            buf_m[:prev_n] = cur.media
+                            buf_t[:prev_n] = cur.ts
+                            buf_f[:prev_n] = cur.frame
+                    if new_p:
+                        arr = np.array([tuple(r) for r in new_p], dtype=np.int64)
+                        arr = arr[(arr[:, 0] >= 0) & (arr[:, 0] < n)]
+                        if arr.size:
+                            buf_m[arr[:, 0]] = arr[:, 1]
+                    if new_vf:
+                        arr = np.array([tuple(r)[:3] for r in new_vf], dtype=np.int64)
+                        tsv = np.array([r[3] for r in new_vf], dtype=np.float64)
+                        ok = (arr[:, 0] >= 0) & (arr[:, 0] < n)
+                        arr, tsv = arr[ok], tsv[ok]
+                        if arr.size:
+                            buf_m[arr[:, 0]] = arr[:, 1]
+                            buf_f[arr[:, 0]] = arr[:, 2]
+                            buf_t[arr[:, 0]] = tsv
+                    self._frame_index = _FrameIndex(
+                        key=key,
+                        media=buf_m[:n],
+                        ts=buf_t[:n],
+                        frame=buf_f[:n],
+                        _buf_media=buf_m,
+                        _buf_ts=buf_t,
+                        _buf_frame=buf_f,
+                        photo_count=p_cnt,
+                        photo_max_id=p_max,
+                        photo_emb_total=p_tot,
+                        vf_count=vf_cnt,
+                        vf_max_id=vf_max,
+                        vf_emb_total=vf_tot,
+                    )
+                    return self._frame_index
+
+            # Plné sestavení (první spuštění, smazání zdroje nebo přeindexování existujících souborů)
+            cap = max(n + max(n // 4, 256), 1024) if n > 0 else 0
+            buf_m = np.full(cap, -1, dtype=np.int64)
+            buf_t = np.full(cap, np.nan, dtype=np.float64)
+            buf_f = np.full(cap, -1, dtype=np.int64)
             rows = conn.execute("SELECT embedding_idx, id FROM media_files WHERE embedding_idx IS NOT NULL").fetchall()
             if rows:
                 arr = np.array([tuple(r) for r in rows], dtype=np.int64)
                 arr = arr[(arr[:, 0] >= 0) & (arr[:, 0] < n)]
-                media[arr[:, 0]] = arr[:, 1]
+                if arr.size:
+                    buf_m[arr[:, 0]] = arr[:, 1]
             rows = conn.execute(
                 "SELECT embedding_idx, media_id, id, timestamp_sec FROM video_frames WHERE embedding_idx IS NOT NULL"
             ).fetchall()
@@ -650,10 +769,25 @@ class SearchEngine:
                 tsv = np.array([r[3] for r in rows], dtype=np.float64)
                 ok = (arr[:, 0] >= 0) & (arr[:, 0] < n)
                 arr, tsv = arr[ok], tsv[ok]
-                media[arr[:, 0]] = arr[:, 1]
-                frame[arr[:, 0]] = arr[:, 2]
-                ts[arr[:, 0]] = tsv
-            self._frame_index = _FrameIndex(key=key, media=media, ts=ts, frame=frame)
+                if arr.size:
+                    buf_m[arr[:, 0]] = arr[:, 1]
+                    buf_f[arr[:, 0]] = arr[:, 2]
+                    buf_t[arr[:, 0]] = tsv
+            self._frame_index = _FrameIndex(
+                key=key,
+                media=buf_m[:n],
+                ts=buf_t[:n],
+                frame=buf_f[:n],
+                _buf_media=buf_m,
+                _buf_ts=buf_t,
+                _buf_frame=buf_f,
+                photo_count=p_cnt,
+                photo_max_id=p_max,
+                photo_emb_total=p_tot,
+                vf_count=vf_cnt,
+                vf_max_id=vf_max,
+                vf_emb_total=vf_tot,
+            )
             return self._frame_index
 
     def warm(self) -> None:
@@ -1312,8 +1446,9 @@ class SearchEngine:
     RANK_CACHE_MAX = 8
 
     def _rank_key(self, sq: SearchQuery) -> str:
-        # Stránka (limit/offset) do klíče nepatří; počet vektorů ano — po indexaci se počítá znovu
-        return repr((replace(sq, limit=0, offset=0), self.visual_store.count))
+        # Stránka (limit/offset) ani průběžně rostoucí počet vektorů do klíče nepatří:
+        # první stránka (offset=0) se vždy počítá čerstvě a posouvání stránky (offset>0) během indexace zůstane plynulé.
+        return repr(replace(sq, limit=0, offset=0))
 
     def _rank_cache_get(self, key: str) -> Optional[Tuple[Any, ...]]:
         with self._rank_lock:

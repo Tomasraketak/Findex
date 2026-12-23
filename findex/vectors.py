@@ -14,7 +14,7 @@ import json
 import os
 import threading
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -91,6 +91,7 @@ class VectorStore:
         # (výsledky jsou stejné — skóre se vždy počítá ve float32, float16 jsou i data na disku).
         self._cache: Optional[np.ndarray] = None
         self._cache_n: int = 0
+        self._cache_mtime: float = -1.0
         self._cache_budget: Optional[int] = vector_cache_budget_bytes()
         self._reload_meta(force=True)
 
@@ -127,9 +128,46 @@ class VectorStore:
     def _drop_cache(self) -> None:
         self._cache = None
         self._cache_n = 0
+        self._cache_mtime = -1.0
+
+    def _grow_cache_for(self, n: int, d: int) -> Optional[np.ndarray]:
+        """Zvětší kapacitu RAM cache alokací NOVÉHO pole (staré zůstane neměnné pro souběžné čtenáře)."""
+        if self._cache_budget is None:
+            self._cache_budget = vector_cache_budget_bytes()
+        budget = self._cache_budget
+        cache = self._cache
+        assert cache is not None
+        isz = cache.dtype.itemsize
+        cap = n + max(n // 4, 256)
+        if cap * d * isz > budget:
+            cap = n
+        if n * d * isz > budget:
+            if cache.dtype == np.float32 and n * d * 2 <= budget:
+                cap16 = n + max(n // 4, 256)
+                grown = np.empty((cap16 if cap16 * d * 2 <= budget else n, d), dtype=np.float16)
+                grown[: self._cache_n] = cache[: self._cache_n]
+            else:
+                self._drop_cache()
+                return None
+        else:
+            grown = np.empty((cap, d), dtype=cache.dtype)
+            grown[: self._cache_n] = cache[: self._cache_n]
+        self._cache = grown
+        return grown
 
     def _ensure_cache(self) -> Optional[np.ndarray]:
         """Vrátí matici ``(count, dim)`` v RAM (float32 nebo float16), nebo None když se nevejde."""
+        self._reload_meta()
+        # Rychlá cesta: RAM cache už je synchronní (doplňovaná přímo v append() bez otevírání memmapu)
+        if (
+            self._cache is not None
+            and self._count > 0
+            and self._cache_n == self._count
+            and self._cache.shape[1] == self._dim
+            and self._cache_mtime == self._meta_mtime
+        ):
+            return self._cache[: self._count]
+
         mm = self._ensure_memmap()
         if mm is None:
             self._drop_cache()
@@ -166,26 +204,15 @@ class VectorStore:
             self._cache, self._cache_n = cache, 0
         if self._cache_n < n:
             if n > cache.shape[0]:
-                isz = cache.dtype.itemsize
-                cap = n + n // 4
-                if cap * d * isz > budget:
-                    cap = n
-                if n * d * isz > budget:
-                    if cache.dtype == np.float32 and n * d * 2 <= budget:
-                        grown = np.empty((cap if cap * d * 2 <= budget else n, d), dtype=np.float16)
-                        grown[: self._cache_n] = cache[: self._cache_n]
-                    else:
-                        self._drop_cache()
-                        return None
-                else:
-                    grown = np.empty((cap, d), dtype=cache.dtype)
-                    grown[: self._cache_n] = cache[: self._cache_n]
-                cache = self._cache = grown
+                cache = self._grow_cache_for(n, d)
+                if cache is None:
+                    return None
             step = 65536
             for start in range(self._cache_n, n, step):
                 end = min(start + step, n)
                 cache[start:end] = mm[start:end]
             self._cache_n = n
+        self._cache_mtime = self._meta_mtime
         return cache[:n]
 
     def warm(self) -> bool:
@@ -309,30 +336,149 @@ class VectorStore:
 
             self._count = start_idx + batch_n
             self._write_meta()
+            # Pokud už je RAM cache nahřátá a navazuje, doplnit ji přímo v paměti bez otevírání memmapu
+            if (
+                self._cache is not None
+                and self._cache_n == start_idx
+                and self._cache.shape[1] == self._dim
+            ):
+                cache: Optional[np.ndarray] = self._cache
+                if self._count > cache.shape[0]:
+                    cache = self._grow_cache_for(self._count, self._dim)
+                if cache is not None:
+                    cache[start_idx : self._count] = normed
+                    self._cache_n = self._count
+                    self._cache_mtime = self._meta_mtime
             return list(range(start_idx, self._count))
+
+    @staticmethod
+    def _slice_vectors(mm: Any, total: int, dim: int, indices: Sequence[int]) -> np.ndarray:
+        if mm is None or len(indices) == 0:
+            return np.zeros((0, dim), dtype=np.float32)
+        idx_arr = np.asarray(indices, dtype=np.int64)
+        valid_mask = (idx_arr >= 0) & (idx_arr < total)
+        if not np.all(valid_mask):
+            out = np.zeros((len(idx_arr), dim), dtype=np.float32)
+            if np.any(valid_mask):
+                out[valid_mask] = np.asarray(mm[idx_arr[valid_mask]], dtype=np.float32)
+            return out
+        return np.asarray(mm[idx_arr], dtype=np.float32)
 
     def get_vectors(self, indices: Sequence[int]) -> np.ndarray:
         """Načte vybrané vektory jako pole float32 tvaru `(N, dim)`."""
         with self._lock:
-            mm = self._matrix()
-            if mm is None or len(indices) == 0:
-                return np.zeros((0, self._dim), dtype=np.float32)
-            idx_arr = np.asarray(indices, dtype=np.int64)
-            valid_mask = (idx_arr >= 0) & (idx_arr < self._count)
-            if not np.all(valid_mask):
-                out = np.zeros((len(idx_arr), self._dim), dtype=np.float32)
-                if np.any(valid_mask):
-                    out[valid_mask] = np.asarray(mm[idx_arr[valid_mask]], dtype=np.float32)
-                return out
-            return np.asarray(mm[idx_arr], dtype=np.float32)
+            cache = self._ensure_cache()
+            if cache is not None:
+                mat = cache
+                total, dim = mat.shape[0], self._dim
+            else:
+                mm = self._ensure_memmap()
+                return self._slice_vectors(mm, self._count, self._dim, indices)
+        return self._slice_vectors(mat, total, dim, indices)
 
     def get_all_float32(self) -> np.ndarray:
         """Načte všechny vektory jako float32 (používá se např. pro shlukování obličejů)."""
         with self._lock:
-            mm = self._matrix()
-            if mm is None:
-                return np.zeros((0, self._dim), dtype=np.float32)
-            return np.array(mm, dtype=np.float32)  # kopie — volající nesmí měnit cache
+            cache = self._ensure_cache()
+            if cache is not None:
+                mat = cache
+            else:
+                mm = self._ensure_memmap()
+                if mm is None:
+                    return np.zeros((0, self._dim), dtype=np.float32)
+                return np.array(mm, dtype=np.float32)
+        return np.array(mat, dtype=np.float32)  # kopie — volající nesmí měnit cache
+
+    @staticmethod
+    def _search_matrix(
+        mm: Any,
+        total: int,
+        dim: int,
+        q: np.ndarray,
+        allowed_indices: Optional[Sequence[int]],
+        top_k: int,
+        min_score: float,
+        chunk_size: int,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        if mm is None or dim != q.shape[0] or total <= 0:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+
+        in_ram32 = isinstance(mm, np.ndarray) and not isinstance(mm, np.memmap) and mm.dtype == np.float32
+
+        if allowed_indices is not None:
+            cand = np.asarray(allowed_indices, dtype=np.int64)
+            cand = cand[(cand >= 0) & (cand < total)]
+            if cand.size == 0:
+                return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+            scores_parts: List[np.ndarray] = []
+            if in_ram32 and cand.size * 8 > total:
+                # Velká část indexu: jedno násobení celé matice je rychlejší než vybírat řádky
+                scores_parts.append((mm @ q)[cand])
+            for start in range(0, cand.size if not scores_parts else 0, chunk_size):
+                sub_idx = cand[start : start + chunk_size]
+                sub_mat = np.asarray(mm[sub_idx], dtype=np.float32)
+                scores_parts.append(sub_mat @ q)
+            all_scores = np.concatenate(scores_parts) if len(scores_parts) > 1 else scores_parts[0]
+            mask = all_scores >= min_score
+            cand = cand[mask]
+            all_scores = all_scores[mask]
+            if cand.size == 0:
+                return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+            k = min(top_k, cand.size)
+            if k < cand.size:
+                part = np.argpartition(-all_scores, k - 1)[:k]
+                order = part[np.argsort(-all_scores[part])]
+            else:
+                order = np.argsort(-all_scores)
+            return cand[order], all_scores[order]
+
+        if in_ram32:
+            # Celá matice je v RAM ve float32 → jedno násobení přes všechna jádra (BLAS)
+            sc = mm @ q
+            cand = np.nonzero(sc >= min_score)[0] if min_score > -1.0 else np.arange(sc.size)
+            if cand.size == 0:
+                return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+            sc = sc[cand]
+            k = min(top_k, cand.size)
+            if k < cand.size:
+                part = np.argpartition(-sc, k - 1)[:k]
+                order = part[np.argsort(-sc[part])]
+            else:
+                order = np.argsort(-sc)
+            return cand[order].astype(np.int64), sc[order].astype(np.float32)
+
+        # Celý index po dávkách
+        best_idx_parts: List[np.ndarray] = []
+        best_score_parts: List[np.ndarray] = []
+        for start in range(0, total, chunk_size):
+            end = min(start + chunk_size, total)
+            chunk = np.asarray(mm[start:end], dtype=np.float32)
+            sc = chunk @ q
+            mask = sc >= min_score
+            if not np.any(mask):
+                continue
+            local_idx = np.nonzero(mask)[0]
+            local_sc = sc[mask]
+            k_local = min(top_k, local_idx.size)
+            if k_local < local_idx.size:
+                part = np.argpartition(-local_sc, k_local - 1)[:k_local]
+                local_idx = local_idx[part]
+                local_sc = local_sc[part]
+            best_idx_parts.append(local_idx.astype(np.int64) + start)
+            best_score_parts.append(local_sc.astype(np.float32))
+
+        if not best_idx_parts:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+
+        merged_idx = np.concatenate(best_idx_parts)
+        merged_sc = np.concatenate(best_score_parts)
+        k = min(top_k, merged_idx.size)
+        if k < merged_idx.size:
+            part = np.argpartition(-merged_sc, k - 1)[:k]
+            order = part[np.argsort(-merged_sc[part])]
+        else:
+            order = np.argsort(-merged_sc)
+        return merged_idx[order], merged_sc[order]
 
     def search(
         self,
@@ -348,86 +494,16 @@ class VectorStore:
         """
         q = l2_normalize(np.asarray(query_vector, dtype=np.float32).reshape(-1))
         with self._lock:
-            mm = self._matrix()
-            if mm is None or self._dim != q.shape[0]:
-                return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
-
-            if allowed_indices is not None:
-                cand = np.asarray(allowed_indices, dtype=np.int64)
-                cand = cand[(cand >= 0) & (cand < self._count)]
-                if cand.size == 0:
-                    return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
-                scores_parts: List[np.ndarray] = []
-                in_ram32 = isinstance(mm, np.ndarray) and not isinstance(mm, np.memmap) and mm.dtype == np.float32
-                if in_ram32 and cand.size * 8 > self._count:
-                    # Velká část indexu: jedno násobení celé matice je rychlejší než vybírat řádky
-                    scores_parts.append((mm @ q)[cand])
-                for start in range(0, cand.size if not scores_parts else 0, chunk_size):
-                    sub_idx = cand[start : start + chunk_size]
-                    sub_mat = np.asarray(mm[sub_idx], dtype=np.float32)
-                    scores_parts.append(sub_mat @ q)
-                all_scores = np.concatenate(scores_parts) if len(scores_parts) > 1 else scores_parts[0]
-                mask = all_scores >= min_score
-                cand = cand[mask]
-                all_scores = all_scores[mask]
-                if cand.size == 0:
-                    return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
-                k = min(top_k, cand.size)
-                if k < cand.size:
-                    part = np.argpartition(-all_scores, k - 1)[:k]
-                    order = part[np.argsort(-all_scores[part])]
-                else:
-                    order = np.argsort(-all_scores)
-                return cand[order], all_scores[order]
-
-            if isinstance(mm, np.ndarray) and not isinstance(mm, np.memmap) and mm.dtype == np.float32:
-                # Celá matice je v RAM ve float32 → jedno násobení přes všechna jádra (BLAS)
-                sc = mm @ q
-                cand = np.nonzero(sc >= min_score)[0] if min_score > -1.0 else np.arange(sc.size)
-                if cand.size == 0:
-                    return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
-                sc = sc[cand]
-                k = min(top_k, cand.size)
-                if k < cand.size:
-                    part = np.argpartition(-sc, k - 1)[:k]
-                    order = part[np.argsort(-sc[part])]
-                else:
-                    order = np.argsort(-sc)
-                return cand[order].astype(np.int64), sc[order].astype(np.float32)
-
-            # Celý index po dávkách
-            best_idx_parts: List[np.ndarray] = []
-            best_score_parts: List[np.ndarray] = []
-            total = self._count
-            for start in range(0, total, chunk_size):
-                end = min(start + chunk_size, total)
-                chunk = np.asarray(mm[start:end], dtype=np.float32)
-                sc = chunk @ q
-                mask = sc >= min_score
-                if not np.any(mask):
-                    continue
-                local_idx = np.nonzero(mask)[0]
-                local_sc = sc[mask]
-                k_local = min(top_k, local_idx.size)
-                if k_local < local_idx.size:
-                    part = np.argpartition(-local_sc, k_local - 1)[:k_local]
-                    local_idx = local_idx[part]
-                    local_sc = local_sc[part]
-                best_idx_parts.append(local_idx.astype(np.int64) + start)
-                best_score_parts.append(local_sc.astype(np.float32))
-
-            if not best_idx_parts:
-                return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
-
-            merged_idx = np.concatenate(best_idx_parts)
-            merged_sc = np.concatenate(best_score_parts)
-            k = min(top_k, merged_idx.size)
-            if k < merged_idx.size:
-                part = np.argpartition(-merged_sc, k - 1)[:k]
-                order = part[np.argsort(-merged_sc[part])]
+            cache = self._ensure_cache()
+            if cache is not None:
+                # Pohled [:total] na RAM pole je neměnný (append zapisuje až za konec nebo alokuje nové pole)
+                # → násobení matice běží bez držení zámku, takže neblokuje indexaci ani další dotazy.
+                mat = cache
+                total, dim = mat.shape[0], self._dim
             else:
-                order = np.argsort(-merged_sc)
-            return merged_idx[order], merged_sc[order]
+                mm = self._ensure_memmap()
+                return self._search_matrix(mm, self._count, self._dim, q, allowed_indices, top_k, min_score, chunk_size)
+        return self._search_matrix(mat, total, dim, q, allowed_indices, top_k, min_score, chunk_size)
 
     def reset(self) -> None:
         """Bezpečně vymaže obsah vektorového úložiště (pouze pro plný re-index nebo testy)."""

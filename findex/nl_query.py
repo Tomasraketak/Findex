@@ -131,41 +131,94 @@ class QueryParser:
         self.db = db
         self._lock = threading.Lock()
         self._sig: Optional[Tuple[Any, ...]] = None
+        self._persons_sig: Optional[Tuple[Any, ...]] = None
+        self._media_count: int = 0
+        self._media_max_id: int = 0
+        self._place_map: Dict[str, List[str]] = {}
         self._persons: List[Tuple[int, str, List[str]]] = []
         self._places: List[Tuple[str, List[str]]] = []
 
+    @staticmethod
+    def _add_place_name(place_map: Dict[str, List[str]], raw: Any) -> bool:
+        found = str(raw or "").strip()
+        if not found:
+            return False
+        added = False
+        for name in ({found, czech_city(found), czech_region(found)} - {""}):  # „Prague“ → i „Praha“
+            if name in place_map:
+                continue
+            words = [w for w in re.findall(r"\w+", name, flags=re.UNICODE) if len(w) >= 2]
+            if words and len(_fold(name)) >= 3:
+                place_map[name] = words
+                added = True
+        return added
+
     def _refresh(self) -> None:
         conn = self.db._get_conn()
-        sig = (
-            tuple(conn.execute("SELECT COUNT(*), MAX(updated_at) FROM persons WHERE is_named = 1").fetchone()),
-            tuple(conn.execute("SELECT COUNT(*), MAX(id) FROM media_files").fetchone()),
-        )
+        p_sig = tuple(conn.execute("SELECT COUNT(*), MAX(updated_at) FROM persons WHERE is_named = 1").fetchone())
+        m_row = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM media_files").fetchone()
+        m_cnt, m_max = int(m_row[0]), int(m_row[1])
+        sig = (p_sig, (m_cnt, m_max))
         with self._lock:
             if sig == self._sig:
                 return
-        persons = []
-        for r in conn.execute("SELECT id, name FROM persons WHERE is_named = 1 AND is_hidden = 0"):
-            words = [w for w in re.findall(r"\w+", str(r["name"] or ""), flags=re.UNICODE) if len(w) >= 2]
-            if words:
-                persons.append((int(r["id"]), str(r["name"]), words))
-        places: Dict[str, List[str]] = {}
-        all_names: set = set()
-        for r in conn.execute(
-            "SELECT DISTINCT city AS p FROM media_files WHERE COALESCE(city, '') != '' "
-            "UNION SELECT DISTINCT country FROM media_files WHERE COALESCE(country, '') != '' "
-            "UNION SELECT DISTINCT admin1 FROM media_files WHERE COALESCE(admin1, '') != ''"
-        ):
-            found = str(r["p"]).strip()
-            names = {found, czech_city(found), czech_region(found)} - {""}  # „Prague“ → i „Praha“
-            all_names |= names
-        for name in all_names:
-            words = [w for w in re.findall(r"\w+", name, flags=re.UNICODE) if len(w) >= 2]
-            if words and len(_fold(name)) >= 3:
-                places[name] = words
+            prev_p_sig = self._persons_sig
+            prev_m_cnt = self._media_count
+            prev_m_max = self._media_max_id
+            has_places = self._sig is not None
+
+        persons: Optional[List[Tuple[int, str, List[str]]]] = None
+        if prev_p_sig != p_sig or not has_places:
+            persons = []
+            for r in conn.execute("SELECT id, name FROM persons WHERE is_named = 1 AND is_hidden = 0"):
+                words = [w for w in re.findall(r"\w+", str(r["name"] or ""), flags=re.UNICODE) if len(w) >= 2]
+                if words:
+                    persons.append((int(r["id"]), str(r["name"]), words))
+
+        # Přírůstkové doplnění míst během indexace (jen nové řádky id > prev_m_max místo 3 plných skenů tabulky)
+        incremental_ok = False
+        new_place_rows: List[Tuple[Any, Any, Any]] = []
+        if has_places and m_cnt >= prev_m_cnt and m_max >= prev_m_max:
+            if m_cnt == prev_m_cnt and m_max == prev_m_max:
+                incremental_ok = True
+            else:
+                delta_cnt = int(conn.execute("SELECT COUNT(*) FROM media_files WHERE id > ?", (prev_m_max,)).fetchone()[0])
+                if prev_m_cnt + delta_cnt == m_cnt:
+                    incremental_ok = True
+                    new_place_rows = conn.execute(
+                        "SELECT DISTINCT city, country, admin1 FROM media_files "
+                        "WHERE id > ? AND (COALESCE(city, '') != '' OR COALESCE(country, '') != '' OR COALESCE(admin1, '') != '')",
+                        (prev_m_max,),
+                    ).fetchall()
+
+        full_place_map: Optional[Dict[str, List[str]]] = None
+        if not incremental_ok:
+            full_place_map = {}
+            for r in conn.execute(
+                "SELECT DISTINCT city AS p FROM media_files WHERE COALESCE(city, '') != '' "
+                "UNION SELECT DISTINCT country FROM media_files WHERE COALESCE(country, '') != '' "
+                "UNION SELECT DISTINCT admin1 FROM media_files WHERE COALESCE(admin1, '') != ''"
+            ):
+                self._add_place_name(full_place_map, r["p"])
+
         with self._lock:
             self._sig = sig
-            self._persons = persons
-            self._places = sorted(places.items(), key=lambda kv: (-len(kv[1]), kv[0]))  # víceslovná místa první
+            self._persons_sig = p_sig
+            self._media_count = m_cnt
+            self._media_max_id = m_max
+            if persons is not None:
+                self._persons = persons
+            if full_place_map is not None:
+                self._place_map = full_place_map
+                self._places = sorted(self._place_map.items(), key=lambda kv: (-len(kv[1]), kv[0]))  # víceslovná místa první
+            elif new_place_rows:
+                changed = False
+                for r in new_place_rows:
+                    for val in (r[0], r[1], r[2]):
+                        if self._add_place_name(self._place_map, val):
+                            changed = True
+                if changed:
+                    self._places = sorted(self._place_map.items(), key=lambda kv: (-len(kv[1]), kv[0]))
 
     # ------------------------------------------------------------------
     def parse(self, text: str, today: Optional[_dt.date] = None) -> Understood:

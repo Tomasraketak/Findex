@@ -214,25 +214,143 @@ def _http_json(url: str, method: str = "GET", timeout: float = 3.0) -> Optional[
         return None
 
 
-def _windows_pids_on_port(port: int) -> List[int]:
-    import subprocess
+_APP_ROOT_LOWER = str(Path(__file__).resolve().parent.parent).lower()
 
-    try:
-        out = subprocess.run(
-            ["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=10,
-            creationflags=0x08000000,
-        ).stdout
-    except Exception:
-        return []
+
+def _parse_netstat_listening_pids(out: str, port: int, self_pid: int = 0) -> List[int]:
+    """
+    Vytáhne PIDy procesů naslouchajících na ``port`` z výstupu ``netstat -ano``.
+    Nezávisí na jazyku Windows (české Windows vypisují „NASLOUCHÁNÍ“ místo „LISTENING“).
+    """
+    target_port = str(port)
     pids = set()
     for line in out.splitlines():
         parts = line.split()
-        if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].endswith(f":{port}"):
-            try:
-                pids.add(int(parts[4]))
-            except ValueError:
-                pass
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        local_addr = parts[1]
+        foreign_addr = parts[2]
+        state = parts[3].upper()
+        if ":" not in local_addr or local_addr.rsplit(":", 1)[1] != target_port:
+            continue
+        # Naslouchající TCP socket má vždy vzdálený port :0 (0.0.0.0:0 nebo [::]:0) v každém jazyce Windows
+        is_listen = foreign_addr.endswith(":0") or state in ("LISTENING", "NASLOUCHÁNÍ", "NASLOUCHANI")
+        if not is_listen:
+            continue
+        try:
+            pid = int(parts[-1])
+        except ValueError:
+            continue
+        if pid > 0 and pid != self_pid:
+            pids.add(pid)
     return sorted(pids)
+
+
+def _windows_pids_on_port(port: int) -> List[int]:
+    import os
+    import subprocess
+
+    self_pid = os.getpid()
+    pids: List[int] = []
+    try:
+        out = subprocess.run(
+            ["netstat", "-ano"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=0x08000000,
+        ).stdout
+        pids = _parse_netstat_listening_pids(out, port, self_pid=self_pid)
+    except Exception:
+        pids = []
+    if pids:
+        return pids
+
+    # Záloha přes PowerShell (jazykově nezávislá a pokrývá IPv4 i IPv6)
+    try:
+        ps = (
+            f"Get-NetTCPConnection -LocalPort {int(port)} -State Listen -ErrorAction SilentlyContinue "
+            "| Select-Object -ExpandProperty OwningProcess"
+        )
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=0x08000000,
+        ).stdout
+        found = set()
+        for line in out.splitlines():
+            line = line.strip()
+            if line.isdigit():
+                pid = int(line)
+                if pid > 0 and pid != self_pid:
+                    found.add(pid)
+        return sorted(found)
+    except Exception:
+        return []
+
+
+def _is_findex_process_info(name: str, cmdline: str) -> bool:
+    """Ověří, že jde skutečně o Python proces Findexu (cizí aplikace se nikdy neukončují)."""
+    name_l = (name or "").strip().lower()
+    is_python = name_l in ("python.exe", "pythonw.exe", "python", "python3.exe") or name_l.startswith(
+        ("python3.", "pythonw3.")
+    )
+    if not is_python:
+        return False
+    cmd_l = (cmdline or "").lower()
+    if not cmd_l:
+        return False
+    return "findex" in cmd_l or _APP_ROOT_LOWER in cmd_l
+
+
+def _windows_is_findex_pid(pid: int) -> bool:
+    import subprocess
+
+    try:
+        ps = (
+            f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {int(pid)}' -ErrorAction SilentlyContinue; "
+            'if ($p) { Write-Output "$($p.Name)`t$($p.CommandLine)" }'
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            creationflags=0x08000000,
+        )
+        line = (res.stdout or "").strip().splitlines()
+        if not line:
+            return False
+        name, _, cmdline = line[0].partition("\t")
+        return _is_findex_process_info(name, cmdline)
+    except Exception:
+        return False
+
+
+def _kill_windows_pids(pids: List[int], host: str, port: int) -> bool:
+    if not pids:
+        return not _port_busy(host, port)
+    import subprocess
+
+    for pid in pids:
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            creationflags=0x08000000,
+        )
+    for _ in range(24):
+        if not _port_busy(host, port):
+            return True
+        time.sleep(0.25)
+    return not _port_busy(host, port)
 
 
 def _replace_running_instance(host: str, port: int, url: str, force_restart: bool = False) -> str:
@@ -244,31 +362,49 @@ def _replace_running_instance(host: str, port: int, url: str, force_restart: boo
         return "free"
     from findex.server import build_id
 
-    status = _http_json(f"{url}/api/status")
-    if not status or "stats" not in status:
+    # Nejdřív zkusit bleskový /api/ping (bez DB/GPU/HDD); pro starší instance záložně /api/status s delším limitem
+    ping = _http_json(f"{url}/api/ping", timeout=2.0)
+    status = ping if (isinstance(ping, dict) and ping.get("app") == "findex") else None
+    if status is None:
+        st = _http_json(f"{url}/api/status", timeout=8.0)
+        if isinstance(st, dict) and ("stats" in st or st.get("app") == "findex"):
+            status = st
+
+    if status is None:
+        # Běžící server vůbec neodpověděl (např. zaseklý/přetížený starý Findex): na Windows ověřit,
+        # zda port drží náš Python proces Findexu — cizí aplikaci nikdy neukončujeme.
+        if sys.platform == "win32":
+            pids = _windows_pids_on_port(port)
+            findex_pids = [pid for pid in pids if _windows_is_findex_pid(pid)]
+            if findex_pids:
+                print(
+                    f"[Findex] Předchozí Findex na portu {port} neodpovídá "
+                    f"(PID {', '.join(map(str, findex_pids))}) — ukončuji zaseklý proces…"
+                )
+                if _kill_windows_pids(findex_pids, host, port):
+                    return "free"
         return "foreign"
+
     current = build_id()
     # Starší verze před build_frozen četly .git/HEAD za běhu a po git pull hlásily nový hash, i když běžely na starém kódu
     if not force_restart and status.get("build") == current and status.get("build_frozen"):
         return "same"
     reason = "vyžádán restart po aktualizaci" if force_restart else f"starší verze ({status.get('build') or status.get('version')})"
     print(f"[Findex] Na pozadí běží předchozí server ({reason}) — ukončuji ho…")
-    shutdown_resp = _http_json(f"{url}/api/shutdown", method="POST")
+    shutdown_resp = _http_json(f"{url}/api/shutdown", method="POST", timeout=5.0)
     if shutdown_resp is not None:
-        for _ in range(40):
+        for _ in range(60):
             if not _port_busy(host, port):
                 return "free"
             time.sleep(0.25)
-    # Pokud /api/shutdown neexistuje nebo se server zasekl na dlouhé úloze, ukončit proces držíci port
+    # Pokud /api/shutdown neexistuje nebo se server zasekl na dlouhé úloze, ukončit proces držící port
     if sys.platform == "win32":
-        import subprocess
-
-        for pid in _windows_pids_on_port(port):
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=0x08000000)
-        for _ in range(20):
-            if not _port_busy(host, port):
-                return "free"
-            time.sleep(0.25)
+        pids = list(_windows_pids_on_port(port))
+        reported_pid = status.get("pid")
+        if isinstance(reported_pid, int) and reported_pid > 0 and reported_pid not in pids:
+            pids.append(reported_pid)
+        if _kill_windows_pids(pids, host, port):
+            return "free"
     return "free" if not _port_busy(host, port) else "foreign"
 
 
@@ -288,9 +424,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
             webbrowser.open(url)
         return 0
     if state == "foreign":
+        pid_hint = ""
+        if sys.platform == "win32":
+            pids = _windows_pids_on_port(port)
+            if pids:
+                pid_hint = f" (PID {', '.join(map(str, pids))})"
         print(
-            f"[CHYBA] Port {port} je obsazený a nepodařilo se ho uvolnit. "
-            "Zavřete staré okno Findexu (nebo restartujte počítač) a spusťte Findex znovu."
+            f"[CHYBA] Port {port} je obsazený jiným procesem{pid_hint} a nepodařilo se ho uvolnit. "
+            "Zavřete staré okno Findexu nebo aplikaci na tomto portu (případně spusťte s jiným --port) a zkuste to znovu."
         )
         return 1
 

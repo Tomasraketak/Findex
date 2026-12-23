@@ -54,6 +54,7 @@ from findex.metadata import (
     open_image_for_indexing,
     save_webp_thumbnail,
 )
+from findex.priority import InteractiveGate, lower_current_thread_priority
 from findex.vectors import VectorStore, cosine_similarity
 from findex.vision import (
     VisionPipeline,
@@ -208,6 +209,7 @@ class _VideoDecode:
         return self.stop.is_set() or self.indexer.stop_event.is_set()
 
     def _run(self) -> None:
+        lower_current_thread_priority()
         ix = self.indexer
         try:
             self.meta = extract_video_metadata(
@@ -229,6 +231,7 @@ class _VideoDecode:
             for ts, frame_img in gen:
                 if self._stopped():
                     break
+                ix._yield_if_interactive(max_wait=0.35)
                 while not self._stopped():
                     try:
                         self.queue.put((ts, frame_img), timeout=0.2)
@@ -283,6 +286,7 @@ class ArchiveIndexer:
         face_store: Optional[VectorStore] = None,
         mock_ai: bool = False,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        interactive_gate: Optional[InteractiveGate] = None,
     ) -> None:
         self.config = config
         self.config.ensure_ssd_dirs()
@@ -291,6 +295,7 @@ class ArchiveIndexer:
         self.face_store = face_store or VectorStore(config.face_vectors_path, expected_dim=512, model_name=config.face_model)
         self.mock_ai = mock_ai
         self.progress_callback = progress_callback
+        self.interactive_gate = interactive_gate
 
         self.geocoder = OfflineGeocoder()
         ocr_pool = max(1, min(4, max(1, int(config.cpu_workers or 8) // 2)))
@@ -306,6 +311,11 @@ class ArchiveIndexer:
         self._cpu_slots = threading.BoundedSemaphore(self._cpu_workers * 4)
         self.relinked = 0
         self.db.set_source_aliases(config.get_sources())
+
+    def _yield_if_interactive(self, max_wait: Optional[float] = None) -> bool:
+        if self.interactive_gate is None:
+            return False
+        return self.interactive_gate.yield_if_interactive(stop_event=self.stop_event, max_wait=max_wait)
 
     def accel_report(self) -> Dict[str, str]:
         """Na čem jednotlivé modely skutečně běží ("cuda" / "cpu" / "off" / "mock")."""
@@ -435,6 +445,7 @@ class ArchiveIndexer:
                 scanned += 1
                 if scanned % 250 == 0:
                     self._emit({"stage": "scanning", "scanned": scanned, "current": fname})
+                    self._yield_if_interactive(max_wait=0.3)
                 try:
                     st = entry.stat(follow_symlinks=entry.is_symlink())
                 except OSError as exc:
@@ -525,6 +536,7 @@ class ArchiveIndexer:
 
     def _prepare_photo_cpu(self, cand: ScanCandidate, raw_bytes: bytes) -> PreparedPhoto:
         """CPU fáze (Ryzen 7 9700X): hash, rychlé DCT/HEIF dekódování, EXIF, geocoding, WebP náhled, RapidOCR."""
+        self._yield_if_interactive(max_wait=0.5)
         try:
             content_hash = compute_partial_hash_from_bytes(
                 raw_bytes, chunk_kb=self.config.duplicate_partial_hash_kb
@@ -551,6 +563,7 @@ class ArchiveIndexer:
 
             ocr_text = ""
             if self.ocr is not None and self.config.enable_ocr:
+                self._yield_if_interactive(max_wait=0.4)
                 ocr_text = self.ocr.extract_text(detail_img)
 
             try:
@@ -581,8 +594,13 @@ class ArchiveIndexer:
         # 1. SigLIP 2 embeddingy (dávkově na GPU, s půlením při OOM nebo chybě jednoho obrázku)
         visual_vecs: Optional[np.ndarray] = None
         if ok_items and self.config.enable_siglip:
+            self._yield_if_interactive(max_wait=0.8)
             try:
-                visual_vecs = self.vision.encode_images([p.rgb_image for p in ok_items])  # type: ignore[arg-type]
+                visual_vecs = self.vision.encode_images(
+                    [p.rgb_image for p in ok_items],  # type: ignore[arg-type]
+                    interactive_gate=self.interactive_gate,
+                    stop_event=self.stop_event,
+                )
             except Exception as exc:
                 _cuda_empty_cache()
                 gc.collect()
@@ -601,8 +619,13 @@ class ArchiveIndexer:
         # 2. YOLO11m detekce objektů (dávkově na GPU, s půlením při OOM)
         batch_dets: List[List[Dict[str, Any]]] = [[] for _ in ok_items]
         if ok_items and self.config.enable_objects:
+            self._yield_if_interactive(max_wait=0.8)
             try:
-                batch_dets = self.vision.detect_objects([p.rgb_image for p in ok_items])  # type: ignore[arg-type]
+                batch_dets = self.vision.detect_objects(
+                    [p.rgb_image for p in ok_items],  # type: ignore[arg-type]
+                    interactive_gate=self.interactive_gate,
+                    stop_event=self.stop_event,
+                )
             except Exception as exc:
                 _cuda_empty_cache()
                 gc.collect()
@@ -619,6 +642,8 @@ class ArchiveIndexer:
         batch_faces: List[List[Dict[str, Any]]] = [[] for _ in ok_items]
         if ok_items and self.config.enable_faces:
             for idx, p in enumerate(ok_items):
+                if idx % 6 == 0:
+                    self._yield_if_interactive(max_wait=0.6)
                 assert p.rgb_image is not None
                 # Druhý, podrobný průchod jen tam, kde detekce předmětů vidí člověka (nebo je vypnutá)
                 people = not self.config.enable_objects or any(d.get("label_en") == "person" for d in batch_dets[idx])
@@ -653,6 +678,7 @@ class ArchiveIndexer:
                 f_ref["embedding_idx"] = int(f_idx)
 
         # 5. Atomický commit do SQLite + FTS5
+        self._yield_if_interactive(max_wait=0.5)
         synced_ids: List[int] = []
         with self.db.transaction() as conn:
             for p, e_idx, dets, faces in zip(ok_items, emb_indices, batch_dets, batch_faces):
@@ -737,10 +763,12 @@ class ArchiveIndexer:
         prepared_q: queue.Queue[Any] = queue.Queue(maxsize=max(16, int(self.config.commit_batch_size or 64) * 2))
 
         def hdd_reader_worker() -> None:
+            lower_current_thread_priority()
             try:
                 for cand in photos:
                     if self.stop_event.is_set():
                         break
+                    self._yield_if_interactive(max_wait=0.5)
                     try:
                         if cand.file_size > _MAX_PHOTO_BYTES:
                             raise ValueError(
@@ -757,6 +785,7 @@ class ArchiveIndexer:
                 _put_sentinel(raw_q, self.stop_event)
 
         def cpu_prep_coordinator() -> None:
+            lower_current_thread_priority()
             workers = max(1, min(int(self.config.cpu_workers or 8), os.cpu_count() or 4))
             max_in_flight = max(workers * 2, 8)
             in_flight = threading.Semaphore(max_in_flight)
@@ -771,7 +800,7 @@ class ArchiveIndexer:
                     in_flight.release()
 
             try:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
+                with ThreadPoolExecutor(max_workers=workers, initializer=lower_current_thread_priority) as pool:
                     while not self.stop_event.is_set():
                         try:
                             item = raw_q.get(timeout=0.2)
@@ -882,7 +911,11 @@ class ArchiveIndexer:
     def _cpu_submit(self, fn: Callable[..., Any], *args: Any) -> "Future[Any]":
         """Pošle CPU práci do sdíleného poolu (omezený počet rozpracovaných úloh = omezená RAM)."""
         if self._cpu_pool is None:
-            self._cpu_pool = ThreadPoolExecutor(max_workers=self._cpu_workers, thread_name_prefix="findex-cpu")
+            self._cpu_pool = ThreadPoolExecutor(
+                max_workers=self._cpu_workers,
+                thread_name_prefix="findex-cpu",
+                initializer=lower_current_thread_priority,
+            )
         self._cpu_slots.acquire()
         try:
             fut = self._cpu_pool.submit(fn, *args)
@@ -944,8 +977,18 @@ class ArchiveIndexer:
                 if not buf_imgs:
                     return
 
-                vecs = self.vision.encode_images(buf_imgs) if self.config.enable_siglip else None
-                dets_list = self.vision.detect_objects(buf_imgs) if self.config.enable_objects else [[] for _ in buf_imgs]
+                self._yield_if_interactive(max_wait=0.8)
+                vecs = (
+                    self.vision.encode_images(buf_imgs, interactive_gate=self.interactive_gate, stop_event=self.stop_event)
+                    if self.config.enable_siglip
+                    else None
+                )
+                self._yield_if_interactive(max_wait=0.8)
+                dets_list = (
+                    self.vision.detect_objects(buf_imgs, interactive_gate=self.interactive_gate, stop_event=self.stop_event)
+                    if self.config.enable_objects
+                    else [[] for _ in buf_imgs]
+                )
 
                 emb_indices: List[Optional[int]] = [None] * len(buf_imgs)
                 if vecs is not None and vecs.shape[0] == len(buf_imgs):
@@ -956,6 +999,8 @@ class ArchiveIndexer:
                 chunk_face_vecs: List[np.ndarray] = []
                 chunk_face_refs: List[Dict[str, Any]] = []
                 for i, (ts, im) in enumerate(zip(buf_ts, buf_imgs)):
+                    if i % 6 == 0:
+                        self._yield_if_interactive(max_wait=0.6)
                     cur_vec = vecs[i] if (vecs is not None and i < vecs.shape[0]) else None
                     # Zjistit, zda jde o vizuálně téměř totožnou scénu jako předchozí reprezentant
                     is_same_scene = False
@@ -1104,6 +1149,7 @@ class ArchiveIndexer:
             combined_ocr = "\n".join(dict.fromkeys(line.strip() for line in video_ocr_lines if line.strip()))
             cover_thumb = best_cover_thumb or (frame_records[0]["thumb_rel_path"] if frame_records else None)
 
+            self._yield_if_interactive(max_wait=0.5)
             with self.db.transaction() as conn:
                 rec = {
                     "source_id": cand.source_id,

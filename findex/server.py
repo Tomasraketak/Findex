@@ -71,9 +71,63 @@ from findex import mcp_setup as mcp_setup_mod
 from findex import project_check, video_render
 from findex.search import SearchEngine, SearchQuery
 from findex.nl_query import QueryParser
+from findex.priority import InteractiveGate
 from findex.vectors import VectorStore
 
 logger = logging.getLogger(__name__)
+
+# Pasivní stavové dotazy (polling každou sekundu) ani dlouhé streamy/exporty nesmí brzdit indexaci
+_NON_INTERACTIVE_API_PATHS = frozenset(
+    {
+        "/api/index/status",
+        "/api/index/start",
+        "/api/index/stop",
+        "/api/ai-text/status",
+        "/api/analysis/status",
+        "/api/geo/status",
+        "/api/custom-objects/status",
+        "/api/cut/status",
+        "/api/export/files/status",
+        "/api/import/status",
+        "/api/improve",
+        "/api/ocr/refresh",
+        "/api/preview/status",
+        "/api/render/status",
+        "/api/ping",
+        "/api/shutdown",
+        "/api/diagnostics/export",
+    }
+)
+
+
+def _is_interactive_api_path(path: str) -> bool:
+    if not path.startswith("/api/"):
+        return False
+    if path in _NON_INTERACTIVE_API_PATHS:
+        return False
+    if path.startswith("/api/search/export") or path.startswith("/api/export/") or path.startswith("/api/duplicates/export"):
+        return False
+    if path.endswith(("/original", "/file", "/export.xml", "/export.csv")):
+        return False
+    return True
+
+
+class _InteractivePriorityMiddleware:
+    """Čistý ASGI middleware: během aktivního požadavku uživatele dá indexeru signál krátce ustoupit."""
+
+    def __init__(self, app: Any, gate: InteractiveGate) -> None:
+        self.app = app
+        self.gate = gate
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or not _is_interactive_api_path(str(scope.get("path", ""))):
+            await self.app(scope, receive, send)
+            return
+        self.gate.begin_request()
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.gate.end_request()
 
 
 def _ids(raw: Optional[str]) -> List[int]:
@@ -645,6 +699,7 @@ def create_app(
         search_engine.release_vram()
         return None
 
+    interactive_gate = InteractiveGate()
     index_jobs = IndexJobManager(
         cfg,
         db,
@@ -655,7 +710,11 @@ def create_app(
         blocker=lambda: _gpu_for_index_or_objects(
             custom_jobs.is_running, "Právě se hledají vaše předměty — počkejte chvíli nebo hledání zastavte."
         ),
+        interactive_gate=interactive_gate,
     )
+    # Během indexace hledání sdílí už načtený SigLIP 2 indexeru (nenačítá se druhá kopie modelu do VRAM)
+    search_engine.shared_text_encoder = index_jobs.encode_query_text
+    search_engine.is_gpu_busy = lambda: index_jobs.is_gpu_active
     custom_jobs = CustomObjectJobManager(
         custom_engine,
         blocker=lambda: _gpu_for_index_or_objects(
@@ -880,6 +939,8 @@ def create_app(
         version=__version__,
         description="100% lokální offline AI vyhledávač archivu (přísně read-only vůči externímu HDD).",
     )
+    # Během aktivního požadavku uživatele dá indexeru signál krátce ustoupit (uvnitř ochrany LocalOnly)
+    app.add_middleware(_InteractivePriorityMiddleware, gate=interactive_gate)
     # Ochrana proti CSRF a DNS rebindingu (cizí webová stránka v prohlížeči nesmí ovládat Findex)
     from findex.security import LocalOnlyMiddleware
 
@@ -892,6 +953,7 @@ def create_app(
     app.state.face_store = face_store
     app.state.search_engine = search_engine
     app.state.index_jobs = index_jobs
+    app.state.interactive_gate = interactive_gate
     app.state.custom_engine = custom_engine
     app.state.custom_jobs = custom_jobs
     app.state.ai_engine = ai_engine
@@ -928,15 +990,37 @@ def create_app(
             headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
         )
 
+    @app.get("/api/ping", include_in_schema=False)
+    def api_ping() -> Dict[str, Any]:
+        """Okamžitá kontrola běžící instance bez dotazu do DB, na disk ani na GPU (používá spouštěč)."""
+        return {
+            "app": "findex",
+            "version": __version__,
+            "build": boot_build,
+            "build_frozen": True,
+            "pid": os.getpid(),
+            "indexing": index_jobs.is_running,
+        }
+
     @app.post("/api/shutdown", include_in_schema=False)
     def api_shutdown() -> Dict[str, Any]:
         """Ukončí server — volá ho nově spuštěný Findex, když na portu ještě běží starší instance."""
         from findex import gpu_runtime
 
         def _stop_jobs() -> None:
-            for job in (geo_jobs, analysis_jobs, ai_jobs, custom_jobs, index_jobs):
+            jobs = (geo_jobs, analysis_jobs, ai_jobs, custom_jobs, index_jobs)
+            # Nejdřív poslat stop všem úlohám najednou, ať se ukončují souběžně místo 5 × 4 s za sebou
+            for job in jobs:
                 try:
-                    job.shutdown(timeout=4.0)
+                    if hasattr(job, "stop"):
+                        job.stop()
+                except Exception:
+                    pass
+            deadline = time.monotonic() + 5.0
+            for job in jobs:
+                rem = max(0.1, deadline - time.monotonic())
+                try:
+                    job.shutdown(timeout=rem)
                 except Exception:
                     pass
 

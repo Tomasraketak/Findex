@@ -90,3 +90,78 @@ def test_foreign_program_on_port_is_left_alone(monkeypatch):
     monkeypatch.setattr(cli, "_port_busy", lambda host, port: True)
     monkeypatch.setattr(cli, "_http_json", lambda url, method="GET", timeout=3.0: None)
     assert cli._replace_running_instance("127.0.0.1", 8765, "http://127.0.0.1:8765") == "foreign"
+
+
+def test_ping_endpoint_is_fast_and_used_by_launcher(monkeypatch):
+    with tempfile.TemporaryDirectory() as t:
+        client = _client(Path(t))
+        r = client.get("/api/ping")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["app"] == "findex"
+        assert data["build"] == build_id()
+        assert data["build_frozen"] is True
+        assert isinstance(data["pid"], int) and data["pid"] > 0
+
+    called = []
+
+    def fake_http(url, method="GET", timeout=3.0):
+        called.append(url)
+        if url.endswith("/api/ping"):
+            return {"app": "findex", "build": build_id(), "build_frozen": True, "pid": 4242}
+        raise AssertionError("Neměl se volat pomalý /api/status, když odpověděl /api/ping")
+
+    monkeypatch.setattr(cli, "_port_busy", lambda host, port: True)
+    monkeypatch.setattr(cli, "_http_json", fake_http)
+    assert cli._replace_running_instance("127.0.0.1", 8765, "http://127.0.0.1:8765") == "same"
+    assert called == ["http://127.0.0.1:8765/api/ping"]
+
+
+def test_parse_netstat_listening_pids_handles_czech_and_ipv6():
+    sample = """
+Aktivní připojení
+
+  Proto  Místní adresa          Cizí adresa            Stav           PID
+  TCP    127.0.0.1:8765         0.0.0.0:0              NASLOUCHÁNÍ     1234
+  TCP    127.0.0.1:8765         127.0.0.1:54321        NAVÁZÁNO        9999
+  TCP    [::1]:8765             [::]:0                 LISTENING       2345
+  TCP    0.0.0.0:18765          0.0.0.0:0              LISTENING       5555
+  TCP    127.0.0.1:8765         0.0.0.0:0              NASLOUCH?N?     3456
+  TCP    127.0.0.1:8765         0.0.0.0:0              LISTENING       7777
+"""
+    assert cli._parse_netstat_listening_pids(sample, 8765, self_pid=7777) == [1234, 2345, 3456]
+
+
+def test_is_findex_process_info_distinguishes_findex_from_foreign():
+    assert cli._is_findex_process_info("python.exe", r'C:\Findex\.venv\Scripts\python.exe C:\Findex\app.py')
+    assert cli._is_findex_process_info("pythonw.exe", "pythonw -m findex.cli serve")
+    assert not cli._is_findex_process_info("node.exe", "node C:\\Findex\\server.js")
+    assert not cli._is_findex_process_info("python.exe", r"C:\OtherApp\venv\python.exe C:\OtherApp\app.py")
+
+
+def test_unresponsive_findex_pid_is_replaced_but_foreign_is_kept(monkeypatch):
+    busy = [True]
+    killed = []
+
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "_port_busy", lambda host, port: busy[0])
+    monkeypatch.setattr(cli, "_http_json", lambda url, method="GET", timeout=3.0: None)
+    monkeypatch.setattr(cli, "_windows_pids_on_port", lambda port: [4321])
+    monkeypatch.setattr(cli, "_windows_is_findex_pid", lambda pid: pid == 4321)
+
+    def fake_kill(pids, host, port):
+        killed.extend(pids)
+        busy[0] = False
+        return True
+
+    monkeypatch.setattr(cli, "_kill_windows_pids", fake_kill)
+    assert cli._replace_running_instance("127.0.0.1", 8765, "http://127.0.0.1:8765") == "free"
+    assert killed == [4321]
+
+    # Cizí proces na portu 8765 se zabít nesmí
+    busy[0] = True
+    killed.clear()
+    monkeypatch.setattr(cli, "_windows_is_findex_pid", lambda pid: False)
+    assert cli._replace_running_instance("127.0.0.1", 8765, "http://127.0.0.1:8765") == "foreign"
+    assert killed == []
+

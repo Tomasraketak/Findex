@@ -19,6 +19,7 @@ from findex.db import FindexDB
 from findex.duplicates import find_duplicates
 from findex.faces import cluster_faces
 from findex.indexer import ArchiveIndexer
+from findex.priority import InteractiveGate, lower_current_thread_priority
 from findex.vectors import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -56,6 +57,7 @@ class IndexJobManager:
         mock_ai: bool = False,
         on_finished: Optional[Callable[[], None]] = None,
         blocker: Optional[Callable[[], Optional[str]]] = None,
+        interactive_gate: Optional[InteractiveGate] = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -64,9 +66,11 @@ class IndexJobManager:
         self.mock_ai = mock_ai
         self.on_finished = on_finished
         self.blocker = blocker
+        self.interactive_gate = interactive_gate
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._indexer: Optional[ArchiveIndexer] = None
+        self._gpu_active: bool = False
         self._stop_requested = False
         self._state: Dict[str, Any] = self._blank_state()
         self._photos_started_at: Optional[float] = None
@@ -112,6 +116,33 @@ class IndexJobManager:
     def is_running(self) -> bool:
         with self._lock:
             return bool(self._state["running"])
+
+    @property
+    def is_gpu_active(self) -> bool:
+        """True během aktivní GPU fáze indexace (fotky + videa); False v klidu i během CPU dočištění."""
+        with self._lock:
+            return bool(self._state["running"] and self._gpu_active)
+
+    def encode_query_text(self, query: str) -> Optional[Any]:
+        """
+        Sdílí už načtený SigLIP 2 z běžící indexace pro vyhledávací dotaz uživatele:
+        nenačítá se druhá kopie modelu do VRAM a dotaz má přednost mezi dávkami (~5 ms).
+        """
+        with self._lock:
+            if not (self._state["running"] and self._gpu_active):
+                return None
+            indexer = self._indexer
+        if indexer is None or not self.config.enable_siglip:
+            return None
+        if self.config.phased_gpu_mode and not indexer.mock_ai:
+            siglip = getattr(indexer.vision, "siglip", None)
+            if siglip is None or not siglip.is_loaded:
+                return None
+        try:
+            return indexer.vision.encode_text(query)
+        except Exception:  # noqa: BLE001
+            logger.debug("Sdílený SigLIP 2 enkodér při indexaci selhal", exc_info=True)
+            return None
 
     def status(self) -> Dict[str, Any]:
         now = time.time()
@@ -206,6 +237,7 @@ class IndexJobManager:
             self._photos_started_at = None
             self._photos_finished_at = None
             self._videos_started_at = None
+            self._gpu_active = True
             self._state.update(
                 running=True,
                 stage="starting",
@@ -259,12 +291,19 @@ class IndexJobManager:
             self._named_assign_thread.join(timeout=60)
 
         def work() -> None:
+            lower_current_thread_priority()
             # Vlastní vlákno = vlastní spojení s DB: callback průběhu může přijít uprostřed transakce indexeru
             try:
                 from findex.faces import assign_new_faces_to_named
 
                 top = int(self.db._get_conn().execute("SELECT COALESCE(MAX(id), 0) FROM faces").fetchone()[0])
-                n = assign_new_faces_to_named(self.db, self.face_store, self.config, min_face_id=self._named_assign_from)
+                n = assign_new_faces_to_named(
+                    self.db,
+                    self.face_store,
+                    self.config,
+                    min_face_id=self._named_assign_from,
+                    interactive_gate=self.interactive_gate,
+                )
                 # Nepřiřazené obličeje příště znovu nezkoušet (dořeší je shlukování na konci)
                 self._named_assign_from = top
                 if n:
@@ -330,6 +369,7 @@ class IndexJobManager:
             self._state.update(upd)
 
     def _run(self, reindex_errors: bool, with_post: bool, source_ids: Optional[List[int]] = None) -> None:
+        lower_current_thread_priority()
         result: Dict[str, Any] = {}
         try:
             self._named_assign_at = time.time()
@@ -344,24 +384,38 @@ class IndexJobManager:
                 face_store=self.face_store,
                 mock_ai=self.mock_ai,
                 progress_callback=self._on_progress,
+                interactive_gate=self.interactive_gate,
             )
             with self._lock:
                 self._indexer = indexer
+                self._gpu_active = True
                 if self._stop_requested:
                     indexer.stop_event.set()
             self._update(stage="scanning", stage_label=STAGE_LABELS["scanning"])
-            result = indexer.run(
-                source_ids=source_ids,
-                reindex_errors=reindex_errors,
-                show_progress=False,
-                install_signal_handlers=False,
-            )
+            try:
+                result = indexer.run(
+                    source_ids=source_ids,
+                    reindex_errors=reindex_errors,
+                    show_progress=False,
+                    install_signal_handlers=False,
+                )
+            finally:
+                try:
+                    self._update(accel=indexer.accel_report())
+                except Exception:
+                    pass
+                # GPU modely indexeru jsou po indexer.run() uvolněné — hledání může dál používat GPU samo
+                with self._lock:
+                    self._indexer = None
+                    self._gpu_active = False
 
             if not (with_post and not result.get("interrupted")):
                 self._assign_named_faces(force=True)  # i po zastavení: známí lidé na nových fotkách
             if with_post and not result.get("interrupted"):
                 self._update(stage="faces", stage_label=STAGE_LABELS["faces"], current="")
-                c_res = cluster_faces(self.db, self.face_store, self.config)
+                c_res = cluster_faces(
+                    self.db, self.face_store, self.config, interactive_gate=self.interactive_gate
+                )
                 result["new_persons"] = int(c_res.get("new_persons", 0))
                 result["total_persons"] = int(c_res.get("total_persons", 0))
                 self._update(stage="duplicates", stage_label=STAGE_LABELS["duplicates"])
@@ -374,10 +428,6 @@ class IndexJobManager:
                 except Exception:  # noqa: BLE001
                     logger.exception("Hledání sérií fotek selhalo")
 
-            try:
-                self._update(accel=indexer.accel_report())
-            except Exception:
-                pass
             final = "stopped" if result.get("interrupted") else "done"
             self._update(stage=final, stage_label=STAGE_LABELS[final], result=result, current="")
         except Exception as exc:  # noqa: BLE001 — chyba se musí zobrazit v UI, ne shodit server
@@ -387,6 +437,7 @@ class IndexJobManager:
             self.db.close()
             with self._lock:
                 self._indexer = None
+                self._gpu_active = False
                 self._state["running"] = False
                 self._state["finished_at"] = time.time()
                 if self._state["started_at"]:
@@ -621,6 +672,8 @@ class AiTextJobManager:
         self._first_done: int = 0
         self._engine_eta_sec: Optional[float] = None
         self._engine_eta_at: Optional[float] = None
+        self._totals_cache: Optional[Dict[str, Any]] = None
+        self._totals_at: float = 0.0
         self.paused_by_user = False
 
     @staticmethod
@@ -662,6 +715,8 @@ class AiTextJobManager:
             first_done = self._first_done
             eng_eta = self._engine_eta_sec
             eng_eta_at = self._engine_eta_at
+            cached_totals = self._totals_cache
+            cached_at = self._totals_at
         started_at = st.get("started_at")
         if started_at:
             end = now if st["running"] else (st.get("finished_at") or now)
@@ -688,10 +743,18 @@ class AiTextJobManager:
                         eta = round((dt / done) * rem, 1)
         st["eta_sec"] = eta
         st["paused_by_user"] = self.paused_by_user
-        try:
-            st["totals"] = self.engine.totals()
-        except Exception:
-            st["totals"] = None
+        is_busy = bool(self.busy is not None and self.busy())
+        if is_busy and not st["running"] and cached_totals is not None and (now - cached_at) < 5.0:
+            st["totals"] = dict(cached_totals)
+        else:
+            try:
+                totals = self.engine.totals()
+                st["totals"] = totals
+                with self._lock:
+                    self._totals_cache = dict(totals) if isinstance(totals, dict) else None
+                    self._totals_at = now
+            except Exception:
+                st["totals"] = None
         return st
 
     def start(self, user: bool = False) -> Dict[str, Any]:

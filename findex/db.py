@@ -619,10 +619,10 @@ class FindexDB:
                 check_same_thread=False,
             )
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA busy_timeout = 30000;")
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA foreign_keys = ON;")
-            conn.execute("PRAGMA busy_timeout = 30000;")
+            conn.execute("PRAGMA wal_autocheckpoint = 2000;")
             # Rychlé čtení při nízké RAM: 16 MB na vlákno + 1 GB sdílený mmap přes OS page cache
             conn.execute("PRAGMA cache_size = -16384;")
             conn.execute("PRAGMA mmap_size = 1073741824;")

@@ -166,6 +166,7 @@
         ...options,
       });
     } catch (e) {
+      if (e && e.name === "AbortError") throw e;
       // „Failed to fetch“ = spojení se serverem se nepovedlo (server spadl, restartuje se, nebo je přetížený)
       clientDiag.requests.network += 1;
       clientDiag.log("network", e.message, { url, method: options.method || "GET", ms: Math.round(performance.now() - t0) });
@@ -818,13 +819,20 @@
     window.addEventListener("resize", maybeAutoLoadMore, { passive: true });
   }
 
+  let searchAbort = null;
+
   async function runSearch(reset = true) {
     const seq = ++searchSeq;
     if (reset) {
+      if (searchAbort) {
+        try { searchAbort.abort(); } catch (_) {}
+      }
       state.search.offset = 0;
       state.search.items = [];
       loadingMore = false;
     }
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (reset) searchAbort = ctrl;
     renderActiveFilterChips();
 
     const params = filterParams();
@@ -853,8 +861,18 @@
     }
     $$("#view-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === state.search.view));
 
+    let busyTimer = null;
+    if (reset) {
+      busyTimer = setTimeout(() => {
+        if (seq === searchSeq) {
+          const rc = $("#results-count");
+          if (rc) rc.innerHTML = '<span class="muted-xs">Hledám…</span>';
+        }
+      }, 180);
+    }
+
     try {
-      const data = await apiJson(url);
+      const data = await apiJson(url, ctrl ? { signal: ctrl.signal } : {});
       // Rychlé klikání po filtrech: pozdě doražená odpověď staršího dotazu nesmí přepsat novější výsledky.
       if (seq !== searchSeq) return;
       state.search.total = data.total;
@@ -888,7 +906,11 @@
       syncBulkPersonUi();
       syncAlbumUi();
     } catch (e) {
+      if (e && e.name === "AbortError") return;
       if (seq === searchSeq) showToast(`Chyba vyhledávání: ${e.message}`, "err");
+    } finally {
+      if (busyTimer) clearTimeout(busyTimer);
+      if (reset && searchAbort === ctrl) searchAbort = null;
     }
   }
 
@@ -5437,7 +5459,8 @@
     if (st.running) {
       indexUi.wasRunning = true;
       clearTimeout(indexUi.timer);
-      indexUi.timer = setTimeout(pollIndexStatus, 1000);
+      const modalOpen = !$("#index-modal").classList.contains("hidden");
+      indexUi.timer = setTimeout(pollIndexStatus, modalOpen ? 1000 : 1800);
     } else if (indexUi.wasRunning) {
       indexUi.wasRunning = false;
       indexUi.procStart = null;
@@ -7048,7 +7071,8 @@
   let bgWatchTimer = null;
   async function pollBgJobsWatch() {
     clearTimeout(bgWatchTimer);
-    if (document.visibilityState === "visible") {
+    const indexingNow = Boolean(lastIndexStatus && lastIndexStatus.running);
+    if (document.visibilityState === "visible" && !indexingNow) {
       try {
         const [idxSt, custSt, aiSt, anSt] = await Promise.all([
           apiJson("/api/index/status").catch(() => null),
@@ -7065,14 +7089,15 @@
         if (anSt) renderAnalysisStatus(anSt);
         renderIndexStatus(lastIndexStatus || { running: false, stage: "idle" });
       } catch (_) {}
+    } else if (indexingNow && !indexUi.timer) {
+      pollIndexStatus();
     }
-    const anyRunning = Boolean(
-      (lastIndexStatus && lastIndexStatus.running)
-      || (lastCustomJobStatus && lastCustomJobStatus.running)
+    const otherRunning = Boolean(
+      (lastCustomJobStatus && lastCustomJobStatus.running)
       || (aiUi.st && aiUi.st.running)
       || (analysisUi.st && analysisUi.st.running)
     );
-    bgWatchTimer = setTimeout(pollBgJobsWatch, anyRunning ? 3000 : 10000);
+    bgWatchTimer = setTimeout(pollBgJobsWatch, otherRunning ? 3000 : 10000);
   }
 
   async function startIndexing(btn) {

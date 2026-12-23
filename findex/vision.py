@@ -23,7 +23,8 @@ from PIL import Image
 
 from findex.coco_cz import translate_coco_label
 from findex.config import FindexConfig
-from findex.env_check import CREATE_NO_WINDOW, check_ffmpeg_cuda_decoders, find_ffmpeg_executable
+from findex.env_check import check_ffmpeg_cuda_decoders, find_ffmpeg_executable
+from findex.priority import BG_SUBPROCESS_FLAGS
 from findex.vectors import l2_normalize
 
 logger = logging.getLogger(__name__)
@@ -105,6 +106,8 @@ class Siglip2Encoder:
         self._processor = None
         self._dim: Optional[int] = None
         self._lock = threading.RLock()
+        self._text_cond = threading.Condition()
+        self._text_waiting: int = 0
 
     @property
     def is_loaded(self) -> bool:
@@ -170,11 +173,15 @@ class Siglip2Encoder:
             self._processor = None
             cleanup_cuda_cache()
 
-    def encode_images(self, images: Sequence[Image.Image], batch_size: Optional[int] = None) -> np.ndarray:
+    def encode_images(
+        self,
+        images: Sequence[Image.Image],
+        batch_size: Optional[int] = None,
+        interactive_gate: Optional[Any] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> np.ndarray:
         if not images:
             return np.zeros((0, self._dim or 768), dtype=np.float32)
-        self.load()
-        assert self._model is not None and self._processor is not None
 
         import torch
 
@@ -184,21 +191,32 @@ class Siglip2Encoder:
         total = len(images)
 
         while idx < total:
+            # Uživatelský dotaz v hledání má přednost před další GPU dávkou indexace (~5 ms)
+            if self._text_waiting > 0:
+                with self._text_cond:
+                    while self._text_waiting > 0:
+                        self._text_cond.wait(timeout=0.05)
+            if interactive_gate is not None:
+                interactive_gate.yield_if_interactive(stop_event=stop_event, max_wait=0.8)
+
             batch = list(images[idx : idx + bs])
             try:
-                inputs = self._processor(images=batch, return_tensors="pt")
-                inputs = {k: v.to(self.device, non_blocking=True) for k, v in inputs.items()}
-                with torch.inference_mode():
-                    if self.device == "cuda" and self.dtype is not None:
-                        with torch.amp.autocast("cuda", dtype=self.dtype):
+                with self._lock:
+                    self.load()
+                    assert self._model is not None and self._processor is not None
+                    inputs = self._processor(images=batch, return_tensors="pt")
+                    inputs = {k: v.to(self.device, non_blocking=True) for k, v in inputs.items()}
+                    with torch.inference_mode():
+                        if self.device == "cuda" and self.dtype is not None:
+                            with torch.amp.autocast("cuda", dtype=self.dtype):
+                                raw_feats = self._model.get_image_features(**inputs)
+                        else:
                             raw_feats = self._model.get_image_features(**inputs)
-                    else:
-                        raw_feats = self._model.get_image_features(**inputs)
-                    feats = _unwrap_feature_tensor(raw_feats).float()
-                    feats = feats / feats.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-12)
-                    arr = feats.detach().cpu().numpy().astype(np.float32)
-                    self._dim = int(arr.shape[-1])
-                    outputs.append(arr)
+                        feats = _unwrap_feature_tensor(raw_feats).float()
+                        feats = feats / feats.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-12)
+                        arr = feats.detach().cpu().numpy().astype(np.float32)
+                        self._dim = int(arr.shape[-1])
+                        outputs.append(arr)
                 idx += len(batch)
             except RuntimeError as exc:
                 if "out of memory" in str(exc).lower() and self.device == "cuda" and bs > 1:
@@ -211,32 +229,41 @@ class Siglip2Encoder:
         return np.vstack(outputs) if len(outputs) > 1 else outputs[0]
 
     def encode_text(self, query: str) -> np.ndarray:
-        self.load()
-        assert self._model is not None and self._processor is not None
-
         import torch
 
-        # SigLIP 2 byl trénován s malými písmeny a pevným padding="max_length", max_length=64
-        text_norm = (query or "").strip().lower()
-        inputs = self._processor(
-            text=[text_norm],
-            padding="max_length",
-            max_length=64,
-            truncation=True,
-            return_tensors="pt",
-        )
-        inputs = {k: v.to(self.device) for k, v in inputs.items()}
-        with torch.inference_mode():
-            if self.device == "cuda" and self.dtype is not None:
-                with torch.amp.autocast("cuda", dtype=self.dtype):
-                    raw_feats = self._model.get_text_features(**inputs)
-            else:
-                raw_feats = self._model.get_text_features(**inputs)
-            feats = _unwrap_feature_tensor(raw_feats).float()
-            feats = feats / feats.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-12)
-            arr = feats.detach().cpu().numpy().reshape(-1).astype(np.float32)
-            self._dim = int(arr.shape[0])
-            return arr
+        with self._text_cond:
+            self._text_waiting += 1
+        try:
+            with self._lock:
+                self.load()
+                assert self._model is not None and self._processor is not None
+
+                # SigLIP 2 byl trénován s malými písmeny a pevným padding="max_length", max_length=64
+                text_norm = (query or "").strip().lower()
+                inputs = self._processor(
+                    text=[text_norm],
+                    padding="max_length",
+                    max_length=64,
+                    truncation=True,
+                    return_tensors="pt",
+                )
+                inputs = {k: v.to(self.device) for k, v in inputs.items()}
+                with torch.inference_mode():
+                    if self.device == "cuda" and self.dtype is not None:
+                        with torch.amp.autocast("cuda", dtype=self.dtype):
+                            raw_feats = self._model.get_text_features(**inputs)
+                    else:
+                        raw_feats = self._model.get_text_features(**inputs)
+                    feats = _unwrap_feature_tensor(raw_feats).float()
+                    feats = feats / feats.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-12)
+                    arr = feats.detach().cpu().numpy().reshape(-1).astype(np.float32)
+                    self._dim = int(arr.shape[0])
+                    return arr
+        finally:
+            with self._text_cond:
+                self._text_waiting = max(0, self._text_waiting - 1)
+                if self._text_waiting == 0:
+                    self._text_cond.notify_all()
 
 
 class YoloObjectDetector:
@@ -284,11 +311,11 @@ class YoloObjectDetector:
         self,
         images: Sequence[Image.Image],
         batch_size: Optional[int] = None,
+        interactive_gate: Optional[Any] = None,
+        stop_event: Optional[threading.Event] = None,
     ) -> List[List[Dict[str, Any]]]:
         if not images:
             return []
-        self.load()
-        assert self._model is not None
 
         bs = max(1, int(batch_size or self.config.yolo_batch_size))
         all_detections: List[List[Dict[str, Any]]] = []
@@ -296,17 +323,22 @@ class YoloObjectDetector:
         total = len(images)
 
         while idx < total:
+            if interactive_gate is not None:
+                interactive_gate.yield_if_interactive(stop_event=stop_event, max_wait=0.8)
             batch = list(images[idx : idx + bs])
             try:
-                results = self._model.predict(
-                    source=batch,
-                    conf=self.conf_threshold,
-                    device=0 if self.device == "cuda" else "cpu",
-                    half=(self.device == "cuda"),
-                    verbose=False,
-                    # Fotky se dekódují na 1024 px: ve zmenšení na 640 by malé předměty zmizely. Snímky videa 640 px mají.
-                    imgsz=640 if max(max(im.size) for im in batch) <= 700 else 960,
-                )
+                with self._lock:
+                    self.load()
+                    assert self._model is not None
+                    results = self._model.predict(
+                        source=batch,
+                        conf=self.conf_threshold,
+                        device=0 if self.device == "cuda" else "cpu",
+                        half=(self.device == "cuda"),
+                        verbose=False,
+                        # Fotky se dekódují na 1024 px: ve zmenšení na 640 by malé předměty zmizely. Snímky videa 640 px mají.
+                        imgsz=640 if max(max(im.size) for im in batch) <= 700 else 960,
+                    )
                 for img_obj, res in zip(batch, results):
                     w, h = img_obj.size
                     w = max(1, w)
@@ -430,7 +462,12 @@ class VisionPipeline:
     def embedding_model_name(self) -> str:
         return "mock-vision-64d" if self.mock_ai else self.config.siglip_model
 
-    def encode_images(self, images: Sequence[Image.Image]) -> Optional[np.ndarray]:
+    def encode_images(
+        self,
+        images: Sequence[Image.Image],
+        interactive_gate: Optional[Any] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> Optional[np.ndarray]:
         if not self.config.enable_siglip or not images:
             return None
         if self.mock_ai and self._mock is not None:
@@ -440,7 +477,7 @@ class VisionPipeline:
         if over and self.yolo is not None and self.yolo.is_loaded:
             logger.info("VRAM %.1f GB >= limit %.1f GB — uvolňuji YOLO před SigLIP 2.", used_gb, self.config.vram_budget_gb)
             self.yolo.unload()
-        vecs = self.siglip.encode_images(images)
+        vecs = self.siglip.encode_images(images, interactive_gate=interactive_gate, stop_event=stop_event)
         if self.config.phased_gpu_mode:
             self.siglip.unload()
         return vecs
@@ -453,7 +490,12 @@ class VisionPipeline:
         assert self.siglip is not None
         return self.siglip.encode_text(query)
 
-    def detect_objects(self, images: Sequence[Image.Image]) -> List[List[Dict[str, Any]]]:
+    def detect_objects(
+        self,
+        images: Sequence[Image.Image],
+        interactive_gate: Optional[Any] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> List[List[Dict[str, Any]]]:
         if not self.config.enable_objects or not images:
             return [[] for _ in images]
         if self.mock_ai and self._mock is not None:
@@ -463,7 +505,7 @@ class VisionPipeline:
         if over and self.siglip is not None and self.siglip.is_loaded:
             logger.info("VRAM %.1f GB >= limit %.1f GB — uvolňuji SigLIP 2 před YOLO.", used_gb, self.config.vram_budget_gb)
             self.siglip.unload()
-        dets = self.yolo.detect_batch(images)
+        dets = self.yolo.detect_batch(images, interactive_gate=interactive_gate, stop_event=stop_event)
         if self.config.phased_gpu_mode:
             self.yolo.unload()
         return dets
@@ -523,6 +565,10 @@ def _iter_ffmpeg_1fps(
     cmd: List[str] = [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-nostdin"]
     if use_hwaccel:
         cmd += ["-hwaccel", "cuda"]
+    else:
+        # SW dekódování nechat na max půlce jader (2–4), ať nezaseká UI ani prohlížeč
+        sw_threads = max(2, min(4, (os.cpu_count() or 4) // 2))
+        cmd += ["-threads", str(sw_threads)]
     cmd += [
         "-i", str(video_path),
         "-vf", f"fps={fps},scale={target_w}:{target_h}:flags=fast_bilinear",
@@ -536,7 +582,7 @@ def _iter_ffmpeg_1fps(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        creationflags=CREATE_NO_WINDOW,
+        creationflags=BG_SUBPROCESS_FLAGS,
     )
     frame_idx = 0
     eof = False

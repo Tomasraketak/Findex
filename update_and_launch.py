@@ -297,7 +297,14 @@ def main() -> int:
 
     extra = ["--restart"] if (updated or _DEPS_REINSTALLED) and "--restart" not in sys.argv[1:] else []
     cmd = [py_exec, app_py] + extra + sys.argv[1:]
-    return subprocess.call(cmd, cwd=APP_DIR)
+    code = subprocess.call(cmd, cwd=APP_DIR)
+    if code != 0 and os.name == "nt" and sys.stdin is not None and sys.stdin.isatty():
+        print("\n[Findex] Spuštění skončilo chybou (viz zpráva výše). Stiskněte Enter pro zavření…")
+        try:
+            input()
+        except EOFError:
+            pass
+    return code
 
 
 if __name__ == "__main__":

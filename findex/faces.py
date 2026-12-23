@@ -576,7 +576,13 @@ def _taken_persons(conn: Any, rows: Sequence[Any]) -> Dict[Any, set]:
     return out
 
 
-def assign_new_faces_to_named(db: FindexDB, face_store: VectorStore, config: FindexConfig, min_face_id: int = 0) -> int:
+def assign_new_faces_to_named(
+    db: FindexDB,
+    face_store: VectorStore,
+    config: FindexConfig,
+    min_face_id: int = 0,
+    interactive_gate: Optional[Any] = None,
+) -> int:
     """
     Rychlé přiřazení právě zaindexovaných obličejů k POJMENOVANÝM osobám (běží i během indexace),
     takže nové fotky známých lidí jdou hledat hned — bez čekání na celé shlukování na konci.
@@ -600,6 +606,8 @@ def assign_new_faces_to_named(db: FindexDB, face_store: VectorStore, config: Fin
     thresh = float(config.face_assign_named_threshold)
     taken = _taken_persons(conn, rows)
     for start in range(0, len(rows), 4096):
+        if interactive_gate is not None:
+            interactive_gate.yield_if_interactive(max_wait=0.5)
         sub = rows[start : start + 4096]
         vecs = face_store.get_vectors([int(r["embedding_idx"]) for r in sub])
         for r, pid in zip(sub, matcher.choose(
@@ -609,9 +617,17 @@ def assign_new_faces_to_named(db: FindexDB, face_store: VectorStore, config: Fin
                 updates.append((pid, int(r["id"])))
                 media.add(int(r["media_id"]))
     if updates:
-        with db.transaction() as tx:
-            tx.executemany("UPDATE faces SET person_id = ? WHERE id = ? AND person_id IS NULL", updates)
-            db.sync_fts_for_media_ids(media, conn=tx)
+        # Zapisovat po menších dávkách, ať zámek databáze neblokuje klikání v UI
+        for start in range(0, len(updates), 500):
+            if interactive_gate is not None:
+                interactive_gate.yield_if_interactive(max_wait=0.5)
+            with db.transaction() as tx:
+                tx.executemany("UPDATE faces SET person_id = ? WHERE id = ? AND person_id IS NULL", updates[start : start + 500])
+        media_list = sorted(media)
+        for start in range(0, len(media_list), 200):
+            if interactive_gate is not None:
+                interactive_gate.yield_if_interactive(max_wait=0.5)
+            db.sync_fts_for_media_ids(media_list[start : start + 200])
     return len(updates)
 
 
@@ -623,6 +639,7 @@ def cluster_faces(
     min_samples: Optional[int] = None,
     reset_unnamed: bool = False,
     reset_all: bool = False,
+    interactive_gate: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Shlukuje 512D embeddingy obličejů do skupin osob (``Osoba #1``, ``Osoba #2``, ...).
@@ -648,134 +665,152 @@ def cluster_faces(
     clustered_new_faces = 0
     noise_faces = 0
 
-    with db.transaction() as conn:
-        if reset_all:
-            conn.execute("UPDATE faces SET person_id = NULL")
-            conn.execute("DELETE FROM persons")
-        elif reset_unnamed:
-            unnamed_ids = [
-                int(r["id"])
-                for r in conn.execute("SELECT id FROM persons WHERE is_named = 0 AND is_hidden = 0").fetchall()
-            ]
-            for start in range(0, len(unnamed_ids), 500):
-                chunk = unnamed_ids[start : start + 500]
-                ph = ",".join("?" for _ in chunk)
-                conn.execute(f"UPDATE faces SET person_id = NULL WHERE person_id IN ({ph})", tuple(chunk))
-                conn.execute(f"DELETE FROM persons WHERE id IN ({ph})", tuple(chunk))
+    if reset_all or reset_unnamed:
+        with db.transaction() as tx:
+            if reset_all:
+                tx.execute("UPDATE faces SET person_id = NULL")
+                tx.execute("DELETE FROM persons")
+            elif reset_unnamed:
+                unnamed_ids = [
+                    int(r["id"])
+                    for r in tx.execute("SELECT id FROM persons WHERE is_named = 0 AND is_hidden = 0").fetchall()
+                ]
+                for start in range(0, len(unnamed_ids), 500):
+                    chunk = unnamed_ids[start : start + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    tx.execute(f"UPDATE faces SET person_id = NULL WHERE person_id IN ({ph})", tuple(chunk))
+                    tx.execute(f"DELETE FROM persons WHERE id IN ({ph})", tuple(chunk))
 
-        # 1. Centroidy existujících osob + u pojmenovaných i vzorové obličeje (jeden člověk s brýlemi / bez,
-        #    dítě / dospělý — samotný průměr by ho někdy minul)
-        matcher = _PersonMatcher.build(conn, face_store)
+    # Čtení, přiřazení i náročný DBSCAN probíhají MIMO zápisovou transakci DB, takže UI může dál ukládat změny
+    conn = db._get_conn()
+    # 1. Centroidy existujících osob + u pojmenovaných i vzorové obličeje (jeden člověk s brýlemi / bez,
+    #    dítě / dospělý — samotný průměr by ho někdy minul)
+    matcher = _PersonMatcher.build(conn, face_store)
 
-        # Načíst všechny nepřiřazené obličeje
-        unassigned_rows = conn.execute(
-            """
-            SELECT id, media_id, timestamp_sec, det_score, embedding_idx
-            FROM faces
-            WHERE person_id IS NULL AND not_face = 0
-            ORDER BY id ASC
-            """
-        ).fetchall()
+    # Načíst všechny nepřiřazené obličeje
+    unassigned_rows = conn.execute(
+        """
+        SELECT id, media_id, timestamp_sec, det_score, embedding_idx
+        FROM faces
+        WHERE person_id IS NULL AND not_face = 0
+        ORDER BY id ASC
+        """
+    ).fetchall()
 
-        if not unassigned_rows:
-            total_persons = int(conn.execute("SELECT COUNT(*) FROM persons WHERE is_hidden = 0").fetchone()[0])
-            return {
-                "assigned_to_existing": 0,
-                "new_persons": 0,
-                "clustered_faces": 0,
-                "noise_faces": 0,
-                "total_persons": total_persons,
-            }
-
-        unassigned_emb_idx = [int(r["embedding_idx"]) for r in unassigned_rows]
-        unassigned_vecs = face_store.get_vectors(unassigned_emb_idx)
-
-        remaining_rows: List[Any] = []
-        remaining_vecs_list: List[np.ndarray] = []
-
-        # Načíst ruční zamítnutí (uživatel označil, že na daném obličeji daná osoba NENÍ)
-        rejected_by_face: Dict[int, set[int]] = {}
-        try:
-            for r_fid, r_pid in conn.execute("SELECT face_id, person_id FROM face_rejections").fetchall():
-                rejected_by_face.setdefault(int(r_fid), set()).add(int(r_pid))
-        except Exception:
-            pass
-
-        # Fáze A: Přiřazení k již existujícím osobám (pojmenované mají přednost, ruční zamítnutí platí)
-        if matcher.ready and unassigned_vecs.shape[0] > 0:
-            updates: List[Tuple[int, int]] = []
-            taken = _taken_persons(conn, unassigned_rows)
-            for start in range(0, unassigned_vecs.shape[0], 4096):
-                sub_vecs = unassigned_vecs[start : start + 4096]
-                sub_rows = unassigned_rows[start : start + 4096]
-                chosen = matcher.choose(
-                    sub_vecs, [rejected_by_face.get(int(r["id"])) for r in sub_rows], assign_thresh,
-                    images=[_image_key(r) for r in sub_rows], taken=taken,
-                )
-                for off, (row, pid) in enumerate(zip(sub_rows, chosen)):
-                    if pid is not None:
-                        updates.append((pid, int(row["id"])))
-                        affected_media_ids.add(int(row["media_id"]))
-                        assigned_to_existing += 1
-                    else:
-                        remaining_rows.append(row)
-                        remaining_vecs_list.append(sub_vecs[off])
-            if updates:
-                conn.executemany("UPDATE faces SET person_id = ? WHERE id = ?", updates)
-        else:
-            remaining_rows = list(unassigned_rows)
-            remaining_vecs_list = [unassigned_vecs[i] for i in range(unassigned_vecs.shape[0])]
-
-        # Fáze B: Kosinový DBSCAN nad zbývajícími nepřiřazenými obličeji
-        if remaining_rows:
-            rem_mat = np.vstack(remaining_vecs_list).astype(np.float32)
-            labels = _chunked_cosine_dbscan(rem_mat, eps=eps_val, min_samples=min_samp)
-
-            clusters: Dict[int, List[Any]] = {}
-            for row, lbl in zip(remaining_rows, labels):
-                lbl_i = int(lbl)
-                if lbl_i < 0:
-                    noise_faces += 1
-                    continue
-                clusters.setdefault(lbl_i, []).append(row)
-
-            # Zjistit nejvyšší existující číslo "Osoba #N"
-            existing_names = [
-                str(r["name"]) for r in conn.execute("SELECT name FROM persons").fetchall()
-            ]
-            next_num = 1
-            for nm in existing_names:
-                if nm.startswith("Osoba #"):
-                    tail = nm[len("Osoba #") :].strip()
-                    if tail.isdigit():
-                        next_num = max(next_num, int(tail) + 1)
-
-            # Seřadit nové shluky od největších po nejmenší
-            now_iso = utc_now_iso()
-            for _, member_rows in sorted(clusters.items(), key=lambda kv: len(kv[1]), reverse=True):
-                best_face = max(member_rows, key=lambda r: float(r["det_score"]))
-                person_name = f"Osoba #{next_num}"
-                next_num += 1
-                cur = conn.execute(
-                    """
-                    INSERT INTO persons (name, is_named, is_hidden, cover_face_id, created_at, updated_at)
-                    VALUES (?, 0, 0, ?, ?, ?)
-                    """,
-                    (person_name, int(best_face["id"]), now_iso, now_iso),
-                )
-                new_pid = int(cur.lastrowid)
-                new_persons_created += 1
-
-                face_updates = [(new_pid, int(r["id"])) for r in member_rows]
-                conn.executemany("UPDATE faces SET person_id = ? WHERE id = ?", face_updates)
-                for r in member_rows:
-                    affected_media_ids.add(int(r["media_id"]))
-                clustered_new_faces += len(member_rows)
-
-        if affected_media_ids:
-            db.sync_fts_for_media_ids(affected_media_ids, conn=conn)
-
+    if not unassigned_rows:
         total_persons = int(conn.execute("SELECT COUNT(*) FROM persons WHERE is_hidden = 0").fetchone()[0])
+        return {
+            "assigned_to_existing": 0,
+            "new_persons": 0,
+            "clustered_faces": 0,
+            "noise_faces": 0,
+            "total_persons": total_persons,
+        }
+
+    unassigned_emb_idx = [int(r["embedding_idx"]) for r in unassigned_rows]
+    unassigned_vecs = face_store.get_vectors(unassigned_emb_idx)
+
+    remaining_rows: List[Any] = []
+    remaining_vecs_list: List[np.ndarray] = []
+
+    # Načíst ruční zamítnutí (uživatel označil, že na daném obličeji daná osoba NENÍ)
+    rejected_by_face: Dict[int, set[int]] = {}
+    try:
+        for r_fid, r_pid in conn.execute("SELECT face_id, person_id FROM face_rejections").fetchall():
+            rejected_by_face.setdefault(int(r_fid), set()).add(int(r_pid))
+    except Exception:
+        pass
+
+    # Fáze A: Přiřazení k již existujícím osobám (pojmenované mají přednost, ruční zamítnutí platí)
+    existing_updates: List[Tuple[int, int]] = []
+    if matcher.ready and unassigned_vecs.shape[0] > 0:
+        taken = _taken_persons(conn, unassigned_rows)
+        for start in range(0, unassigned_vecs.shape[0], 4096):
+            if interactive_gate is not None:
+                interactive_gate.yield_if_interactive(max_wait=0.5)
+            sub_vecs = unassigned_vecs[start : start + 4096]
+            sub_rows = unassigned_rows[start : start + 4096]
+            chosen = matcher.choose(
+                sub_vecs, [rejected_by_face.get(int(r["id"])) for r in sub_rows], assign_thresh,
+                images=[_image_key(r) for r in sub_rows], taken=taken,
+            )
+            for off, (row, pid) in enumerate(zip(sub_rows, chosen)):
+                if pid is not None:
+                    existing_updates.append((pid, int(row["id"])))
+                    affected_media_ids.add(int(row["media_id"]))
+                    assigned_to_existing += 1
+                else:
+                    remaining_rows.append(row)
+                    remaining_vecs_list.append(sub_vecs[off])
+    else:
+        remaining_rows = list(unassigned_rows)
+        remaining_vecs_list = [unassigned_vecs[i] for i in range(unassigned_vecs.shape[0])]
+
+    # Fáze B: Kosinový DBSCAN nad zbývajícími nepřiřazenými obličeji (čistý CPU/RAM výpočet bez DB zámku)
+    clusters: Dict[int, List[Any]] = {}
+    if remaining_rows:
+        if interactive_gate is not None:
+            interactive_gate.yield_if_interactive(max_wait=0.5)
+        rem_mat = np.vstack(remaining_vecs_list).astype(np.float32)
+        labels = _chunked_cosine_dbscan(rem_mat, eps=eps_val, min_samples=min_samp)
+
+        for row, lbl in zip(remaining_rows, labels):
+            lbl_i = int(lbl)
+            if lbl_i < 0:
+                noise_faces += 1
+                continue
+            clusters.setdefault(lbl_i, []).append(row)
+
+    # Zápis výsledků do databáze v krátké transakci
+    if existing_updates or clusters:
+        if interactive_gate is not None:
+            interactive_gate.yield_if_interactive(max_wait=0.5)
+        with db.transaction() as tx:
+            if existing_updates:
+                tx.executemany("UPDATE faces SET person_id = ? WHERE id = ? AND person_id IS NULL", existing_updates)
+
+            if clusters:
+                # Zjistit nejvyšší existující číslo "Osoba #N"
+                existing_names = [
+                    str(r["name"]) for r in tx.execute("SELECT name FROM persons").fetchall()
+                ]
+                next_num = 1
+                for nm in existing_names:
+                    if nm.startswith("Osoba #"):
+                        tail = nm[len("Osoba #") :].strip()
+                        if tail.isdigit():
+                            next_num = max(next_num, int(tail) + 1)
+
+                # Seřadit nové shluky od největších po nejmenší
+                now_iso = utc_now_iso()
+                for _, member_rows in sorted(clusters.items(), key=lambda kv: len(kv[1]), reverse=True):
+                    best_face = max(member_rows, key=lambda r: float(r["det_score"]))
+                    person_name = f"Osoba #{next_num}"
+                    next_num += 1
+                    cur = tx.execute(
+                        """
+                        INSERT INTO persons (name, is_named, is_hidden, cover_face_id, created_at, updated_at)
+                        VALUES (?, 0, 0, ?, ?, ?)
+                        """,
+                        (person_name, int(best_face["id"]), now_iso, now_iso),
+                    )
+                    new_pid = int(cur.lastrowid)
+                    new_persons_created += 1
+
+                    face_updates = [(new_pid, int(r["id"])) for r in member_rows]
+                    tx.executemany("UPDATE faces SET person_id = ? WHERE id = ?", face_updates)
+                    for r in member_rows:
+                        affected_media_ids.add(int(r["media_id"]))
+                    clustered_new_faces += len(member_rows)
+
+    if affected_media_ids:
+        media_list = sorted(affected_media_ids)
+        for start in range(0, len(media_list), 200):
+            if interactive_gate is not None:
+                interactive_gate.yield_if_interactive(max_wait=0.5)
+            db.sync_fts_for_media_ids(media_list[start : start + 200])
+
+    total_persons = int(conn.execute("SELECT COUNT(*) FROM persons WHERE is_hidden = 0").fetchone()[0])
 
     return {
         "assigned_to_existing": assigned_to_existing,
