@@ -204,6 +204,9 @@ Tlačítko **Z telefonu** v horní liště (nebo *Importovat z telefonu…* v ok
   soubor se po restartu z dočasné složky uklidí a zkopíruje znovu celý.
 
 **Doplnit jen polohy**
+- **Odpojil se telefon?** Import počká (až 12 hodin) a po připojení sám pokračuje. Počítač během importu neusne.
+- **Chybí fotky?** Po načtení telefonu se podívejte na *Podle měsíců*. V části *Chybí vám konkrétní fotka?* zadejte název
+  souboru a Findex řekne, co se s ním stalo. Fotky, které na disku jsou ve složce mimo Findex, jde přidat tlačítkem.
 - Fotky už v archivu máte, ale bez polohy, a originály jsou ještě v telefonu? Po načtení telefonu se nad výběrem složek
   ukáže **Doplnit jen polohy**. Findex najde originály podle názvu a času, přečte z nich polohu a zapíše ji do své databáze.
   Na disk nic nekopíruje a soubory na disku ani v telefonu nemění.

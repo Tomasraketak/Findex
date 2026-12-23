@@ -1538,6 +1538,12 @@
             <button type="button" class="btn-primary btn-xs" id="ph-resume-btn">Pokračovat v importu</button>
           </div>
           <div class="ph-summary" id="ph-summary"></div>
+          <div class="ph-warn hidden" id="ph-incomplete" role="status"></div>
+          <div class="ph-warn hidden" id="ph-hidden-ready" role="status"></div>
+          <details class="ph-folders-box" id="ph-months-box">
+            <summary>Podle měsíců: co v telefonu je a co ještě zbývá</summary>
+            <div class="ph-months-scroll"><table class="geo-why-table"><thead><tr><th scope="col">Měsíc</th><th scope="col">V telefonu</th><th scope="col">Už na disku</th><th scope="col">Zbývá</th></tr></thead><tbody id="ph-months"></tbody></table></div>
+          </details>
           <div class="ph-loc hidden" id="ph-loc">
             <div class="ph-loc-text">
               <strong>Doplnit jen polohy</strong>
@@ -1614,6 +1620,7 @@
             </div>
           </div>
           <p class="muted-sm" id="ph-index-line"></p>
+          <div class="ph-warn hidden" id="ph-hidden-done" role="status"></div>
           <ul class="ph-errors hidden" id="ph-errors"></ul>
           <div class="ph-dups hidden" id="ph-dups">
             <h4>Duplicity mezi nově zkopírovanými soubory</h4>
@@ -1627,6 +1634,18 @@
             <button type="button" class="btn-danger" id="ph-dups-delete"><svg class="icon"><use href="#i-trash"/></svg>Smazat vybrané nové kopie</button>
           </div>
         </section>
+
+        <details class="ph-folders-box" id="ph-find-box">
+          <summary>Chybí vám konkrétní fotka?</summary>
+          <form class="ph-find" id="ph-find">
+            <label for="ph-find-name">Název souboru nebo jeho část</label>
+            <div class="ph-dest-row">
+              <input type="search" id="ph-find-name" class="input-md" minlength="4" required autocomplete="off" placeholder="IMG_20240403_144715.jpg" />
+              <button type="submit" class="btn-secondary" id="ph-find-btn">Zjistit</button>
+            </div>
+          </form>
+          <div class="ph-find-result" id="ph-find-result" role="status"></div>
+        </details>
 
         <div class="dialog-footer">
           <button type="button" class="btn-ghost" id="ph-cancel">Zavřít</button>

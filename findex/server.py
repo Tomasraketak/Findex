@@ -745,6 +745,28 @@ def create_app(
                 except OSError:
                     pass
 
+    def _import_visibility(paths: List[str]) -> Dict[str, tuple]:
+        """Cesta na disku → ("ok" | "unindexed" | "outside", id zdroje)."""
+        roots = [(int(src["id"]), Path(os.path.abspath(st.resolved_path)))
+                 for src, st in source_statuses(cfg) if st.connected and st.resolved_path]
+        indexed: Dict[int, set] = {}
+        out: Dict[str, tuple] = {}
+        for p in paths:
+            out[p] = ("outside", None)
+            for sid, root in roots:
+                try:
+                    rel = Path(os.path.abspath(p)).relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if sid not in indexed:
+                    indexed[sid] = {os.path.normcase(str(r[0])) for r in db._get_conn().execute(
+                        "SELECT rel_path FROM media_files WHERE source_id = ?", (sid,))}
+                if os.path.normcase(rel) in indexed[sid]:
+                    out[p] = ("ok", sid)
+                    break
+                out[p] = ("unindexed", sid)
+        return out
+
     phone_job = phone_mod.PhoneImportJob(
         db,
         ensure_source=_ensure_import_source,
@@ -752,6 +774,7 @@ def create_app(
         skip_paths=lambda: [cfg.data_path],
         thumbs_dir=cfg.thumbs_dir,
         temp_dir=cfg.data_path / "tmp",
+        visibility=_import_visibility,
         on_locations=lambda: geo_jobs.start(),  # nové pevné body: dopočítat okolní záběry a kopie
     )
     ai_jobs.paused_by_user = db.get_meta("ai_text_paused", "0") == "1"
@@ -1277,6 +1300,11 @@ def create_app(
     @app.post("/api/import/reset")
     def api_import_reset() -> Dict[str, Any]:
         return phone_job.reset()
+
+    @app.get("/api/import/find")
+    def api_import_find(name: str = Query(..., max_length=200)) -> Dict[str, Any]:
+        """Kde je fotka z telefonu: nabídl ji telefon, zkopírovala se, je na disku, vidí ji Findex?"""
+        return _phone_call(phone_job.find_file, name)
 
     @app.get("/api/imports")
     def api_imports(limit: int = Query(default=10, ge=1, le=100)) -> Dict[str, Any]:
