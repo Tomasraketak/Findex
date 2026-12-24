@@ -1247,12 +1247,19 @@ class PhoneImportJob:
             self._spec = dict(spec)
             self._hits = {}
             self._set(stage="connecting", running=True, device=name, storage=storage, started_at=time.time())
-            self._thread = threading.Thread(target=self._run_scan, args=(spec,), daemon=True, name="findex-phone-scan")
+            self._thread = threading.Thread(target=self._closing_db, args=(self._run_scan, spec), daemon=True, name="findex-phone-scan")
             self._thread.start()
         return self.status()
 
     def _device_key(self) -> str:
         return f"{self._device.get('name', '')}|{self._device.get('storage', '')}"
+
+    def _closing_db(self, run: Callable[..., None], *args: Any) -> None:
+        """Každé vlákno má vlastní spojení s databází → po doběhnutí ho zavřít."""
+        try:
+            run(*args)
+        finally:
+            self.db.close()
 
     def _run_scan(self, spec: Dict[str, Any]) -> None:
         try:
@@ -1434,7 +1441,7 @@ class PhoneImportJob:
                       free_bytes=shutil.disk_usage(dest).free)
             folders_json = json.dumps(sorted(set(folders))) if folders is not None else None
             args = (dest, layout, bool(skip_duplicates), chosen, bool(index_after), scan_root, folders_json)
-            self._thread = threading.Thread(target=self._run_import, args=args, daemon=True, name="findex-phone-import")
+            self._thread = threading.Thread(target=self._closing_db, args=(self._run_import, *args), daemon=True, name="findex-phone-import")
             self._thread.start()
         return self.status()
 
