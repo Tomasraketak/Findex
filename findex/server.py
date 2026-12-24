@@ -68,6 +68,7 @@ from findex.shot_info import describe_shot
 from findex.folder_picker import FolderPickerError, describe_picked_folder, pick_folder
 from findex import phone_import as phone_mod
 from findex import mcp_setup as mcp_setup_mod
+from findex import media_tools
 from findex import project_check, video_render
 from findex.search import SearchEngine, SearchQuery
 from findex.nl_query import QueryParser
@@ -93,6 +94,8 @@ _NON_INTERACTIVE_API_PATHS = frozenset(
         "/api/ocr/refresh",
         "/api/preview/status",
         "/api/render/status",
+        "/api/media-tools/audio/status",
+        "/api/media-tools/youtube/status",
         "/api/ping",
         "/api/shutdown",
         "/api/diagnostics/export",
@@ -384,6 +387,29 @@ class VoiceoverUpdate(BaseModel):
 class McpSetupRequest(BaseModel):
     targets: Optional[List[str]] = None
     force_create: bool = False
+
+
+class McpAutoRequest(BaseModel):
+    enabled: bool
+
+
+class AudioExtractRequest(BaseModel):
+    media_id: Optional[int] = None  # video z archivu…
+    path: str = ""  # …nebo cesta k libovolnému videu na disku
+    format: str = "mp3"
+    bitrate: int = 192
+    start_sec: Optional[float] = None
+    end_sec: Optional[float] = None
+    normalize: bool = False
+    out_dir: str = ""
+
+
+class YoutubeRequest(BaseModel):
+    url: str
+    format: str = "mp4"
+    max_height: Optional[int] = Field(default=1080, ge=144, le=4320)  # None = nejvyšší dostupné
+    bitrate: int = 192
+    out_dir: str = ""
 
 
 class ReorderRequest(BaseModel):
@@ -745,6 +771,7 @@ def create_app(
     file_export_job = FileExportJob(cfg, db)
     preview_job = video_render.RenderJob(cfg, db, default_quality="preview")
     render_job = video_render.RenderJob(cfg, db, default_quality="final")
+    tool_jobs = {"audio": media_tools.MediaToolJob(cfg), "youtube": media_tools.MediaToolJob(cfg)}
 
     # --- Import z telefonu ---
     def _source_for_path(path: Path) -> Optional[tuple]:
@@ -928,6 +955,8 @@ def create_app(
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
         await run_in_threadpool(link_job.shutdown)
         await run_in_threadpool(phone_job.shutdown)
+        for tool_job in tool_jobs.values():
+            await run_in_threadpool(tool_job.shutdown)
         await run_in_threadpool(render_job.shutdown)
         await run_in_threadpool(preview_job.shutdown)
         await run_in_threadpool(analysis_jobs.shutdown)
@@ -2064,11 +2093,93 @@ def create_app(
 
     @app.get("/api/mcp/status")
     def api_mcp_status() -> Dict[str, Any]:
-        return mcp_setup_mod.mcp_status()
+        return {**mcp_setup_mod.mcp_status(), "auto_connect": bool(cfg.mcp_auto_connect)}
+
+    @app.post("/api/mcp/auto")
+    def api_mcp_auto(payload: McpAutoRequest) -> Dict[str, Any]:
+        """Zapne / vypne automatické připojení k AI aplikacím při startu (už připojené nechá být)."""
+        cfg.mcp_auto_connect = payload.enabled
+        cfg.save()
+        return {"auto_connect": cfg.mcp_auto_connect}
 
     @app.post("/api/mcp/setup")
     async def api_mcp_setup(payload: McpSetupRequest = McpSetupRequest()) -> Dict[str, Any]:
         return await run_in_threadpool(mcp_setup_mod.run_setup, payload.targets, None, payload.force_create)
+
+    # --- Zvuk z videa a stahování z YouTube ---
+
+    def _tool_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except media_tools.ToolBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except media_tools.MediaToolError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _tool_out_dir(raw: str) -> Path:
+        out_dir = _tool_call(media_tools.resolve_output_dir, cfg, raw)
+        if raw.strip() and str(out_dir) != cfg.media_tools_dir:
+            cfg.media_tools_dir = str(out_dir)  # příště nabídnout stejnou složku
+            cfg.save()
+        return out_dir
+
+    def _tool_job_or_404(kind: str) -> media_tools.MediaToolJob:
+        if kind not in tool_jobs:
+            raise HTTPException(status_code=404, detail="Neznámá úloha.")
+        return tool_jobs[kind]
+
+    @app.get("/api/media-tools")
+    def api_media_tools() -> Dict[str, Any]:
+        return {"out_dir": str(media_tools.default_output_dir(cfg)), "audio_formats": media_tools.AUDIO_FORMATS,
+                "video_formats": media_tools.VIDEO_FORMATS}
+
+    @app.post("/api/media-tools/audio")
+    def api_audio_extract(payload: AudioExtractRequest) -> Dict[str, Any]:
+        """Vytáhne zvuk z videa (běží na pozadí, průběh v …/audio/status)."""
+        if payload.media_id is not None:
+            row = _media_row_or_404(payload.media_id)
+            if row["media_type"] != "video":
+                raise HTTPException(status_code=400, detail="Zvuk jde vytáhnout jen z videa, tohle je fotka.")
+            src = resolve_media_abs_path(cfg, row["rel_path"], row["source_id"])
+            if src is None:
+                raise HTTPException(status_code=409, detail="Disk s videem není připojený.")
+        elif payload.path.strip():
+            src = Path(payload.path.strip().strip('"'))
+            if not src.is_absolute() or not src.is_file():
+                raise HTTPException(status_code=404, detail="Soubor s videem nebyl nalezen (zadejte celou cestu).")
+        else:
+            raise HTTPException(status_code=400, detail="Chybí video — zadejte media_id nebo cestu k souboru.")
+        return _tool_call(tool_jobs["audio"].extract, Path(src), _tool_out_dir(payload.out_dir), payload.format,
+                          payload.bitrate, payload.start_sec, payload.end_sec, payload.normalize)
+
+    @app.get("/api/media-tools/youtube/info")
+    def api_youtube_info(url: str = Query(...)) -> Dict[str, Any]:
+        return _tool_call(media_tools.youtube_info, url)
+
+    @app.post("/api/media-tools/youtube")
+    def api_youtube_download(payload: YoutubeRequest) -> Dict[str, Any]:
+        """Stáhne video nebo jen zvuk z YouTube (běží na pozadí, průběh v …/youtube/status)."""
+        return _tool_call(tool_jobs["youtube"].download, payload.url, _tool_out_dir(payload.out_dir), payload.format,
+                          payload.max_height, payload.bitrate)
+
+    @app.get("/api/media-tools/{kind}/status")
+    def api_tool_status(kind: str) -> Dict[str, Any]:
+        return _tool_job_or_404(kind).status()
+
+    @app.post("/api/media-tools/{kind}/stop")
+    def api_tool_stop(kind: str) -> Dict[str, Any]:
+        return _tool_job_or_404(kind).stop()
+
+    @app.post("/api/media-tools/{kind}/reveal")
+    def api_tool_reveal(kind: str) -> Dict[str, Any]:
+        path = Path((_tool_job_or_404(kind).status().get("result") or {}).get("path") or "")
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Soubor už na místě není.")
+        try:
+            _reveal_file_in_os(path)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"Složku nelze otevřít: {exc}") from exc
+        return {"ok": True, "path": str(path)}
 
     @app.post("/api/projects/{project_id}/export")
     def api_project_export_file(project_id: int, fmt: str = Query(default="xml")) -> Dict[str, Any]:

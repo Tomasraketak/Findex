@@ -118,6 +118,10 @@
         <svg class="icon"><use href="#i-phone"/></svg>
         <span>Import</span>
       </button>
+      <button type="button" class="btn-secondary index-btn" id="btn-open-tools" title="Stáhnout video z YouTube nebo vytáhnout zvuk z videa">
+        <svg class="icon"><use href="#i-music"/></svg>
+        <span>YouTube / zvuk</span>
+      </button>
       <button type="button" class="btn-secondary index-btn" id="btn-open-mcp" title="Připojit Findex k AI agentům (Claude Code, Antigravity, Claude Desktop) jedním klikem">
         <svg class="icon"><use href="#i-spark"/></svg>
         <span>AI / MCP</span>
@@ -2035,6 +2039,97 @@
     </div>
   </div>
 
+  <!-- MODAL: YOUTUBE A ZVUK Z VIDEA -->
+  <div class="modal-backdrop hidden" id="tools-modal" role="dialog" aria-modal="true" aria-labelledby="tools-title">
+    <div class="dialog-card dialog-sm">
+      <div class="dialog-header">
+        <h3 id="tools-title">YouTube a zvuk z videa</h3>
+        <button type="button" class="icon-btn" id="tools-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <form id="tools-form" class="dialog-body">
+        <div class="segmented" id="tools-kind">
+          <button type="button" class="seg-btn active" data-kind="youtube" aria-pressed="true">Stáhnout z YouTube</button>
+          <button type="button" class="seg-btn" data-kind="audio" aria-pressed="false">Zvuk z videa</button>
+        </div>
+
+        <div class="tools-pane" id="tools-pane-youtube">
+          <label class="field-label"><span>Odkaz na video</span>
+            <input type="text" id="yt-url" class="input-md" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off" spellcheck="false" /></label>
+          <p class="muted-xs" id="yt-info" aria-live="polite"></p>
+          <div class="tools-grid">
+            <label class="field-label"><span>Uložit jako</span>
+              <select id="yt-format" class="select-sm">
+                <optgroup label="Video">
+                  <option value="mp4">MP4</option>
+                  <option value="mov">MOV (do 1080p)</option>
+                  <option value="mkv">MKV</option>
+                  <option value="webm">WebM</option>
+                </optgroup>
+                <optgroup label="Jen zvuk">
+                  <option value="mp3">MP3</option>
+                  <option value="m4a">M4A</option>
+                  <option value="wav">WAV</option>
+                  <option value="flac">FLAC</option>
+                </optgroup>
+              </select></label>
+            <label class="field-label"><span>Rozlišení</span>
+              <select id="yt-height" class="select-sm">
+                <option value="">Nejvyšší dostupné</option>
+                <option value="2160">Do 4K</option>
+                <option value="1440">Do 1440p</option>
+                <option value="1080" selected>Do 1080p</option>
+                <option value="720">Do 720p</option>
+                <option value="480">Do 480p</option>
+              </select></label>
+          </div>
+          <p class="muted-xs">Nad 1080p dává YouTube jen VP9 nebo AV1, starší střihové programy je nemusí otevřít. Stahujte jen to, na co máte právo.</p>
+        </div>
+
+        <div class="tools-pane hidden" id="tools-pane-audio">
+          <label class="field-label"><span>Video</span>
+            <input type="text" id="au-path" class="input-md" placeholder="D:\Videa\rozhovor.mp4" autocomplete="off" spellcheck="false" /></label>
+          <p class="muted-xs">U videa z archivu to jde rovnou: otevřete ho a klikněte na <strong>Vytáhnout zvuk</strong>.</p>
+          <div class="tools-grid">
+            <label class="field-label"><span>Uložit jako</span>
+              <select id="au-format" class="select-sm">
+                <option value="mp3">MP3</option>
+                <option value="m4a">M4A</option>
+                <option value="aac">AAC</option>
+                <option value="wav">WAV (pro střih)</option>
+                <option value="flac">FLAC</option>
+                <option value="ogg">OGG</option>
+                <option value="opus">Opus</option>
+              </select></label>
+            <label class="field-label"><span>Od (s)</span>
+              <input type="number" id="au-start" class="input-sm" min="0" step="0.1" placeholder="začátek" /></label>
+            <label class="field-label"><span>Do (s)</span>
+              <input type="number" id="au-end" class="input-sm" min="0" step="0.1" placeholder="konec" /></label>
+          </div>
+          <label class="checkbox-label"><input type="checkbox" id="au-normalize" /><span>Vyrovnat hlasitost (−16 LUFS)</span></label>
+        </div>
+
+        <label class="field-label" id="tools-bitrate-row"><span>Kvalita zvuku</span>
+          <select id="tools-bitrate" class="select-sm">
+            <option value="128">128 kb/s</option>
+            <option value="192" selected>192 kb/s</option>
+            <option value="256">256 kb/s</option>
+            <option value="320">320 kb/s</option>
+          </select></label>
+        <label class="field-label"><span>Složka</span>
+          <span class="af-row">
+            <input type="text" id="tools-dir" class="input-md" autocomplete="off" spellcheck="false" />
+            <button type="button" class="btn-ghost" id="tools-dir-pick"><svg class="icon"><use href="#i-folder"/></svg>Vybrat…</button>
+          </span></label>
+        <div class="af-progress hidden" id="tools-progress" aria-live="polite"></div>
+        <div class="dialog-footer">
+          <button type="button" class="btn-secondary hidden" id="tools-reveal"><svg class="icon"><use href="#i-folder"/></svg>Ukázat ve složce</button>
+          <button type="button" class="btn-danger hidden" id="tools-stop">Zastavit</button>
+          <button type="submit" class="btn-primary" id="tools-submit">Stáhnout</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- MODAL: PŘIPOJENÍ K AI AGENTŮM (MCP SERVER) -->
   <div class="modal-backdrop hidden" id="mcp-modal" role="dialog" aria-modal="true" aria-labelledby="mcp-modal-title">
     <div class="dialog-card mcp-dialog">
@@ -2059,6 +2154,7 @@
           <button type="button" class="btn-ghost btn-xs" id="mcp-refresh-status">Znovu zkontrolovat</button>
           <label class="checkbox-label"><input type="checkbox" id="mcp-force-create" /><span>Vytvořit config i když složka neexistuje</span></label>
         </div>
+        <label class="checkbox-label"><input type="checkbox" id="mcp-auto" checked /><span>Nově nainstalované AI aplikace připojit samo při startu Findexu</span></label>
         <div class="mcp-results hidden" id="mcp-results"></div>
         <details class="mcp-manual">
           <summary>Ruční nastavení (JSON pro Antigravity / Claude Desktop / Cursor a příkaz pro Claude Code)</summary>
@@ -2192,11 +2288,20 @@
             <p>Máte archiv zaindexovaný starší verzí? V okně <b>Indexovat</b> je část <b>Vylepšit starší soubory</b>: přečte znovu české nápisy, přeměří ostrost fotek a přepíše řeč novějším způsobem. Nová indexace není potřeba.</p>
           </div>
         </details>
+        <details class="help-sec" id="help-nastroje">
+          <summary>YouTube a zvuk z videa</summary>
+          <div class="help-text">
+            <p><b>YouTube / zvuk</b> v horní liště stáhne z odkazu video, nebo jen jeho zvuk. K tomu je potřeba internet.</p>
+            <p>Zvuk z videa v archivu: otevřete video a klikněte na <b>Vytáhnout zvuk</b>. Jde vybrat i jen úsek.</p>
+            <p>Soubory se ukládají do složky, kterou zvolíte, nikdy do archivu. Aby stažené video bylo ve Findexu, přidejte jeho složku jako zdroj a zaindexujte ji.</p>
+            <p>Když stahování přestane fungovat, YouTube nejspíš něco změnil. Pomůže <code>.venv\Scripts\pip install -U "yt-dlp[default,deno]"</code> a restart Findexu.</p>
+          </div>
+        </details>
         <details class="help-sec" id="help-ai">
           <summary>Práce s AI (Claude, Antigravity)</summary>
           <div class="help-text">
             <ol>
-              <li>Klikněte nahoře na <b>AI / MCP</b> a <b>Připojit jedním klikem</b>. Potom AI aplikaci restartujte.</li>
+              <li>Findex se k nalezeným AI aplikacím připojí sám při startu, stačí je restartovat. Stav a ruční připojení najdete nahoře v <b>AI / MCP</b>.</li>
               <li>Zkuste: „Co mám ve Findexu?“ nebo „Sestav 30s Reels ze startu rakety, jen ostré záběry, a vyrenderuj ho.“</li>
               <li>Mějte otevřenou záložku Střih. Změny od AI tam uvidíte hned a jdou vrátit.</li>
             </ol>

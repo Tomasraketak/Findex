@@ -49,9 +49,15 @@ takže fotka od někoho jiného, která si údaje o foťáku ponechala, se poč�
 
 Každou změnu vrátí `Ctrl+Z`. **Kopie** založí druhou verzi střihu na zkoušení.
 
-**6. Práce s AI.** **AI / MCP → Připojit jedním klikem**, restartujte AI aplikaci a řekněte jí třeba: „Sestav 30s Reels ze
+**6. Práce s AI.** Findex se k nalezeným AI aplikacím připojí sám při startu. Restartujte AI aplikaci a řekněte jí třeba: „Sestav 30s Reels ze
 startu rakety, jen ostré záběry, a vyrenderuj ho.“ Snímky a popisy, které si AI vyžádá, odcházejí do služby, kterou
 používáte; všechno ostatní zůstává v počítači.
+
+**YouTube a zvuk z videa.** **YouTube / zvuk** v horní liště stáhne z odkazu video (MP4, MOV, MKV, WebM), nebo jen zvuk.
+Zvuk z videa v archivu vytáhnete v jeho detailu přes **Vytáhnout zvuk** (MP3, M4A, AAC, WAV, FLAC, OGG, Opus), i jen z úseku. Soubory se
+ukládají do zvolené složky (napoprvé *Stažené soubory/Findex*), nikdy do archivu. Stahování je jediná z těchto funkcí,
+která potřebuje internet. Když přestane fungovat, YouTube nejspíš něco změnil:
+`.venv\Scripts\pip install -U "yt-dlp[default,deno]"` a restart Findexu.
 
 **7. Starší archiv.** Po aktualizaci otevřete **Indexovat → Vylepšit starší soubory**. Přečte znovu české nápisy, přeměří
 ostrost fotek a přepíše řeč. Nová indexace není potřeba. Přesnější hledání obličejů a předmětů platí pro nově
@@ -373,7 +379,13 @@ kdykoli doladit ručně. Originály se jen čtou.
 - Máte nainstalovaný [Claude Code](https://claude.com/claude-code) a/nebo Google Antigravity (případně Claude Desktop).
 - Findex je aktuální — stačí ho jednou spustit ikonou na ploše (auto-update stáhne novou verzi).
 
-**1. Připojení jedním klikem přímo z GUI (doporučeno)**
+**1. Připojení**
+
+MCP je ve výchozím stavu zapnuté: Findex se při startu sám připojí ke Claude Code, Antigravity a Claude Desktopu, pokud
+je na počítači najde. Konfiguraci před změnou zálohuje a každou aplikaci řeší jen jednou, takže když ho z ní odeberete,
+zpátky se nevrátí. Vypnout to jde v okně **AI / MCP** nebo přes `"mcp_auto_connect": false` v `config.json`.
+AI aplikaci potom restartujte. Ručně:
+
 1. Otevřete Findex v prohlížeči a v horní liště klikněte na tlačítko **AI / MCP**.
 2. Uvidíte aktuální stav připojení pro **Claude Code**, **Antigravity** i **Claude Desktop** a klikněte na **Připojit jedním klikem** (dělá totéž co `mcp_pripojit.bat`, včetně automatické zálohy JSON configů).
 3. Případně můžete i mimo prohlížeč dvojkliknout na **`mcp_pripojit.bat`** ve složce Findexu.
@@ -446,6 +458,9 @@ Nástroje, které agent dostane:
 | `describe_shots` | Popis záběrů jedním voláním: typ záběru, kvalita, nejlepší moment, osoby, objekty, scéna, řeč, zvuky, hlasitost |
 | `highlights` | Nejlepší momenty videa (nebo celého výběru) s důvodem |
 | `set_music`, `fit_to_beats` | Hudba ke střihu (soubor, posun, hlasitost, režim) a zarovnání záběrů na doby |
+| `extract_audio` | Zvuk z videa do MP3 / M4A / WAV… (video z archivu i odjinud, i jen úsek); cesta jde rovnou do `set_music` |
+| `youtube_info`, `download_youtube` | Informace o videu na YouTube a stažení videa nebo jen zvuku |
+| `media_job_status` | Průběh nebo zastavení vytahování zvuku a stahování |
 | `check_project` | Kontrola střihu před renderem (chybějící soubory, neostré nebo krátké záběry, texty mimo video) |
 | `render_status` | Průběh renderu; dlouhý render neblokuje ostatní práci agenta |
 | `split_clip`, `duplicate_clip`, `duplicate_project` | Rozdělení a zdvojení záběru, kopie projektu na zkoušení |
@@ -642,6 +657,7 @@ Findex/
 │   ├── server.py            # FastAPI server (100% lokální, read-only originály & OS akce)
 │   ├── edit_export.py       # Export střihu: FCP7 XML (Premiere/DaVinci), CSV, vyřezání záběrů ffmpeg
 │   ├── storyboard.py        # Snímky z videa, mřížky/storyboardy, náhledové MP4 složeného střihu
+│   ├── media_tools.py       # Zvuk z videa (ffmpeg) a stahování z YouTube (yt-dlp)
 │   ├── mcp_server.py        # MCP server pro AI agenty (Claude Code, Antigravity) — stdio JSON-RPC
 │   ├── mcp_setup.py         # Registrace MCP serveru v Claude Code a Antigravity (mcp_pripojit.bat)
 │   ├── cli.py               # CLI příkazy `findex`

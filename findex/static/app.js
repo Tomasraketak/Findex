@@ -2082,6 +2082,14 @@
       };
       actionsWrap.appendChild(btnOpen);
       actionsWrap.appendChild(btnReveal);
+
+      if (d.media_type === "video") {
+        const btnAudio = document.createElement("button");
+        btnAudio.className = "btn-secondary";
+        btnAudio.textContent = "Vytáhnout zvuk";
+        btnAudio.onclick = () => openToolsModal("audio", d);
+        actionsWrap.appendChild(btnAudio);
+      }
     }
 
     const btnCopy = document.createElement("button");
@@ -11285,6 +11293,181 @@
     apiJson("/api/import/status").then((st) => { if (st.running) { phoneUi.status = st; pollPhone(); } }).catch(() => {});
   }
 
+  // --- Stahování z YouTube a zvuk z videa ---
+
+  const tools = { kind: "youtube", media: null, timer: null, infoTimer: null, watching: { youtube: 0, audio: 0 } };
+  const TOOL_LOSSLESS = ["wav", "flac"];
+
+  function toolsOpen() {
+    return !$("#tools-modal").classList.contains("hidden");
+  }
+
+  function syncToolsForm() {
+    const yt = tools.kind === "youtube";
+    $$("#tools-kind .seg-btn").forEach((b) => {
+      const on = b.dataset.kind === tools.kind;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    $("#tools-pane-youtube").classList.toggle("hidden", !yt);
+    $("#tools-pane-audio").classList.toggle("hidden", yt);
+    $("#tools-submit").textContent = yt ? "Stáhnout" : "Vytáhnout zvuk";
+    const fmt = $(yt ? "#yt-format" : "#au-format").value;
+    const isVideo = yt && Boolean($("#yt-format").selectedOptions[0].closest('optgroup[label="Video"]'));
+    $("#yt-height").disabled = !isVideo;
+    $("#tools-bitrate-row").classList.toggle("hidden", isVideo || TOOL_LOSSLESS.includes(fmt));
+  }
+
+  function setToolsKind(kind) {
+    tools.kind = kind;
+    syncToolsForm();
+    $("#tools-progress").classList.add("hidden");
+    $("#tools-reveal").classList.add("hidden");
+    pollTools();
+  }
+
+  async function openToolsModal(kind, media = null) {
+    tools.media = media;
+    $("#au-path").value = media ? media.abs_path || media.rel_path : "";
+    $("#au-start").value = "";
+    $("#au-end").value = "";
+    $("#tools-modal").classList.remove("hidden");
+    setToolsKind(kind || tools.kind);
+    $(tools.kind === "youtube" ? "#yt-url" : "#au-path").focus();
+    try {
+      const dir = (await apiJson("/api/media-tools")).out_dir;
+      if (!$("#tools-dir").value) $("#tools-dir").value = dir;
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  /** Průběh úlohy zvolené záložky; po zavření okna se úloha hlídá dál a výsledek oznámí toast. */
+  async function pollTools() {
+    clearTimeout(tools.timer);
+    const kinds = Object.keys(tools.watching).filter((k) => tools.watching[k] || (toolsOpen() && k === tools.kind));
+    let again = false;
+    for (const kind of kinds) {
+      let st;
+      try {
+        st = await apiJson(`/api/media-tools/${kind}/status`);
+      } catch (_) {
+        again = again || Boolean(tools.watching[kind]);
+        continue;
+      }
+      if (st.running) {
+        tools.watching[kind] = st.job_id;
+        again = true;
+      }
+      if (toolsOpen() && kind === tools.kind) renderToolsStatus(st);
+      if (!st.running && tools.watching[kind]) {
+        tools.watching[kind] = 0;
+        if (st.stage === "done") showToast(`Uloženo: ${st.result.filename}`);
+        else if (st.stage === "error") showToast(st.error, "err");
+      }
+    }
+    clearTimeout(tools.timer);
+    if (again) tools.timer = setTimeout(pollTools, 700);
+  }
+
+  function renderToolsStatus(st) {
+    const box = $("#tools-progress");
+    $("#tools-submit").disabled = Boolean(st.running);
+    $("#tools-stop").classList.toggle("hidden", !st.running);
+    $("#tools-reveal").classList.toggle("hidden", st.stage !== "done");
+    box.classList.toggle("hidden", st.stage === "idle");
+    box.classList.toggle("err", st.stage === "error");
+    if (st.running) {
+      box.innerHTML = `<div class="af-bar"><span style="width:${Number(st.done) || 0}%"></span></div>${escHtml(st.current)} · ${Number(st.done) || 0} %<br><span class="muted-xs">${escHtml(st.title)}</span>`;
+    } else if (st.stage === "done") {
+      box.innerHTML = `<strong>Hotovo:</strong> ${escHtml(st.result.filename)} (${(st.result.size_bytes / 1048576).toFixed(1).replace(".", ",")} MB)<br><span class="muted-xs">${escHtml(st.result.path)}</span>`;
+    } else if (st.stage === "error") {
+      box.textContent = st.error;
+    } else {
+      box.textContent = "Zastaveno, nic se neuložilo.";
+    }
+  }
+
+  async function startTool(btn) {
+    const kind = tools.kind;
+    const body = { out_dir: $("#tools-dir").value.trim(), bitrate: Number($("#tools-bitrate").value) };
+    if (kind === "youtube") {
+      const h = $("#yt-height").value;
+      Object.assign(body, { url: $("#yt-url").value.trim(), format: $("#yt-format").value, max_height: h ? Number(h) : null });
+      if (!body.url) { showToast("Vložte odkaz na video."); $("#yt-url").focus(); return; }
+    } else {
+      const path = $("#au-path").value.trim();
+      if (!path) { showToast("Zadejte cestu k videu."); $("#au-path").focus(); return; }
+      const num = (sel) => ($(sel).value === "" ? null : Number($(sel).value));
+      Object.assign(body, tools.media ? { media_id: tools.media.id } : { path },
+        { format: $("#au-format").value, start_sec: num("#au-start"), end_sec: num("#au-end"), normalize: $("#au-normalize").checked });
+    }
+    await withBusy(btn, async () => {
+      try {
+        const st = await apiJson(`/api/media-tools/${kind}`, { method: "POST", body: JSON.stringify(body) });
+        tools.watching[kind] = st.job_id;
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
+    pollTools();
+  }
+
+  function loadYoutubeInfo() {
+    clearTimeout(tools.infoTimer);
+    const url = $("#yt-url").value.trim();
+    const box = $("#yt-info");
+    box.textContent = "";
+    if (!/youtu\.?be/i.test(url)) return;
+    tools.infoTimer = setTimeout(async () => {
+      box.textContent = "Zjišťuji informace o videu…";
+      let text;
+      try {
+        const i = await apiJson(`/api/media-tools/youtube/info?url=${encodeURIComponent(url)}`);
+        const sec = Math.round(i.duration_sec);
+        const len = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+        text = [i.title, i.uploader, len, i.heights.length ? `až ${i.heights[0]}p` : ""].filter(Boolean).join(" · ");
+      } catch (e) {
+        text = e.message;
+      }
+      if ($("#yt-url").value.trim() === url) box.textContent = text;
+    }, 600);
+  }
+
+  function bindToolsEvents() {
+    const close = () => $("#tools-modal").classList.add("hidden");
+    $("#btn-open-tools").addEventListener("click", () => openToolsModal());
+    $("#tools-close").addEventListener("click", close);
+    $("#tools-modal").addEventListener("click", (e) => { if (e.target === $("#tools-modal")) close(); });
+    // Okno může být nad detailem videa: klávesy nesmí ovládat detail pod ním, ani když fokus spadne na stránku
+    window.addEventListener("keydown", (e) => {
+      if (!toolsOpen()) return;
+      e.stopPropagation();
+      if (e.key === "Escape") close();
+    }, true);
+    $$("#tools-kind .seg-btn").forEach((b) => b.addEventListener("click", () => setToolsKind(b.dataset.kind)));
+    $("#yt-format").addEventListener("change", syncToolsForm);
+    $("#au-format").addEventListener("change", syncToolsForm);
+    $("#yt-url").addEventListener("input", loadYoutubeInfo);
+    $("#au-path").addEventListener("input", () => { tools.media = null; });
+    $("#tools-form").addEventListener("submit", (e) => { e.preventDefault(); startTool($("#tools-submit")); });
+    $("#tools-stop").addEventListener("click", () =>
+      apiJson(`/api/media-tools/${tools.kind}/stop`, { method: "POST" }).catch((e) => showToast(e.message, "err")));
+    $("#tools-reveal").addEventListener("click", () =>
+      apiJson(`/api/media-tools/${tools.kind}/reveal`, { method: "POST" }).catch((e) => showToast(e.message, "err")));
+    $("#tools-dir-pick").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+      try {
+        const picked = await apiJson("/api/config/pick-folder", {
+          method: "POST",
+          body: JSON.stringify({ initial_dir: $("#tools-dir").value.trim() }),
+        });
+        if (picked.selected) $("#tools-dir").value = picked.path || picked.root || "";
+      } catch (err) {
+        showToast(`Výběr složky: ${err.message} — cestu můžete vložit ručně.`, "err");
+      }
+    }));
+  }
+
   // --- AI / MCP připojení přímo z GUI (ekvivalent mcp_pripojit.bat) ---
 
   function renderMcpStatus(st) {
@@ -11306,6 +11489,7 @@
     setCard("#mcp-st-desktop", "#mcp-dt-desktop", cd.configured && cd.matches_current, cd.configured || cd.dir_exists,
       cd.configured ? (cd.matches_current ? "Připojeno" : "Jiná cesta") : cd.dir_exists ? "Nepřipojeno" : "Nenalezeno",
       cd.detail);
+    if (st.auto_connect != null) $("#mcp-auto").checked = st.auto_connect;
     $("#mcp-snippet").textContent = st.config_snippet || "";
     $("#mcp-claude-cmd").textContent = st.claude_manual_cmd || "";
   }
@@ -11355,6 +11539,15 @@
     $("#mcp-modal-close")?.addEventListener("click", closeMcpModal);
     $("#mcp-modal")?.addEventListener("click", (e) => { if (e.target === $("#mcp-modal")) closeMcpModal(); });
     $("#mcp-refresh-status")?.addEventListener("click", loadMcpStatus);
+    $("#mcp-auto")?.addEventListener("change", async (e) => {
+      const box = e.currentTarget;
+      try {
+        await apiJson("/api/mcp/auto", { method: "POST", body: JSON.stringify({ enabled: box.checked }) });
+      } catch (err) {
+        box.checked = !box.checked;
+        showToast(err.message, "err");
+      }
+    });
     $("#mcp-run-setup")?.addEventListener("click", (e) => runMcpSetup(e.currentTarget));
     $("#mcp-copy-json")?.addEventListener("click", async () => {
       try {
@@ -12399,6 +12592,7 @@
     bindHelpEvents();
     bindImproveEvents();
     bindMcpEvents();
+    bindToolsEvents();
     bindEditEvents();
     bindStrihAiEvents();
     bindPhase3EditEvents();

@@ -145,6 +145,12 @@ class FindexConfig:
     import_skip_duplicates: bool = True
     import_index_after: bool = True
 
+    # Zvuk z videa a YouTube: naposledy zvolená složka (prázdné = Stažené soubory/Findex)
+    media_tools_dir: str = ""
+
+    # MCP server: při startu Findex sám připojit k nalezeným AI aplikacím (Claude Code, Antigravity, Claude Desktop)
+    mcp_auto_connect: bool = True
+
     # Nejvyšší id odebraného zdroje (aby se id nepoužilo znovu)
     retired_source_max: int = 0
 
