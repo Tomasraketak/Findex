@@ -462,6 +462,7 @@ CREATE TABLE IF NOT EXISTS collection_items (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_collection_items ON collection_items(collection_id, id);
+CREATE INDEX IF NOT EXISTS idx_collection_items_media ON collection_items(media_id);
 
 -- Uložená hledání (parametry hledání jako JSON)
 CREATE TABLE IF NOT EXISTS saved_searches (
@@ -721,7 +722,8 @@ class FindexDB:
         added = {
             "custom_object_examples": [("vec_dim", "INTEGER")],
             "media_files": [("gps_source", "TEXT"), ("gps_accuracy_m", "REAL"), ("gps_note", "TEXT"),
-                            ("tz_offset_min", "INTEGER")],
+                            ("tz_offset_min", "INTEGER"),
+                            ("file_key", "TEXT")],  # disk:číslo souboru — stejné = propojené pevným odkazem
             "media_geo_probe": [("gps_state", "TEXT")],
             "custom_objects": [("learn_json", "TEXT")],
             "clip_projects": [("music_path", "TEXT"), ("music_offset", "REAL"), ("music_volume", "REAL"),
@@ -1710,7 +1712,7 @@ class FindexDB:
                 COUNT(*) AS dup_groups,
                 COALESCE(SUM(item_count), 0) AS dup_files,
                 COALESCE(SUM(wasted_bytes), 0) AS wasted_bytes
-            FROM duplicate_groups
+            FROM duplicate_groups WHERE wasted_bytes > 0
             """
         ).fetchone()
 
@@ -1865,7 +1867,7 @@ class FindexDB:
                 WHERE status = 'ok' AND folder != ''
                 GROUP BY folder
                 ORDER BY folder ASC
-                LIMIT 500
+                LIMIT 20000
                 """
             ).fetchall()
         ]

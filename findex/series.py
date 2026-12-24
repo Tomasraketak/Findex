@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from findex.db import FindexDB, format_bytes_human, utc_now_iso
-from findex.vectors import VectorStore
+from findex.vectors import VectorStore, l2_normalize
 
 logger = logging.getLogger(__name__)
 
@@ -102,14 +102,17 @@ def find_series(db: FindexDB, visual_store: VectorStore) -> Dict[str, Any]:
     if n < 2:
         _store(db, [], rows, {})
         return summary(db)
-    vecs = visual_store.get_vectors([int(r["embedding_idx"]) for r in rows])
-    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-    vecs = vecs / np.maximum(norms, 1e-6)
+
+    def vectors(idx: List[int]) -> np.ndarray:
+        # Jen potřebné řádky: matice celého archivu má u 150 tisíc fotek přes gigabajt
+        return l2_normalize(visual_store.get_vectors([int(rows[i]["embedding_idx"]) for i in idx]))
+
     dsu = _DSU(n)
     kind_burst: set = set()
 
     # 1) Série: sousedé v čase, stejný přístroj, skoro stejný obraz
     times = [_ts(r["taken_at"]) for r in rows]
+    close: List[int] = []
     for i in range(1, n):
         t0, t1 = times[i - 1], times[i]
         if t0 is None or t1 is None or t1 - t0 > BURST_GAP_SEC:
@@ -117,10 +120,15 @@ def find_series(db: FindexDB, visual_store: VectorStore) -> Dict[str, Any]:
         a, b = rows[i - 1], rows[i]
         if a["cam"] and b["cam"] and a["cam"] != b["cam"]:
             continue
-        if float(vecs[i - 1] @ vecs[i]) >= BURST_SIM:
-            dsu.union(i - 1, i)
-            kind_burst.add(i)
-            kind_burst.add(i - 1)
+        close.append(i)
+    for start in range(0, len(close), 8192):
+        part = close[start : start + 8192]
+        sims = np.einsum("ij,ij->i", vectors([i - 1 for i in part]), vectors(part))
+        for i, sim in zip(part, sims.tolist()):
+            if sim >= BURST_SIM:
+                dsu.union(i - 1, i)
+                kind_burst.add(i)
+                kind_burst.add(i - 1)
 
     # 2) Téměř stejné fotky ve stejný den (bez data: ve stejné složce)
     groups: Dict[Any, List[int]] = defaultdict(list)
@@ -132,7 +140,7 @@ def find_series(db: FindexDB, visual_store: VectorStore) -> Dict[str, Any]:
             continue
         for start in range(0, len(idx), MAX_DAY_GROUP):
             part = idx[start : start + MAX_DAY_GROUP]
-            sub = vecs[part]
+            sub = vectors(part)
             sims = sub @ sub.T
             iu = np.argwhere(np.triu(sims, 1) >= SIMILAR_SIM)
             for x, y in iu.tolist():

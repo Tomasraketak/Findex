@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple
 
@@ -57,14 +58,14 @@ def total_ram_bytes() -> int:
 
 
 def vector_cache_budget_bytes() -> int:
-    """Kolik RAM smí jedno úložiště držet jako hotovou matici (FINDEX_VECTOR_RAM_MB, jinak 10 % RAM, max 1 GB)."""
+    """Kolik RAM smí jedno úložiště držet jako hotovou matici (FINDEX_VECTOR_RAM_MB, jinak 10 % RAM, max 3 GB)."""
     env = os.environ.get("FINDEX_VECTOR_RAM_MB", "").strip()
     if env:
         try:
             return max(0, int(float(env) * (1 << 20)))
         except ValueError:
             pass
-    return min(int(total_ram_bytes() * 0.10), 1024 << 20)
+    return min(int(total_ram_bytes() * 0.10), 3072 << 20)
 
 
 def cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
@@ -72,6 +73,44 @@ def cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
     a = l2_normalize(vec_a)
     b = l2_normalize(vec_b)
     return float(np.dot(a, b))
+
+
+_SCORE_POOL: Optional[ThreadPoolExecutor] = None
+_SCORE_POOL_LOCK = threading.Lock()
+
+
+def _score_pool() -> ThreadPoolExecutor:
+    global _SCORE_POOL
+    with _SCORE_POOL_LOCK:
+        if _SCORE_POOL is None:
+            _SCORE_POOL = ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 4)), thread_name_prefix="findex-vec")
+        return _SCORE_POOL
+
+
+def _row_scores(mm: Any, total: int, q: np.ndarray, cand: Optional[np.ndarray], chunk_size: int) -> np.ndarray:
+    """
+    Skalární součin dotazu s řádky ``cand`` (``None`` = všechny). float32 v RAM násobí BLAS celé najednou; float16
+    (velký archiv, případně čtený ze SSD) se převádí po blocích na více jádrech — převod je tu nejdražší krok.
+    """
+    in_ram32 = not isinstance(mm, np.memmap) and mm.dtype == np.float32
+    dense = cand is None or cand.size * (8 if in_ram32 else 2) > total
+    if dense and in_ram32:
+        scores = mm[:total] @ q
+        return scores if cand is None else scores[cand]
+
+    rows = total if dense else int(cand.size)  # type: ignore[union-attr]
+    # Menší bloky: na každém jádře leží v RAM jeden převedený
+    step = max(1, min(chunk_size, 16384))
+
+    def block(start: int) -> np.ndarray:
+        end = min(start + step, rows)
+        part = mm[start:end] if dense else mm[cand[start:end]]  # type: ignore[index]
+        return np.asarray(part, dtype=np.float32) @ q
+
+    starts = range(0, rows, step)
+    parts = [block(0)] if len(starts) == 1 else list(_score_pool().map(block, starts))
+    scores = np.concatenate(parts)
+    return scores if cand is None or not dense else scores[cand]
 
 
 class VectorStore:
@@ -403,82 +442,26 @@ class VectorStore:
         if mm is None or dim != q.shape[0] or total <= 0:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
 
-        in_ram32 = isinstance(mm, np.ndarray) and not isinstance(mm, np.memmap) and mm.dtype == np.float32
-
+        cand: Optional[np.ndarray] = None
         if allowed_indices is not None:
             cand = np.asarray(allowed_indices, dtype=np.int64)
             cand = cand[(cand >= 0) & (cand < total)]
             if cand.size == 0:
                 return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
-            scores_parts: List[np.ndarray] = []
-            if in_ram32 and cand.size * 8 > total:
-                # Velká část indexu: jedno násobení celé matice je rychlejší než vybírat řádky
-                scores_parts.append((mm @ q)[cand])
-            for start in range(0, cand.size if not scores_parts else 0, chunk_size):
-                sub_idx = cand[start : start + chunk_size]
-                sub_mat = np.asarray(mm[sub_idx], dtype=np.float32)
-                scores_parts.append(sub_mat @ q)
-            all_scores = np.concatenate(scores_parts) if len(scores_parts) > 1 else scores_parts[0]
-            mask = all_scores >= min_score
-            cand = cand[mask]
-            all_scores = all_scores[mask]
-            if cand.size == 0:
-                return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
-            k = min(top_k, cand.size)
-            if k < cand.size:
-                part = np.argpartition(-all_scores, k - 1)[:k]
-                order = part[np.argsort(-all_scores[part])]
-            else:
-                order = np.argsort(-all_scores)
-            return cand[order], all_scores[order]
 
-        if in_ram32:
-            # Celá matice je v RAM ve float32 → jedno násobení přes všechna jádra (BLAS)
-            sc = mm @ q
-            cand = np.nonzero(sc >= min_score)[0] if min_score > -1.0 else np.arange(sc.size)
-            if cand.size == 0:
-                return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
-            sc = sc[cand]
-            k = min(top_k, cand.size)
-            if k < cand.size:
-                part = np.argpartition(-sc, k - 1)[:k]
-                order = part[np.argsort(-sc[part])]
-            else:
-                order = np.argsort(-sc)
-            return cand[order].astype(np.int64), sc[order].astype(np.float32)
-
-        # Celý index po dávkách
-        best_idx_parts: List[np.ndarray] = []
-        best_score_parts: List[np.ndarray] = []
-        for start in range(0, total, chunk_size):
-            end = min(start + chunk_size, total)
-            chunk = np.asarray(mm[start:end], dtype=np.float32)
-            sc = chunk @ q
-            mask = sc >= min_score
-            if not np.any(mask):
-                continue
-            local_idx = np.nonzero(mask)[0]
-            local_sc = sc[mask]
-            k_local = min(top_k, local_idx.size)
-            if k_local < local_idx.size:
-                part = np.argpartition(-local_sc, k_local - 1)[:k_local]
-                local_idx = local_idx[part]
-                local_sc = local_sc[part]
-            best_idx_parts.append(local_idx.astype(np.int64) + start)
-            best_score_parts.append(local_sc.astype(np.float32))
-
-        if not best_idx_parts:
+        scores = _row_scores(mm, total, q, cand, chunk_size)
+        keep = np.flatnonzero(scores >= min_score) if min_score > -1.0 else np.arange(scores.size)
+        if keep.size == 0:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
-
-        merged_idx = np.concatenate(best_idx_parts)
-        merged_sc = np.concatenate(best_score_parts)
-        k = min(top_k, merged_idx.size)
-        if k < merged_idx.size:
-            part = np.argpartition(-merged_sc, k - 1)[:k]
-            order = part[np.argsort(-merged_sc[part])]
+        scores = scores[keep]
+        idx = keep if cand is None else cand[keep]
+        k = min(top_k, idx.size)
+        if k < idx.size:
+            part = np.argpartition(-scores, k - 1)[:k]
+            order = part[np.argsort(-scores[part])]
         else:
-            order = np.argsort(-merged_sc)
-        return merged_idx[order], merged_sc[order]
+            order = np.argsort(-scores)
+        return idx[order].astype(np.int64), scores[order].astype(np.float32)
 
     def search(
         self,

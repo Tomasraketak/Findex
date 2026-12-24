@@ -101,9 +101,9 @@
           <span>Střih</span>
           <span class="nav-badge" id="nav-edit-count">0</span>
         </button>
-        <button class="nav-tab" data-tab="duplicates" title="Duplicity (jen ke čtení)">
+        <button class="nav-tab" data-tab="duplicates" title="Duplicity: přehled a sloučení">
           <svg class="icon"><use href="#i-copy"/></svg>
-          <span>Duplicity <small>(jen ke čtení)</small></span>
+          <span>Duplicity</span>
           <span class="nav-badge" id="nav-dups-count">0</span>
         </button>
       </nav>
@@ -114,9 +114,9 @@
         <svg class="icon"><use href="#i-scan"/></svg>
         <span id="index-btn-text">Indexovat</span>
       </button>
-      <button type="button" class="btn-secondary index-btn" id="btn-open-phone" title="Zkopírovat fotky a videa z telefonu připojeného kabelem">
+      <button type="button" class="btn-secondary index-btn" id="btn-open-phone" title="Zkopírovat fotky a videa z telefonu nebo z karty fotoaparátu Sony">
         <svg class="icon"><use href="#i-phone"/></svg>
-        <span>Z telefonu</span>
+        <span>Import</span>
       </button>
       <button type="button" class="btn-secondary index-btn" id="btn-open-mcp" title="Připojit Findex k AI agentům (Claude Code, Antigravity, Claude Desktop) jedním klikem">
         <svg class="icon"><use href="#i-spark"/></svg>
@@ -594,6 +594,7 @@
       </div>
 
       <div class="people-grid" id="people-grid"></div>
+      <button type="button" class="btn-secondary cards-more hidden" id="people-more"></button>
 
       <div class="empty-state hidden" id="people-empty">
         <div class="empty-icon"><svg class="icon"><use href="#i-user"/></svg></div>
@@ -603,7 +604,7 @@
     </div>
   </main>
 
-  <!-- ZÁLOŽKA 3: DUPLICITY (JEN KE ČTENÍ) -->
+  <!-- ZÁLOŽKA 3: DUPLICITY -->
   <main class="view" id="view-map">
     <div class="map-layout">
       <div class="map-stage">
@@ -1165,6 +1166,7 @@
         </div>
       </div>
       <div class="event-grid" id="event-grid"></div>
+      <button type="button" class="btn-secondary cards-more hidden" id="events-more"></button>
       <p class="muted-sm hidden" id="events-empty">Zatím žádné akce — vzniknou z vlastních fotek a videí s datem pořízení (aspoň 3 v jednom dni a místě). Screenshoty a soubory z WhatsAppu, Instagramu apod. se nepočítají.</p>
       <details class="dismissed-events-box hidden" id="events-dismissed-box">
         <summary id="events-dismissed-summary">Zrušené akce (0)</summary>
@@ -1180,8 +1182,8 @@
         <div>
           <span class="kicker">Velikost · EXIF · BLAKE2b hash</span>
           <div class="title-row">
-            <h1>Duplicitní fotky</h1>
-            <span class="readonly-pill"><svg class="icon"><use href="#i-lock"/></svg>Jen ke čtení — bez mazání</span>
+            <h1>Duplicitní fotky a videa</h1>
+            <span class="readonly-pill"><svg class="icon"><use href="#i-lock"/></svg>Bez vašeho potvrzení se na disku nic nezmění</span>
           </div>
           <p class="subtitle">Detekce na základě stejné velikosti, klíčových EXIF metadat a částečného BLAKE2b hashe. Funguje plně i při odpojeném HDD.</p>
         </div>
@@ -1220,18 +1222,25 @@
         </div>
       </div>
 
-      <section class="hl-panel" id="hl-panel">
+      <section class="hl-panel" id="hl-panel" aria-labelledby="hl-title">
         <div class="hl-head">
           <div>
-            <strong>Úspora pevnými odkazy (hard link)</strong>
-            <p class="muted-xs">Jen kontrola — nic se nepropojí ani nezmění. Findex zjistí formát disku, které kopie už propojené jsou
-              a kolik místa by se uvolnilo, kdyby každá 100% kopie byla jeden soubor viditelný ve více složkách.</p>
+            <strong id="hl-title">Sloučit duplicity: jedna data, soubor ve všech složkách</strong>
+            <p class="muted-xs">Stejné soubory budou na disku fyzicky jen jednou a otevřou se ze všech složek, kde jsou teď
+              (pevné odkazy, NTFS). Projde fotky, videa i RAW ve složkách Findexu. Hledání jen čte.</p>
           </div>
-          <button type="button" class="btn-secondary" id="btn-hl-check">Zkontrolovat úsporu</button>
+          <button type="button" class="btn-secondary" id="btn-hl-check">Najít, co jde sloučit</button>
+        </div>
+        <div class="hl-progress hidden" id="hl-progress" role="status">
+          <div class="index-stage-row"><strong id="hl-stage">–</strong><span id="hl-count"></span></div>
+          <progress id="hl-bar" class="ph-loc-progress" aria-labelledby="hl-stage"></progress>
+          <div class="index-current" id="hl-current">&nbsp;</div>
+          <button type="button" class="btn-secondary btn-xs" id="btn-hl-stop"><svg class="icon"><use href="#i-stop"/></svg>Zastavit</button>
         </div>
         <div class="hl-result hidden" id="hl-result"></div>
       </section>
 
+      <p class="muted-sm" id="dup-linked-note"></p>
       <div class="dup-list" id="dup-list"></div>
 
       <section class="hidden" id="series-section">
@@ -1253,7 +1262,7 @@
 
       <div class="empty-state hidden" id="dup-empty">
         <div class="empty-icon"><svg class="icon"><use href="#i-check"/></svg></div>
-        <h3>Žádné duplicitní fotky nebyly nalezeny</h3>
+        <h3>Žádné duplicity, které by zabíraly místo navíc</h3>
         <p>Klikněte na <strong>Znovu zkontrolovat duplicity</strong> nebo spusťte <code>findex find-duplicates</code>.</p>
       </div>
     </div>
@@ -1454,8 +1463,8 @@
           <button type="button" class="pick-folder-btn" id="btn-settings-phone">
             <span class="pick-folder-icon"><svg class="icon"><use href="#i-phone"/></svg></span>
             <span class="pick-folder-text">
-              <strong>Importovat z telefonu…</strong>
-              <span>Zkopíruje fotky a videa z telefonu na kabelu do složky na PC nebo disku (v telefonu zůstanou)</span>
+              <strong>Importovat z telefonu nebo foťáku…</strong>
+              <span>Zkopíruje fotky a videa z telefonu na kabelu nebo z karty Sony do složky na PC či disku (originály zůstanou)</span>
             </span>
           </button>
 
@@ -1497,13 +1506,13 @@
     </div>
   </div>
 
-  <!-- MODAL: IMPORT Z TELEFONU -->
+  <!-- MODAL: IMPORT Z TELEFONU / FOTOAPARÁTU SONY (texty data-camera přepíná phoneTexts v app.js) -->
   <div class="modal-backdrop hidden" id="phone-modal" role="dialog" aria-modal="true" aria-labelledby="phone-title">
     <div class="dialog-card dialog-wide">
       <div class="dialog-header">
         <div>
-          <span class="kicker">Telefon se jen čte · fotky a videa v něm zůstanou</span>
-          <h3 id="phone-title">Import z telefonu</h3>
+          <span class="kicker" data-camera="Karta se jen čte · fotky a videa na ní zůstanou">Telefon se jen čte · fotky a videa v něm zůstanou</span>
+          <h3 id="phone-title" data-camera="Import z fotoaparátu Sony">Import z telefonu</h3>
         </div>
         <button type="button" class="icon-btn" id="phone-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
       </div>
@@ -1511,7 +1520,16 @@
 
         <!-- 1) Výběr telefonu -->
         <section id="ph-step-device">
-          <ol class="ph-howto">
+          <div class="segmented" id="ph-mode" role="group" aria-label="Odkud importovat">
+            <button type="button" class="seg-btn active" data-mode="phone" aria-pressed="true">Telefon</button>
+            <button type="button" class="seg-btn" data-mode="camera" aria-pressed="false">Fotoaparát Sony (A6300…)</button>
+          </div>
+          <ol class="ph-howto hidden" id="ph-howto-camera">
+            <li>Vložte kartu do čtečky. Nebo připojte foťák kabelem a v jeho menu nastavte <strong>USB Connection → Mass Storage</strong>.</li>
+            <li>Vyberte níže kartu. Findex ji projde celou: fotky z <em>DCIM</em> (JPG i RAW) a videa z <em>PRIVATE/M4ROOT/CLIP</em> (XAVC S),
+              <em>PRIVATE/AVCHD</em> (MTS) a <em>MP_ROOT</em> (MP4).</li>
+          </ol>
+          <ol class="ph-howto" id="ph-howto-phone">
             <li>Připojte telefon kabelem k počítači a <strong>odemkněte ho</strong>.</li>
             <li>Android: v oznámení „Nabíjení přes USB“ zvolte <strong>Přenos souborů</strong>. iPhone: potvrďte <strong>Důvěřovat</strong>.</li>
             <li>Vyberte níže úložiště telefonu (obvykle <em>Interní úložiště</em>).</li>
@@ -1522,7 +1540,7 @@
           </div>
           <ul class="ph-devices" id="ph-devices" aria-live="polite"><li class="muted-sm">Hledám telefony…</li></ul>
           <p class="muted-xs" id="ph-notes"></p>
-          <button type="button" class="btn-link" id="ph-pick-folder">Telefon se nezobrazuje? Vybrat složku nebo paměťovou kartu ručně…</button>
+          <button type="button" class="btn-link" id="ph-pick-folder" data-camera="Karta se nezobrazuje? Vybrat ji ručně…">Telefon se nezobrazuje? Vybrat složku nebo paměťovou kartu ručně…</button>
           <div class="ph-last hidden" id="ph-last"></div>
         </section>
 
@@ -1530,7 +1548,7 @@
         <section id="ph-step-scan" class="hidden">
           <div class="ph-big"><span class="ph-spinner" aria-hidden="true"></span><strong id="ph-scan-title">Hledám fotky a videa v telefonu…</strong></div>
           <p class="muted-sm" id="ph-scan-line">–</p>
-          <p class="muted-xs">U telefonu s desítkami tisíc fotek to může trvat několik minut. Telefon nechte odemčený.</p>
+          <p class="muted-xs" data-camera="Kartu ani foťák teď neodpojujte.">U telefonu s desítkami tisíc fotek to může trvat několik minut. Telefon nechte odemčený.</p>
         </section>
 
         <!-- 2) Co a kam -->
@@ -1540,11 +1558,12 @@
             <button type="button" class="btn-primary btn-xs" id="ph-resume-btn">Pokračovat v importu</button>
           </div>
           <div class="ph-summary" id="ph-summary"></div>
+          <div class="ph-warn hidden" id="ph-camera-note" role="status"></div>
           <div class="ph-warn hidden" id="ph-incomplete" role="status"></div>
           <div class="ph-warn hidden" id="ph-hidden-ready" role="status"></div>
           <details class="ph-folders-box" id="ph-months-box">
-            <summary>Podle měsíců: co v telefonu je a co ještě zbývá</summary>
-            <div class="ph-months-scroll"><table class="geo-why-table"><thead><tr><th scope="col">Měsíc</th><th scope="col">V telefonu</th><th scope="col">Už na disku</th><th scope="col">Zbývá</th></tr></thead><tbody id="ph-months"></tbody></table></div>
+            <summary data-camera="Podle měsíců: co na kartě je a co ještě zbývá">Podle měsíců: co v telefonu je a co ještě zbývá</summary>
+            <div class="ph-months-scroll"><table class="geo-why-table"><thead><tr><th scope="col">Měsíc</th><th scope="col" data-camera="Na kartě">V telefonu</th><th scope="col">Už na disku</th><th scope="col">Zbývá</th></tr></thead><tbody id="ph-months"></tbody></table></div>
           </details>
           <div class="ph-loc hidden" id="ph-loc">
             <div class="ph-loc-text">
@@ -1556,7 +1575,7 @@
           </div>
           <p class="ph-loc-result hidden" id="ph-loc-result" role="status"></p>
           <details class="ph-folders-box" id="ph-folders-box">
-            <summary>Složky v telefonu <span class="muted-xs" id="ph-folders-count"></span></summary>
+            <summary><span data-camera="Složky na kartě">Složky v telefonu</span> <span class="muted-xs" id="ph-folders-count"></span></summary>
             <div class="ph-folder-tools">
               <button type="button" class="btn-link" id="ph-all">Vybrat vše</button>
               <button type="button" class="btn-link" id="ph-none">Zrušit výběr</button>
@@ -1576,7 +1595,7 @@
             <span>Uspořádání</span>
             <select id="ph-layout" class="select-sm">
               <option value="date">Podle data — 2025 / 2025-08</option>
-              <option value="phone">Zachovat složky z telefonu (DCIM/Camera, WhatsApp…)</option>
+              <option value="phone" data-camera="Zachovat složky z karty (DCIM, PRIVATE…)">Zachovat složky z telefonu (DCIM/Camera, WhatsApp…)</option>
             </select>
           </label>
           <div class="index-options">
@@ -1609,7 +1628,7 @@
             <div><dt>Rychlost</dt><dd id="ph-stat-speed">–</dd></div>
             <div><dt>Zbývá</dt><dd id="ph-stat-eta">–</dd></div>
           </dl>
-          <p class="muted-xs">Telefon neodpojujte, dokud se neobjeví „Telefon můžete odpojit“. Soubory v telefonu se nemění.</p>
+          <p class="muted-xs" data-camera="Kartu neodpojujte, dokud se neobjeví „Kartu můžete odpojit“. Soubory na ní se nemění.">Telefon neodpojujte, dokud se neobjeví „Telefon můžete odpojit“. Soubory v telefonu se nemění.</p>
         </section>
 
         <!-- 4) Hotovo -->
@@ -1651,7 +1670,7 @@
 
         <div class="dialog-footer">
           <button type="button" class="btn-ghost" id="ph-cancel">Zavřít</button>
-          <button type="button" class="btn-ghost hidden" id="ph-back">Zpět na výběr telefonu</button>
+          <button type="button" class="btn-ghost hidden" id="ph-back">Zpět na výběr zařízení</button>
           <button type="button" class="btn-secondary hidden" id="ph-stop"><svg class="icon"><use href="#i-stop"/></svg>Zastavit</button>
           <button type="button" class="btn-primary hidden" id="ph-start"><svg class="icon"><use href="#i-download"/></svg><span id="ph-start-text">Kopírovat</span></button>
         </div>
@@ -2073,7 +2092,7 @@
               <li>Hledat jde hned, jak se objeví první fotky. Popisy, přepis řeči a hodnocení kvality se dopočítají potom na pozadí.</li>
             </ol>
             <p>Příště klikněte na <b>Indexovat</b> jen po přidání nových souborů. Hotové soubory se znovu nezpracovávají a odpojený disk jde dál prohledávat.</p>
-            <p>Originály Findex jen čte. Nic v nich nemění, nemaže ani nepřesouvá.</p>
+            <p>Originály Findex jen čte. Na disku něco změní jen dvě akce, které sami potvrdíte: <b>sloučení duplicit</b> a smazání nových kopií po importu.</p>
           </div>
         </details>
         <details class="help-sec" id="help-hledani">
@@ -2150,6 +2169,22 @@
             </ul>
           </div>
         </details>
+        <details class="help-sec" id="help-duplicity">
+          <summary>Duplicity: jak uvolnit místo a nepřijít o složky</summary>
+          <div class="help-text">
+            <ol>
+              <li>V záložce <b>Duplicity</b> klikněte na <b>Najít, co jde sloučit</b>. Zatím se jen čte.</li>
+              <li>Zkontrolujte počty a potvrďte <b>Sloučit</b>. Každá kopie se před nahrazením porovná celá.</li>
+              <li>Soubor zůstane ve všech složkách a otevře se jako dřív, místo na disku ale zabírá jednou.</li>
+            </ol>
+            <ul>
+              <li>Smazáním souboru v jedné složce ostatní nezmizí. Místo se uvolní, až smažete poslední.</li>
+              <li>Všechna jména mají společný obsah: když soubor <b>upravíte a uložíte</b> v jedné složce, může se změnit i v ostatních. Chcete-li upravit jen jednu verzi, nejdřív si soubor zkopírujte.</li>
+              <li>Jde to jen v rámci jednoho disku s formátem NTFS. Disky exFAT a FAT32 to neumí.</li>
+              <li>Zkopírováním složek na jiný disk vzniknou zase samostatné soubory.</li>
+            </ul>
+          </div>
+        </details>
         <details class="help-sec" id="help-texty">
           <summary>Popisy, texty na fotkách a přepis řeči</summary>
           <div class="help-text">
@@ -2169,9 +2204,10 @@
           </div>
         </details>
         <details class="help-sec" id="help-telefon">
-          <summary>Import z telefonu a alba</summary>
+          <summary>Import z telefonu nebo foťáku Sony a alba</summary>
           <div class="help-text">
-            <p><b>Z telefonu</b> v horní liště zkopíruje fotky z telefonu na kabelu. V telefonu zůstanou a co už máte, se přeskočí.</p>
+            <p><b>Import</b> v horní liště zkopíruje fotky z telefonu na kabelu. V telefonu zůstanou a co už máte, se přeskočí.</p>
+            <p><b>Import → Fotoaparát Sony</b> zkopíruje z karty všechno: JPG a RAW z DCIM i videa schovaná v PRIVATE a MP_ROOT. RAW soubory se zkopírují, ale Findex v galerii ukazuje jen JPG.</p>
             <p><b>Doplnit jen polohy</b> nic nekopíruje. K fotkám, které už v archivu jsou bez polohy, ji přečte z originálů v telefonu.</p>
             <p><b>Alba</b> plníte v galerii hvězdičkou. V záložce Akce a alba z alba uděláte složku pro DaVinci Resolve.</p>
           </div>

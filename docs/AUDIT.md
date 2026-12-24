@@ -58,7 +58,7 @@ Nové testy: `tests/test_security_audit.py` (CSRF, DNS rebinding, hlavičky, nah
   snímků stovky ms). Doporučení: držet v RAM pole `embedding_idx → (media_id, čas)` jako NumPy (obnovit při
   změně počtu vektorů) a filtrovat maskou.
 - 🟡 Vektory: brute-force přes celou matici je u ~300 tis. × 768 D v pořádku (~1 GB float32). Nad tímto
-  objemem (rozpočet `min(10 % RAM, 1 GB)`) se přechází na float16 a pak na čtení ze SSD (pomalé). Doporučení
+  objemem (rozpočet `min(10 % RAM, 3 GB)`) se přechází na float16 a pak na čtení ze SSD (pomalé). Doporučení
   pro velké archivy: int8 kvantizace (4× méně RAM, ~stejná přesnost) nebo HNSW index (`hnswlib`).
 - 🟡 Vektorové úložiště je append-only — smazané soubory a přeindexování nechávají „mrtvé“ vektory a
   osiřelé náhledy. Doporučení: příkaz `findex compact` (přepíše vektory, přečísluje `embedding_idx`,

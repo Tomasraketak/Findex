@@ -1,5 +1,11 @@
 """
-Import fotek a videí z telefonu připojeného kabelem (režim „Přenos souborů“).
+Import fotek a videí z telefonu připojeného kabelem (režim „Přenos souborů“) a z karty fotoaparátu Sony.
+
+Karta Sony (A6300 a další Alpha) má fotky a videa na různých místech, projde se celá:
+- ``DCIM/100MSDCF`` (nebo ``DCIM/10060405`` podle data) — JPG a RAW ``.ARW``
+- ``PRIVATE/M4ROOT/CLIP`` — videa XAVC S (4K i HD); ``M4ROOT/THMBNL`` jsou jen miniatury → vynechat
+- ``PRIVATE/AVCHD/BDMV/STREAM`` — videa AVCHD (``.MTS``)
+- ``MP_ROOT/100ANV01`` — videa MP4 (i menší kopie z Dual Video REC)
 
 Zásady:
 - **Telefon se jen čte.** Žádná cesta kódu na telefonu nic nemaže, nepřesouvá ani nepřejmenovává:
@@ -37,7 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from findex.config import PHOTO_EXTENSIONS, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS
+from findex.config import PHOTO_EXTENSIONS, RAW_EXTENSIONS, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS
 from findex.db import FindexDB, format_bytes_human, utc_now_iso
 from findex.metadata import parse_date_from_filename
 
@@ -52,6 +58,8 @@ _DISK_SKIP_DIRS = {
     "system volume information", "windows", "program files", "program files (x86)", "programdata",
     "appdata", "node_modules", "__pycache__", "$recycle.bin", "recycler", "proc", "sys", "dev",
 }
+
+_DISK_EXTENSIONS = SUPPORTED_EXTENSIONS | RAW_EXTENSIONS
 
 LAYOUTS = {"date": "Podle data (rok / rok-měsíc)", "phone": "Zachovat složky z telefonu"}
 
@@ -71,6 +79,15 @@ STAGE_LABELS = {
     "error": "Chyba",
 }
 
+# Totéž u fotoaparátu (karta v počítači nebo foťák na kabelu)
+CAMERA_STAGE_LABELS = {
+    "connecting": "Otevírám kartu fotoaparátu…",
+    "scanning": "Hledám na kartě fotky a videa…",
+    "copying": "Kopíruji z karty…",
+    "reconnecting": "Fotoaparát se odpojil. Čekám, až se zase připojí…",
+}
+CAMERA_DEVICE = {"name": "Fotoaparát Sony", "storage": "Paměťová karta"}
+
 PS_ERRORS = {
     "DEVICE_NOT_FOUND": "Telefon nebyl nalezen — je připojený kabelem a odemčený?",
     "STORAGE_NOT_FOUND": "Úložiště telefonu nebylo nalezeno — odemkněte telefon a povolte přenos souborů.",
@@ -89,11 +106,81 @@ class ImportStopped(RuntimeError):
 
 def media_kind(name: str) -> Optional[str]:
     ext = Path(name).suffix.lower()
-    if ext in PHOTO_EXTENSIONS:
+    if ext in PHOTO_EXTENSIONS or ext in RAW_EXTENSIONS:
         return "photo"
     if ext in VIDEO_EXTENSIONS:
         return "video"
     return None
+
+
+def is_raw(name: str) -> bool:
+    return os.path.splitext(name)[1].lower() in RAW_EXTENSIONS
+
+
+# Složky karty Sony, kde jsou z obrázků jen miniatury videí
+_SONY_VIDEO_DIRS = {"m4root", "avchd", "mp_root", "avf_info"}
+_SONY_TOP_DIRS = {"dcim", "private", "mp_root", "m4root"}
+
+
+def wanted_file(rel_path: str, raw: bool) -> bool:
+    """Fotka nebo video, které se má nabídnout ke kopírování (``raw``: i RAW z fotoaparátu)."""
+    parts = rel_path.lower().split("/")
+    if parts[-1].startswith("."):
+        return False
+    kind = media_kind(parts[-1])
+    if kind is None or (is_raw(parts[-1]) and not raw):
+        return False
+    return kind == "video" or not _SONY_VIDEO_DIRS.intersection(parts[:-1])
+
+
+def _subdir(base: Path, *names: str) -> Optional[Path]:
+    """Podsložka bez ohledu na velikost písmen (mimo Windows na ní záleží)."""
+    cur = base
+    for name in names:
+        try:
+            with os.scandir(cur) as it:
+                hit = next((e.path for e in it if e.name.lower() == name and e.is_dir()), None)
+        except OSError:
+            return None
+        if hit is None:
+            return None
+        cur = Path(hit)
+    return cur
+
+
+def is_sony_card(root: Path | str) -> bool:
+    root = Path(root)
+    if any(_subdir(root, *p) for p in (("private", "m4root"), ("private", "avchd"), ("m4root",), ("mp_root",))):
+        return True
+    dcim = _subdir(root, "dcim")
+    try:
+        return dcim is not None and any(re.fullmatch(r"\d{3}msdcf", n, re.I) for n in os.listdir(dcim))
+    except OSError:
+        return False
+
+
+def sony_card_root(path: Path | str) -> Path:
+    """Kořen karty, i když uživatel vybral složku uvnitř (``E:\\DCIM``, ``E:\\PRIVATE\\M4ROOT\\CLIP``)."""
+    p = Path(os.path.abspath(path))
+    for cand in reversed((p, *p.parents)):  # od kořene: i PRIVATE sama vypadá jako karta
+        inside = cand == p or p.relative_to(cand).parts[0].lower() in _SONY_TOP_DIRS
+        if inside and is_sony_card(cand):
+            return cand
+    return p
+
+
+def camera_folder_info(folder: str) -> Tuple[str, bool]:
+    """Složka karty → (popis, vybrat rovnou?)."""
+    low = f"/{folder.lower()}/"
+    if "/m4root/sub/" in low:
+        return "náhledové kopie videí (proxy)", False
+    if "/m4root/" in low:
+        return "videa XAVC S (4K / HD)", True
+    if "/avchd/" in low:
+        return "videa AVCHD", True
+    if "/mp_root/" in low:
+        return "videa MP4 (u Dual Video REC menší kopie)", True
+    return ("fotky", True) if low.startswith("/dcim/") else ("", True)
 
 
 def skip_phone_dir(rel_dir: str) -> bool:
@@ -273,7 +360,7 @@ class DiskIndex:
                                     continue
                                 stack.append(e.path)
                             elif e.is_file(follow_symlinks=False):
-                                if os.path.splitext(name)[1].lower() in SUPPORTED_EXTENSIONS:
+                                if os.path.splitext(name)[1].lower() in _DISK_EXTENSIONS:
                                     self.add(Path(e.path), e.stat(follow_symlinks=False).st_size)
                         except OSError:
                             continue
@@ -294,8 +381,9 @@ class FsBackend:
 
     kind = "fs"
 
-    def __init__(self, root: Path | str) -> None:
+    def __init__(self, root: Path | str, camera: bool = False) -> None:
         self.root = Path(root)
+        self.camera = camera
         if not self.root.is_dir():
             raise PhoneImportError(f"Složka „{root}“ není dostupná.")
 
@@ -320,7 +408,7 @@ class FsBackend:
                         if not skip_phone_dir(child_rel):
                             stack.append((e.path, child_rel))
                     elif e.is_file(follow_symlinks=False):
-                        if e.name.startswith(".") or media_kind(e.name) is None:
+                        if not wanted_file(child_rel, raw=self.camera):
                             continue
                         st = e.stat(follow_symlinks=False)
                         out.append(PhoneFile(key=child_rel, rel_path=child_rel, size=int(st.st_size), mtime=float(st.st_mtime)))
@@ -347,6 +435,9 @@ class FsBackend:
                     fo.write(buf)
                     done += len(buf)
                     on_bytes(done)
+                if self.camera:  # kartu uživatel po importu nejspíš naformátuje → data opravdu na disk
+                    fo.flush()
+                    os.fsync(fo.fileno())
         except ImportStopped:
             _unlink_quiet(dst)
             raise
@@ -414,6 +505,13 @@ class PsHelper:
             except queue.Empty:
                 continue
             if line is None:
+                # Výstup se zavře o chvilku dřív, než proces skončí: počkat na něj a konec si pamatovat. Další příkaz
+                # by se jinak ještě zapsal a minutu čekal na odpověď, která už nepřijde.
+                self._lines.put(None)
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
                 raise PhoneImportError("Pomocník pro čtení telefonu skončil." + self._err_tail())
             if not line:
                 continue
@@ -477,7 +575,9 @@ class MtpBackend:
 
     kind = "mtp"
 
-    def __init__(self, device_path: str, device_name: str, storage: str, helper: Optional[PsHelper] = None) -> None:
+    def __init__(self, device_path: str, device_name: str, storage: str, helper: Optional[PsHelper] = None,
+                 camera: bool = False) -> None:
+        self.camera = camera
         self.device_path = device_path
         self.device_name = device_name
         self.storage = storage
@@ -504,7 +604,7 @@ class MtpBackend:
                 rel = str(f.get("p") or "")
                 if not rel or skip_phone_dir(rel.rsplit("/", 1)[0] if "/" in rel else ""):
                     continue
-                if media_kind(rel) is None or rel.rsplit("/", 1)[-1].startswith("."):
+                if not wanted_file(rel, raw=self.camera):
                     continue
                 if f.get("k") and rel in known:
                     out.append(PhoneFile(key=str(f.get("i")), rel_path=rel, size=known[rel][0], mtime=known[rel][1]))
@@ -514,7 +614,7 @@ class MtpBackend:
             progress(int(msg.get("dirs") or 0), len(out))
 
         cmd: Dict[str, Any] = {"cmd": "scan", "device": self.device_path, "device_name": self.device_name,
-                               "storage": self.storage, "exts": sorted(SUPPORTED_EXTENSIONS)}
+                               "storage": self.storage, "exts": sorted(_DISK_EXTENSIONS if self.camera else SUPPORTED_EXTENSIONS)}
         if only is not None:
             cmd["only"] = sorted(set(only))
         list_file: Optional[Path] = None
@@ -657,8 +757,9 @@ def _windows_drives() -> List[Dict[str, Any]]:
             label_buf = ctypes.create_unicode_buffer(261)
             k32.GetVolumeInformationW(ctypes.c_wchar_p(root), label_buf, 261, None, None, None, None, 0)
             has_dcim = os.path.isdir(os.path.join(root, "DCIM"))
-            if dtype == 2 or has_dcim:
-                out.append({"root": root, "label": label_buf.value, "dcim": has_dcim, "removable": dtype == 2})
+            sony = is_sony_card(root)
+            if dtype == 2 or has_dcim or sony:
+                out.append({"root": root, "label": label_buf.value, "dcim": has_dcim, "removable": dtype == 2, "sony": sony})
     except Exception as exc:  # noqa: BLE001
         logger.debug("Výpis disků selhal: %s", exc)
     return out
@@ -679,9 +780,13 @@ def _posix_candidates() -> List[Dict[str, Any]]:
         if not base.is_dir():
             continue
         for vol in sorted(base.iterdir()):
-            if (vol / "DCIM").is_dir():
-                out.append({"name": vol.name, "path": str(vol), "storages": [{"id": str(vol), "name": "Celý disk"}]})
+            sony = is_sony_card(vol)
+            if sony or (vol / "DCIM").is_dir():
+                out.append({"name": vol.name, "path": str(vol), "storages": [{"id": str(vol), "name": "Celý disk"}], "sony": sony})
     return out
+
+
+_CAMERA_NAME = re.compile(r"\b(ILCE|ILCA|ILME|DSC|ZV)-", re.I)  # telefony Sony Xperia sem nepatří
 
 
 def list_devices(helper_factory: Optional[Callable[[], PsHelper]] = None) -> Dict[str, Any]:
@@ -701,6 +806,7 @@ def list_devices(helper_factory: Optional[Callable[[], PsHelper]] = None) -> Dic
                     "name": str(d.get("name") or "Telefon"),
                     "detail": str(d.get("type") or "Telefon / přenosné zařízení"),
                     "device_path": str(d.get("path") or ""),
+                    "camera": bool(_CAMERA_NAME.search(str(d.get("name") or ""))),
                     "locked": not storages,
                     "storages": [{"id": str(s.get("name") or ""), "name": str(s.get("name") or "")} for s in storages],
                 })
@@ -714,12 +820,15 @@ def list_devices(helper_factory: Optional[Callable[[], PsHelper]] = None) -> Dic
             label = drv["label"] or ("Vyměnitelný disk" if drv["removable"] else "Disk")
             devices.append({
                 "id": "fs:" + drv["root"], "kind": "fs", "name": f"{label} ({drv['root'][:2]})",
-                "detail": "Paměťová karta / telefon jako disk" + (" · složka DCIM" if drv["dcim"] else ""),
+                "detail": "Karta z fotoaparátu Sony" if drv["sony"]
+                else "Paměťová karta / telefon jako disk" + (" · složka DCIM" if drv["dcim"] else ""),
+                "camera": drv["sony"],
                 "locked": False, "storages": [{"id": drv["root"], "name": "Celý disk"}],
             })
     else:
         for c in _posix_candidates():
-            devices.append({"id": "fs:" + c["path"], "kind": "fs", "name": c["name"], "detail": c["path"],
+            devices.append({"id": "fs:" + c["path"], "kind": "fs", "name": c["name"],
+                            "detail": f"Karta z fotoaparátu Sony · {c['path']}" if c.get("sony") else c["path"], "camera": bool(c.get("sony")),
                             "locked": not c["storages"], "storages": c["storages"]})
     return {"devices": devices, "notes": notes}
 
@@ -787,7 +896,7 @@ def recover_interrupted(db: FindexDB) -> int:
             ).fetchone()[0]
             conn.execute(
                 "UPDATE phone_imports SET status='interrupted', finished_at=?, message=?, stats_json=? WHERE id=?",
-                (utc_now_iso(), "Import se přerušil (odpojený telefon nebo zavřený Findex). Co se zkopírovalo, zůstává.",
+                (utc_now_iso(), "Import se přerušil (odpojené zařízení nebo zavřený Findex). Co se zkopírovalo, zůstává.",
                  json.dumps({"copied": int(n)}), int(r["id"])),
             )
     for r in rows:
@@ -1069,14 +1178,15 @@ class PhoneImportJob:
             "index_started": False, "index_source_id": None, "speed_bps": 0, "eta_sec": None,
             "free_bytes": None, "started_at": None, "finished_at": None, "resume": None,
             "loc_offer": None, "loc": None, "loc_result": None,
-            "incomplete": [], "hidden": None, "reconnects": 0,
+            "incomplete": [], "hidden": None, "reconnects": 0, "camera": False,
         }
 
     def _set(self, **kw: Any) -> None:
         with self._lock:
             self._state.update(kw)
             if "stage" in kw:
-                self._state["stage_label"] = STAGE_LABELS.get(kw["stage"], kw["stage"])
+                labels = {**STAGE_LABELS, **(CAMERA_STAGE_LABELS if self._state["camera"] else {})}
+                self._state["stage_label"] = labels.get(kw["stage"], kw["stage"])
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
@@ -1096,17 +1206,32 @@ class PhoneImportJob:
             helper = (self.helper_factory or PsHelper)()
             try:
                 return MtpBackend(str(spec.get("device_path") or ""), str(spec.get("device_name") or ""),
-                                  str(spec.get("storage") or ""), helper=helper)
+                                  str(spec.get("storage") or ""), helper=helper, camera=bool(spec.get("camera")))
             except Exception:
                 helper.close()
                 raise
         path = str(spec.get("path") or spec.get("storage") or "")
         if not path:
             raise PhoneImportError("Vyberte telefon nebo složku.")
-        return FsBackend(path)
+        return FsBackend(path, camera=bool(spec.get("camera")))
 
     def scan(self, spec: Dict[str, Any]) -> Dict[str, Any]:
-        """Připojí se k vybranému úložišti a najde v něm fotky a videa (nic nekopíruje)."""
+        """
+        Připojí se k vybranému úložišti a najde v něm fotky a videa (nic nekopíruje). ``camera``: karta nebo
+        foťák Sony — vezmou se i RAW a projde se celá karta, i když uživatel ukázal jen na složku v ní.
+        """
+        spec = dict(spec)
+        path = str(spec.get("path") or spec.get("storage") or "")
+        if spec.get("kind") != "mtp" and path:
+            root = sony_card_root(path)
+            spec["camera"] = is_sony_card(root)
+            if spec["camera"]:
+                spec["path"] = str(root)
+            elif spec.get("camera_expected"):
+                raise PhoneImportError("Tohle nevypadá jako karta z fotoaparátu Sony: chybí složky DCIM a PRIVATE. "
+                                       "Vyberte kartu samotnou (třeba E:\\).")
+        else:
+            spec["camera"] = bool(spec.get("camera_expected") or _CAMERA_NAME.search(str(spec.get("device_name") or "")))
         with self._lock:
             if self.busy:
                 raise PhoneImportError("Import už běží.")
@@ -1115,6 +1240,9 @@ class PhoneImportJob:
             self._state = self._blank()
             name = str(spec.get("device_name") or spec.get("name") or spec.get("path") or "Telefon")
             storage = str(spec.get("storage_name") or spec.get("storage") or "")
+            if spec["camera"]:  # písmeno ani jméno karty nehrají roli, historie importů má platit pro všechny
+                name, storage = CAMERA_DEVICE["name"], CAMERA_DEVICE["storage"]
+            self._state["camera"] = spec["camera"]
             self._device = {"name": name, "storage": storage, "kind": spec.get("kind")}
             self._spec = dict(spec)
             self._hits = {}
@@ -1169,6 +1297,7 @@ class PhoneImportJob:
         except Exception as exc:  # noqa: BLE001 — jen informace navíc
             logger.warning("Kontrola, co je ve Findexu vidět, selhala: %s", exc)
             return None
+        vis = {p: v for p, v in vis.items() if not is_raw(p)}  # RAW se neindexuje, není co napravovat
         outside = [p for p, (state, _sid) in vis.items() if state == "outside"]
         waiting = Counter(sid for state, sid in vis.values() if state == "unindexed")
         if not outside and not waiting:
@@ -1248,6 +1377,7 @@ class PhoneImportJob:
         return {
             "files": len(files), "photos": photos, "videos": len(files) - photos,
             "bytes": size, "size_human": format_bytes_human(size), "known": n_known,
+            "raw": sum(1 for f in files if is_raw(f.name)),
             "months": [{"month": k, **months[k]} for k in sorted(months, reverse=True)],
         }
 
@@ -1264,6 +1394,7 @@ class PhoneImportJob:
         for g in out:
             g["size_human"] = format_bytes_human(g["bytes"])
             g["label"] = g["folder"] or "(kořen úložiště)"
+            g["note"], g["preselect"] = camera_folder_info(g["folder"]) if self._state["camera"] else ("", True)
         return out
 
     def start(
@@ -1321,6 +1452,8 @@ class PhoneImportJob:
 
     def _location_offer(self, files: List[PhoneFile]) -> Optional[Dict[str, Any]]:
         """Kolika souborům archivu bez polohy odpovídá něco v telefonu (podle názvu a času, bez čtení telefonu)."""
+        if self._state["camera"]:
+            return None  # fotoaparát polohu neukládá
         try:
             matches = self._location_matches(files)
         except Exception as exc:  # noqa: BLE001 — nabídka navíc nesmí shodit import
@@ -1517,6 +1650,9 @@ class PhoneImportJob:
                         self._add_error(f"{f.rel_path}: {exc}")
                         finished += 1
                         bytes_base += max(0, f.size)
+                    if self._backend is not None and self._backend.kind == "fs" and not self._backend.root.is_dir():
+                        raise PhoneImportError("Karta nebo disk se odpojily. Připojte je a spusťte import znovu — "
+                                               "co už je zkopírované, se přeskočí.") from exc
                     if self._backend is not None and self._backend.kind == "mtp":
                         dead = self._backend.helper.proc.poll() is not None
                         if progressed and (dead or consecutive_errors >= 3):
@@ -1732,6 +1868,8 @@ class PhoneImportJob:
             return "Dřív se zkopírovala, ale na disku teď není (přesunutá, smazaná nebo odpojený disk)."
         if it.get("findex") == "outside":
             return "Na disku už je, ale ve složce, kterou Findex neprochází. Proto ji nevidíte."
+        if is_raw(str(it.get("where") or "")):
+            return "Je na disku. RAW soubory Findex neukazuje, hledejte stejnojmenné JPG."
         if it.get("findex") == "unindexed":
             return "Na disku je, jen ještě není zaindexovaná. Spusťte indexaci."
         return "Je na disku i ve Findexu." if it.get("findex") == "ok" else "Je na disku."

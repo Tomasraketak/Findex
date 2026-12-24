@@ -258,7 +258,8 @@
 
   /** Zablokuje tlačítko po dobu dlouhé operace (zabrání dvojímu spuštění) a ukáže spinner. */
   async function withBusy(btn, fn) {
-    if (!btn || btn.disabled) return;
+    if (!btn) return fn();
+    if (btn.disabled) return;
     btn.disabled = true;
     btn.classList.add("is-busy");
     btn.setAttribute("aria-busy", "true");
@@ -326,10 +327,10 @@
       const verEl = $("#settings-build");
       if (verEl) verEl.textContent = `Verze programu: ${data.build || "?"}`;
       $("#header-stats").textContent = `${s.photos.toLocaleString("cs-CZ")} fotek · ${s.videos.toLocaleString("cs-CZ")} videí · ${s.total_size_human}`;
-      $("#nav-people-count").textContent = s.persons;
+      setNavCount("#nav-people-count", s.persons);
       const gpsShown = mapUi.showForeign ? s.with_gps : s.with_gps_own;
-      if (gpsShown != null) $("#nav-map-count").textContent = gpsShown;
-      $("#nav-dups-count").textContent = s.duplicate_groups;
+      if (gpsShown != null) setNavCount("#nav-map-count", gpsShown);
+      setNavCount("#nav-dups-count", s.duplicate_groups);
       updateGalleryOnboarding();
       renderSidebarSources();
 
@@ -362,6 +363,43 @@
   }
 
   // --- Fasety postranního panelu ---
+
+  /** Počet u záložky: od deseti tisíc zkráceně (150 tis.), ať se záložky vejdou vedle tlačítek. */
+  function setNavCount(sel, n) {
+    const el = $(sel);
+    const v = Number(n) || 0;
+    el.textContent = v >= 10000 ? `${Math.floor(v / 1000)} tis.` : String(v);
+    el.title = v.toLocaleString("cs-CZ");
+  }
+
+  /** Zkrátí záložky, jen když by je zakryla tlačítka vpravo (šířka závisí na počtech, ne jen na okně). */
+  function fitTopbar() {
+    const bar = $(".topbar");
+    delete bar.dataset.fit;
+    if (window.innerWidth <= 1020) return; // záložky mají vlastní řádek
+    const nav = $(".main-nav");
+    const right = $(".topbar-right");
+    for (let level = 1; level <= 3 && nav.lastElementChild.getBoundingClientRect().right + 12 > right.getBoundingClientRect().left; level++) {
+      bar.dataset.fit = String(level);
+    }
+  }
+
+  function watchTopbar() {
+    let queued = false;
+    const queue = () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => { queued = false; fitTopbar(); });
+    };
+    window.addEventListener("resize", queue);
+    // Počty, stav disku a otevřená záložka mění šířku; data-fit sám je na .topbar, takže pozorování nespouští
+    const mo = new MutationObserver(queue);
+    for (const el of [$(".topbar-left"), $(".topbar-right")]) {
+      mo.observe(el, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["class"] });
+    }
+    if (document.fonts) document.fonts.ready.then(queue);
+    queue();
+  }
 
   async function loadFacets() {
     try {
@@ -486,7 +524,10 @@
       return;
     }
     wrap.innerHTML = "";
-    for (const p of persons) {
+    // Pojmenované a vybrané osoby vždy, z ostatních shluků jen největší (server je řadí podle počtu fotek)
+    let others = 0;
+    const visible = persons.filter((p) => p.is_named || state.search.person_ids.includes(p.id) || ++others <= 120);
+    for (const p of visible) {
       const active = state.search.person_ids.includes(p.id);
       const btn = document.createElement("button");
       btn.type = "button";
@@ -504,6 +545,12 @@
         runSearch(true);
       });
       wrap.appendChild(btn);
+    }
+    if (visible.length < persons.length) {
+      const more = document.createElement("div");
+      more.className = "muted-xs";
+      more.textContent = `a dalších ${(persons.length - visible.length).toLocaleString("cs-CZ")} v záložce Lidé`;
+      wrap.appendChild(more);
     }
   }
 
@@ -2807,7 +2854,7 @@
     } catch (_) {
       return;
     }
-    $("#nav-objects-count").textContent = co.objects.length;
+    setNavCount("#nav-objects-count", co.objects.length);
     const known = new Set(co.objects.map((o) => o.id));
     const before = state.search.custom_object_ids.length;
     state.search.custom_object_ids = state.search.custom_object_ids.filter((id) => known.has(id));
@@ -4323,10 +4370,25 @@
     }
   }
 
+  /** Tlačítko pod dlouhým seznamem karet: velký archiv má tisíce osob i akcí a vykreslit je naráz by zdržovalo. */
+  function renderShowMore(sel, total, shown, onMore) {
+    const btn = $(sel);
+    btn.classList.toggle("hidden", shown >= total);
+    btn.textContent = `Zobrazit další (zbývá ${(total - shown).toLocaleString("cs-CZ")})`;
+    btn.onclick = onMore;
+  }
+
+  const CARDS_STEP = 300;
+
   function renderPeopleGrid() {
     const grid = $("#people-grid");
     const q = ($("#people-search-input").value || "").trim().toLowerCase();
-    const list = state.people.items.filter((p) => !q || p.name.toLowerCase().includes(q));
+    const found = state.people.items.filter((p) => !q || p.name.toLowerCase().includes(q));
+    const list = found.slice(0, state.people.shown || CARDS_STEP);
+    renderShowMore("#people-more", found.length, list.length, () => {
+      state.people.shown = list.length + CARDS_STEP;
+      renderPeopleGrid();
+    });
 
     $("#people-empty").classList.toggle("hidden", list.length > 0);
     const sigOf = (p) => JSON.stringify([p, state.people.mergeMode, Math.min(state.people.mergeSelection.indexOf(p.id), 1)]);
@@ -4593,7 +4655,7 @@
     } catch (_) {}
   }
 
-  // --- Záložka Duplicity (přísně READ-ONLY) ---
+  // --- Záložka Duplicity ---
 
   // --- Série a téměř stejné fotky ---
   const seriesUi = { mode: "dups", offset: 0, groups: [], total: 0 };
@@ -4603,7 +4665,7 @@
     $$("#dup-mode-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
     const series = mode === "series";
     $("#series-section").classList.toggle("hidden", !series);
-    ["#dup-list", "#dup-kpis", "#hl-panel", "#dup-level-filter", "#btn-export-dup-csv", "#btn-export-dup-txt", "#btn-scan-dups"].forEach(
+    ["#dup-list", "#dup-kpis", "#hl-panel", "#dup-linked-note", "#dup-level-filter", "#btn-export-dup-csv", "#btn-export-dup-txt", "#btn-scan-dups"].forEach(
       (sel) => $(sel) && $(sel).classList.toggle("hidden", series)
     );
     if (series) {
@@ -4693,6 +4755,8 @@
       const data = await apiJson(`/api/duplicates${qs}`);
       state.duplicates = data;
       const s = data.summary;
+      $("#dup-linked-note").textContent = s.linked_bytes
+        ? `Už sloučeno: ${s.linked_human} ušetřeno (${s.linked_groups.toLocaleString("cs-CZ")} ${pluralWord(s.linked_groups, "skupina", "skupiny", "skupin")} kopií sdílí jedna data).` : "";
       $("#kpi-dup-groups").textContent = s.group_count.toLocaleString("cs-CZ");
       $("#kpi-dup-files").textContent = s.total_duplicate_files.toLocaleString("cs-CZ");
       $("#kpi-dup-wasted").textContent = s.wasted_human;
@@ -4703,50 +4767,122 @@
     }
   }
 
-  /** Kontrola úspory pevnými odkazy (jen čte metadata souborů, nic nemění). */
-  async function runHardlinkCheck(btn) {
+  // --- Sloučení duplicit pevnými odkazy: hledání (jen čte) → náhled → potvrzení → sloučení ---
+  const linkUi = { timer: null, status: null };
+
+  async function startLinkAnalysis(btn) {
     await withBusy(btn, async () => {
       try {
-        state.hardlink = await apiJson("/api/duplicates/hardlink-check");
-        renderHardlinkResult();
-        renderDuplicatesList((state.duplicates && state.duplicates.groups) || []);
+        renderLinkStatus(await apiJson("/api/duplicates/link/analyze", { method: "POST" }));
+        pollLink();
       } catch (e) {
-        showToast(`Kontrola se nepovedla: ${e.message}`, "err");
+        showToast(e.message, "err");
       }
     });
   }
 
-  function renderHardlinkResult() {
-    const box = $("#hl-result");
-    const r = state.hardlink;
-    box.classList.toggle("hidden", !r);
-    if (!r) return;
-    if (!r.group_count) {
-      box.innerHTML = '<p class="muted-sm">Zatím nejsou žádné duplicity — nejdřív klikněte na „Znovu zkontrolovat duplicity“.</p>';
+  async function pollLink() {
+    clearTimeout(linkUi.timer);
+    let st;
+    try {
+      st = await apiJson("/api/duplicates/link/status");
+    } catch (_) {
+      linkUi.timer = setTimeout(pollLink, 2000);
       return;
     }
+    const was = linkUi.status;
+    renderLinkStatus(st);
+    if (st.running) {
+      linkUi.timer = setTimeout(pollLink, 700);
+      return;
+    }
+    if (was && was.running && st.stage === "ready") {
+      try { // štítky u jednotlivých skupin
+        state.hardlink = await apiJson("/api/duplicates/hardlink-check");
+        renderDuplicatesList((state.duplicates && state.duplicates.groups) || []);
+      } catch (_) {}
+    }
+    if (was && was.running && was.stage === "linking") {
+      state.hardlink = null;
+      if (st.result) showToast(`Sloučeno ${st.result.linked.toLocaleString("cs-CZ")} ${pluralWord(st.result.linked, "soubor", "soubory", "souborů")} · uvolněno ${st.result.freed_human}`);
+      if (state.tab === "duplicates") loadDuplicates();
+      loadStatus().catch(() => {});
+    }
+  }
+
+  function renderLinkStatus(st) {
+    linkUi.status = st;
     const n = (x) => Number(x || 0).toLocaleString("cs-CZ");
-    const fsBadge = (v) =>
-      v.supports_hardlinks === true ? '<span class="hl-ok">umí pevné odkazy</span>'
-        : v.supports_hardlinks === false ? '<span class="hl-no">pevné odkazy neumí</span>'
-          : '<span class="hl-unk">podporu nelze zjistit</span>';
-    const vols = (r.volumes || []).map((v) => `
-      <li><strong>${escHtml(v.label ? `${v.label} (${v.root})` : v.root || "Disk")}</strong>
-        <span class="muted-xs">${escHtml(v.fs)}</span> ${fsBadge(v)}
-        <span class="muted-xs">· ${n(v.files)} souborů · úspora ${escHtml(v.savings_human)}${v.already_linked_bytes ? ` · už propojeno ${escHtml(v.already_linked_human)}` : ""}</span></li>`).join("");
-    const warn = [];
-    if (r.offline_files) warn.push(`${n(r.offline_files)} souborů nebylo dostupných (odpojený disk) — připojte ho a zkontrolujte znovu.`);
-    if (r.changed_files) warn.push(`${n(r.changed_files)} souborů se od indexace změnilo — znovu zkontrolujte duplicity.`);
-    box.innerHTML = `
-      <div class="hl-stats">
-        <div class="hl-stat accent"><span>Lze ušetřit</span><strong>${escHtml(r.savings_human)}</strong><em>${n(r.linkable_groups)} skupin</em></div>
-        <div class="hl-stat"><span>Už propojeno</span><strong>${escHtml(r.already_linked_human)}</strong><em>sdílí data pevným odkazem — místo navíc nezabírá</em></div>
-        <div class="hl-stat"><span>Na různých discích</span><strong>${n(r.cross_volume_groups)}</strong><em>skupin — propojit nejde</em></div>
-        <div class="hl-stat"><span>Jen metadata</span><strong>${n(r.uncertain_groups)}</strong><em>skupin — nejisté, nepočítá se</em></div>
-      </div>
+    const files = (x) => `${n(x)} ${pluralWord(x, "soubor", "soubory", "souborů")}`;
+    $("#hl-progress").classList.toggle("hidden", !st.running);
+    $("#btn-hl-check").disabled = st.running;
+    const box = $("#hl-result");
+    if (st.running) {
+      box.classList.add("hidden");
+      const linking = st.stage === "linking";
+      const max = linking ? st.bytes_total : st.total, val = linking ? st.bytes_done : st.done;
+      const bar = $("#hl-bar");
+      if (max) { bar.max = max; bar.value = val; } else bar.removeAttribute("value");
+      $("#hl-stage").textContent = st.stage_label;
+      $("#hl-count").textContent = linking
+        ? `sloučeno ${n(st.linked)} · uvolněno ${st.freed_human}${st.eta_sec != null ? ` · zbývá ${fmtDuration(st.eta_sec)}` : ""}`
+        : st.stage === "scanning" ? files(st.scanned) : `${n(st.done)} / ${n(st.total)}`;
+      $("#hl-current").textContent = st.current || "\u00a0";
+      return;
+    }
+    const warn = (t) => `<p class="hl-warn">${escHtml(t)}</p>`;
+    let html = "";
+    if (st.error) html += warn(st.error);
+    if (st.stage === "stopped") html += warn("Zastaveno. Co je hotové, zůstává; ostatní soubory jsou beze změny.");
+    const r = st.result;
+    if (r) {
+      html += `<div class="hl-stats">
+        <div class="hl-stat accent"><span>Uvolněno</span><strong>${escHtml(r.freed_human)}</strong><em>${files(r.linked)} sdílí data s jinou kopií</em></div>
+        ${r.skipped ? `<div class="hl-stat"><span>Přeskočeno</span><strong>${n(r.skipped)}</strong><em>zůstaly beze změny</em></div>` : ""}</div>
+        ${r.skipped ? `<details class="ph-folders-box"><summary>Přeskočené soubory a proč</summary><ul class="hl-examples">${r.skipped_list.map((i) => `<li>${escHtml(i.path)} <span class="muted-xs">${escHtml(i.reason)}</span></li>`).join("")}</ul></details>` : ""}
+        ${r.log ? `<p class="muted-xs">Seznam všech sloučených souborů: ${escHtml(r.log)}</p>` : ""}`;
+    } else if (st.plan) {
+      html += renderLinkPlan(st, n, files, warn);
+    }
+    box.innerHTML = html;
+    box.classList.toggle("hidden", !html);
+  }
+
+  function renderLinkPlan(st, n, files, warn) {
+    const p = st.plan;
+    const vols = p.volumes.map((v) => `
+      <li><strong>${escHtml(v.label ? `${v.label} (${v.root})` : v.root || "Disk")}</strong> <span class="muted-xs">${escHtml(v.fs)}</span>
+        ${v.supports_hardlinks === true ? '<span class="hl-ok">sloučit jde</span>' : v.supports_hardlinks === false ? '<span class="hl-no">sloučit nejde</span>' : '<span class="hl-unk">vyzkouší se</span>'}
+        <span class="muted-xs">· ${escHtml(v.savings_human)}</span></li>`).join("");
+    const bad = p.volumes.find((v) => v.supports_hardlinks === false);
+    return `
+      ${p.files ? `<div class="hl-stats">
+        <div class="hl-stat accent"><span>Uvolní se až</span><strong>${escHtml(p.savings_human)}</strong><em>${files(p.files)}, z toho ${n(p.videos)} ${pluralWord(p.videos, "video", "videa", "videí")}</em></div>
+        ${p.already_linked_files ? `<div class="hl-stat"><span>Už sloučeno</span><strong>${escHtml(p.already_linked_human)}</strong><em>${files(p.already_linked_files)}</em></div>` : ""}
+        ${p.cross_volume_files ? `<div class="hl-stat"><span>Na různých discích</span><strong>${n(p.cross_volume_files)}</strong><em>kopií, sloučit nejde</em></div>` : ""}
+      </div>` : `<p class="muted-sm">Není co sloučit.${p.already_linked_files ? ` Už sloučeno: ${escHtml(p.already_linked_human)}.` : ""}</p>`}
       ${vols ? `<ul class="hl-vols">${vols}</ul>` : ""}
-      ${warn.map((w) => `<p class="hl-warn">${escHtml(w)}</p>`).join("")}
-      <p class="muted-xs">${escHtml(r.note)}</p>`;
+      ${bad ? warn(`Disk ${bad.root} má formát ${bad.fs}, který pevné odkazy neumí. ${files(p.unsupported_files)} (${p.unsupported_human}) zůstane, jak je. Pomohlo by jen zálohovat disk a naformátovat ho na NTFS.`) : ""}
+      ${p.files ? `<details class="ph-folders-box"><summary>Ukázka: největší skupiny</summary><ul class="hl-examples">${p.examples.map((g) => `<li><b>${escHtml(g.size_human)}</b><br>${g.paths.map(escHtml).join("<br>")}</li>`).join("")}</ul></details>
+        <p class="muted-sm">Každá kopie se před nahrazením porovná celá (přečte se ${escHtml(p.read_human)}). Když se liší nebo ji má otevřenou jiný program, zůstane beze změny.
+          Soubory pak mají <strong>společný obsah</strong>: úprava uložená v jedné složce se může projevit i v ostatních.</p>
+        <button type="button" class="btn-primary" id="btn-hl-link">Sloučit ${files(p.files)}</button>` : ""}`;
+  }
+
+  async function confirmLink(btn) {
+    const st = linkUi.status;
+    if (!st || !st.plan_id) return;
+    const files = `${st.plan.files.toLocaleString("cs-CZ")} ${pluralWord(st.plan.files, "kopii", "kopie", "kopií")}`;
+    if (!window.confirm(`Sloučit ${files} a uvolnit až ${st.plan.savings_human}?\n\nSoubory zůstanou ve všech složkách, data budou na disku jednou. `
+      + "Během slučování disk neodpojujte. Vrátit to najednou nejde, jednotlivý soubor osamostatníte jeho zkopírováním.")) return;
+    await withBusy(btn, async () => {
+      try {
+        renderLinkStatus(await apiJson("/api/duplicates/link/start", { method: "POST", body: JSON.stringify({ plan_id: st.plan_id, confirm: true }) }));
+        pollLink();
+      } catch (e) {
+        showToast(e.message, "err");
+      }
+    });
   }
 
   function renderDuplicatesList(groups) {
@@ -6733,7 +6869,7 @@
     mapUi.allPoints = data.points || [];
     fillMapYears();
     applyMapYear(false);
-    if (!hasGalleryFilters()) $("#nav-map-count").textContent = mapBasePoints().length;
+    if (!hasGalleryFilters()) setNavCount("#nav-map-count", mapBasePoints().length);
     const empty = !mapUi.points.length;
     $("#map-empty").classList.toggle("hidden", !empty);
     $("#map-empty-text").textContent = mapUi.allPoints.length && !mapBasePoints().length
@@ -7361,7 +7497,7 @@
 
   function updateEditBadge() {
     const p = edit.projects.find((x) => x.id === edit.activeId);
-    $("#nav-edit-count").textContent = p ? p.item_count : 0;
+    setNavCount("#nav-edit-count", p ? p.item_count : 0);
   }
 
   async function loadEditProjects() {
@@ -9485,7 +9621,13 @@
     // Duplicity
     $("#dup-level-filter").addEventListener("change", loadDuplicates);
     $("#btn-export-diag").addEventListener("click", (ev) => withBusy(ev.currentTarget, exportDiagnostics));
-    $("#btn-hl-check").addEventListener("click", (ev) => runHardlinkCheck(ev.currentTarget));
+    $("#btn-hl-check").addEventListener("click", (ev) => startLinkAnalysis(ev.currentTarget));
+    $("#hl-result").addEventListener("click", (ev) => { const b = ev.target.closest("#btn-hl-link"); if (b) confirmLink(b); });
+    $("#btn-hl-stop").addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
+      try { await apiJson("/api/duplicates/link/stop", { method: "POST" }); } catch (_) {}
+      pollLink();
+    }));
+    pollLink(); // slučování mohlo běžet už před otevřením stránky
     $("#btn-export-dup-csv").addEventListener("click", () => {
       window.location.href = "/api/duplicates/export?fmt=csv";
     });
@@ -9499,8 +9641,7 @@
           body: JSON.stringify({ verify_hash: true }),
         });
         showToast(`Detekce dokončena: ${res.summary.group_count} skupin (${res.summary.wasted_human} navíc)`);
-        state.hardlink = null; // skupiny mají nová ID — kontrolu odkazů je potřeba spustit znovu
-        renderHardlinkResult();
+        state.hardlink = null; // skupiny mají nová ID, štítky by neseděly
         await Promise.all([loadDuplicates(), loadStatus()]);
       } catch (e) {
         showToast(e.message, "err");
@@ -9603,7 +9744,7 @@
       syncForeignBtn();
       fillMapYears();
       applyMapYear(false);
-      if (!hasGalleryFilters()) $("#nav-map-count").textContent = mapBasePoints().length;
+      if (!hasGalleryFilters()) setNavCount("#nav-map-count", mapBasePoints().length);
       $("#map-empty").classList.toggle("hidden", mapUi.points.length > 0);
     });
     $("#map-route").addEventListener("click", () => {
@@ -9647,7 +9788,7 @@
 
   async function loadScopes() {
     const [ev, disEv, col, saved, vocab] = await Promise.all([
-      apiJson("/api/events?limit=2000").catch(() => ({ events: [] })),
+      apiJson("/api/events?limit=5000").catch(() => ({ events: [] })),
       apiJson("/api/events/dismissed?limit=500").catch(() => ({ events: [] })),
       apiJson("/api/collections").catch(() => ({ collections: [] })),
       apiJson("/api/saved-searches").catch(() => ({ searches: [] })),
@@ -9672,7 +9813,7 @@
     ss.innerHTML = '<option value="">Uložená hledání…</option>' +
       scope.saved.map((x) => `<option value="${x.id}">${escHtml(x.name)}</option>`).join("");
     ss.classList.toggle("hidden", !scope.saved.length);
-    $("#nav-collections-count").textContent = String(scope.collections.length + scope.events.length);
+    setNavCount("#nav-collections-count", String(scope.collections.length + scope.events.length));
     refreshAlbumTargetSelect();
     if (album.selecting) syncAlbumUi();
   }
@@ -10030,7 +10171,12 @@
     grid.innerHTML = "";
     $("#events-empty").classList.toggle("hidden", scope.events.length > 0);
     syncEventMergeBanner();
-    for (const e of list.slice(0, 300)) {
+    const shownEvents = list.slice(0, scope.eventsShown || CARDS_STEP);
+    renderShowMore("#events-more", list.length, shownEvents.length, () => {
+      scope.eventsShown = shownEvents.length + CARDS_STEP;
+      renderEventGrid();
+    });
+    for (const e of shownEvents) {
       const card = document.createElement("article");
       const selIdx = eventMerge.selected.indexOf(e.id);
       const isSelected = eventMerge.active && selIdx >= 0;
@@ -10509,8 +10655,8 @@
     pollPreview();
   }
 
-  // --- Import z telefonu (kabel, Přenos souborů) ---
-  const phoneUi = { devices: [], timer: null, status: null, readyKey: null, dupsFor: null, history: [] };
+  // --- Import z telefonu (kabel, Přenos souborů) a z karty fotoaparátu Sony ---
+  const phoneUi = { camera: false, devices: [], timer: null, status: null, readyKey: null, dupsFor: null, history: [] };
 
   function pluralWord(n, one, few, many) {
     return n === 1 ? one : n >= 2 && n <= 4 ? few : many;
@@ -10522,6 +10668,22 @@
     let i = 0;
     while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
     return `${n.toLocaleString("cs-CZ", { maximumFractionDigits: i === 0 || n >= 100 ? 0 : 1 })} ${units[i]}`;
+  }
+
+  /** Texty okna podle toho, jestli se importuje z telefonu, nebo z karty foťáku. */
+  function phoneTexts(camera) {
+    phoneUi.camera = Boolean(camera);
+    $$("#phone-modal [data-camera]").forEach((el) => {
+      if (el.dataset.phone === undefined) el.dataset.phone = el.textContent;
+      el.textContent = phoneUi.camera ? el.dataset.camera : el.dataset.phone;
+    });
+    $$("#ph-mode .seg-btn").forEach((b) => {
+      const on = (b.dataset.mode === "camera") === phoneUi.camera;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    $("#ph-howto-phone").classList.toggle("hidden", phoneUi.camera);
+    $("#ph-howto-camera").classList.toggle("hidden", !phoneUi.camera);
   }
 
   function phoneShow(step) {
@@ -10567,7 +10729,7 @@
 
   async function loadPhoneDevices() {
     const ul = $("#ph-devices");
-    ul.innerHTML = `<li class="muted-sm">Hledám telefony…</li>`;
+    ul.innerHTML = `<li class="muted-sm">Hledám připojená zařízení…</li>`;
     let res;
     try {
       res = await apiJson("/api/import/devices");
@@ -10577,7 +10739,19 @@
     }
     phoneUi.devices = res.devices || [];
     $("#ph-notes").textContent = (res.notes || []).join(" ");
+    renderPhoneDevices();
+  }
+
+  function renderPhoneDevices() {
+    const ul = $("#ph-devices");
+    // Karta Sony první, když se importuje z foťáku; v režimu telefonu naopak až nakonec
+    phoneUi.devices.sort((a, b) => (Boolean(b.camera) - Boolean(a.camera)) * (phoneUi.camera ? 1 : -1));
     if (!phoneUi.devices.length) {
+      if (phoneUi.camera) {
+        ul.innerHTML = `<li class="ph-device"><span class="muted-sm">Žádná karta nenalezena. Vložte kartu do čtečky (nebo foťák v režimu
+          <strong>Mass Storage</strong>) a klikněte na <em>Hledat znovu</em>.</span></li>`;
+        return;
+      }
       ul.innerHTML = `<li class="ph-device"><span class="muted-sm">Žádný telefon nenalezen. Zkontrolujte kabel, odemkněte telefon
         a v oznámení zvolte <strong>Přenos souborů</strong>. Pak klikněte na <em>Hledat znovu</em>.</span></li>`;
       return;
@@ -10588,7 +10762,7 @@
           <div><div class="ph-device-name">${escHtml(d.name)}</div><div class="ph-device-detail">${escHtml(d.detail || "")}</div></div>
         </div>
         ${d.locked
-          ? `<div class="ph-locked">Telefon je zamčený nebo se jen nabíjí — odemkněte ho, zvolte Přenos souborů a klikněte na Hledat znovu.</div>`
+          ? `<div class="ph-locked">${phoneUi.camera ? "Zařízení neukazuje žádné úložiště. U foťáku nastavte USB Connection → Mass Storage a klikněte na Hledat znovu." : `Telefon je zamčený nebo se jen nabíjí — odemkněte ho, zvolte Přenos souborů a klikněte na Hledat znovu.`}</div>`
           : `<div class="ph-storages">${(d.storages || []).map((s, j) =>
               `<button type="button" class="btn-primary btn-xs" data-dev="${i}" data-st="${j}">${icon("scan")}${escHtml(s.name)}</button>`).join("")}</div>`}
       </li>`).join("");
@@ -10647,7 +10821,7 @@
   function renderPhoneReady(st) {
     const s = st.summary || {};
     $("#ph-summary").innerHTML = `
-      <div><b>${(s.photos || 0).toLocaleString("cs-CZ")}</b><span>fotek</span></div>
+      <div><b>${(s.photos || 0).toLocaleString("cs-CZ")}</b><span>fotek${s.raw ? ` · z toho ${s.raw.toLocaleString("cs-CZ")} RAW` : ""}</span></div>
       <div><b>${(s.videos || 0).toLocaleString("cs-CZ")}</b><span>videí</span></div>
       <div><b>${fmtBytes(s.bytes)}</b><span>celkem · ${escHtml(st.device || "telefon")}</span></div>
       ${s.known ? `<div><b class="ph-known">${s.known.toLocaleString("cs-CZ")}</b><span id="ph-known-note">už dříve zkopírováno</span></div>` : ""}`;
@@ -10657,8 +10831,8 @@
       if (g.photos) parts.push(`${g.photos} ${pluralWord(g.photos, "fotka", "fotky", "fotek")}`);
       if (g.videos) parts.push(`${g.videos} ${pluralWord(g.videos, "video", "videa", "videí")}`);
       parts.push(fmtBytes(g.bytes));
-      return `<li><input type="checkbox" value="${escHtml(g.folder)}" checked aria-label="${escHtml(g.label)}" />
-        <span class="ph-f-name" title="${escHtml(g.label)}">${escHtml(g.label)}</span>
+      return `<li><input type="checkbox" value="${escHtml(g.folder)}"${g.preselect === false ? "" : " checked"} aria-label="${escHtml(g.label)}" />
+        <span class="ph-f-name" title="${escHtml(g.label)}">${escHtml(g.label)}${g.note ? ` <span class="muted-xs">${escHtml(g.note)}</span>` : ""}</span>
         ${g.known ? `<span class="ph-f-meta ph-known">✓ ${g.known} už zkopírováno</span>` : ""}
         <span class="ph-f-meta">${escHtml(parts.join(" · "))}</span></li>`;
     }).join("");
@@ -10668,6 +10842,10 @@
     const fmt = (n) => Number(n || 0).toLocaleString("cs-CZ");
     $("#ph-months").innerHTML = (s.months || []).map((m) => `<tr><th scope="row">${escHtml(m.month)}</th><td>${fmt(m.files)}</td>
       <td>${fmt(m.known)}</td><td>${fmt(m.files - m.known)}</td></tr>`).join("");
+    const noVideo = st.camera && s.files && !s.videos;
+    $("#ph-camera-note").classList.toggle("hidden", !noVideo);
+    $("#ph-camera-note").textContent = noVideo
+      ? "Na kartě nejsou žádná videa (prohledala se celá, i PRIVATE a MP_ROOT). Pokud tam být mají, nastavte ve foťáku USB Connection → Mass Storage nebo vložte kartu do čtečky." : "";
     const bad = st.incomplete || [];
     $("#ph-incomplete").classList.toggle("hidden", !bad.length);
     $("#ph-incomplete").innerHTML = bad.length ? `<strong>Telefon nevydal všechny soubory</strong>
@@ -10786,6 +10964,7 @@
 
   function renderPhoneStatus(st, prev) {
     const stage = st.stage;
+    if (stage !== "idle" && Boolean(st.camera) !== phoneUi.camera) phoneTexts(st.camera);
     if (stage === "idle") {
       phoneShow("device");
       return;
@@ -10826,7 +11005,7 @@
       return;
     }
     if (prev && !prev.safe_to_disconnect && st.safe_to_disconnect) {
-      showToast("Kopírování dokončeno — telefon můžete odpojit", "ok");
+      showToast(`Kopírování dokončeno — ${st.camera ? "kartu" : "telefon"} můžete odpojit`, "ok");
     }
     if (!st.safe_to_disconnect) {
       phoneShow("copy");
@@ -10837,7 +11016,7 @@
       $("#ph-fill").style.width = `${pct}%`;
       $("#ph-current").textContent = stage === "disk_scan"
         ? `${st.disk_root || ""} — zatím ${st.disk_files.toLocaleString("cs-CZ")} fotek a videí`
-        : stage === "reconnecting" ? "Připojte a odemkněte telefon (Přenos souborů). Import pak sám pokračuje."
+        : stage === "reconnecting" ? (st.camera ? "Připojte foťák. Import pak sám pokračuje." : "Připojte a odemkněte telefon (Přenos souborů). Import pak sám pokračuje.")
         : `${st.done.toLocaleString("cs-CZ")} / ${st.total.toLocaleString("cs-CZ")}${st.current ? " · " + st.current : ""}`;
       $("#ph-stat-copied").textContent = st.copied.toLocaleString("cs-CZ");
       $("#ph-stat-dup").textContent = (st.skipped_duplicates + st.skipped_known).toLocaleString("cs-CZ");
@@ -10854,10 +11033,11 @@
     phoneShow("done");
     const stage = st.stage;
     const ok = stage === "done" || st.running;
+    const what = st.camera ? "kartu" : "telefon";
     $("#ph-disconnect").classList.toggle("warn", !ok);
     $("#ph-done-title").textContent = stage === "done" || st.running
-      ? "Hotovo — telefon můžete odpojit"
-      : stage === "stopped" ? "Zastaveno — telefon můžete odpojit" : "Import se nedokončil — telefon můžete odpojit";
+      ? `Hotovo — ${what} můžete odpojit`
+      : stage === "stopped" ? `Zastaveno — ${what} můžete odpojit` : `Import se nedokončil — ${what} můžete odpojit`;
     const skipped = st.skipped_duplicates + st.skipped_known;
     const parts = [`Zkopírováno ${st.copied.toLocaleString("cs-CZ")} ${pluralWord(st.copied, "soubor", "soubory", "souborů")} do ${st.dest_root || "cílové složky"}.`];
     if (skipped) parts.push(`${skipped.toLocaleString("cs-CZ")} už na disku bylo — nekopírovalo se.`);
@@ -11003,7 +11183,7 @@
           $("#ph-dest-info").textContent = "";
         } else {
           const name = res.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || res.path;
-          startPhoneScan({ kind: "fs", path: res.path, device_name: name }, null);
+          startPhoneScan({ kind: "fs", path: res.path, device_name: name, camera_expected: phoneUi.camera }, null);
         }
       } catch (e) {
         showToast(`${e.message} — zadejte cestu ručně.`, "err");
@@ -11028,7 +11208,7 @@
         showToast(err.message, "err");
       }
     }));
-    $("#geo-from-phone").addEventListener("click", () => { $("#index-modal").classList.add("hidden"); openPhoneModal(); });
+    $("#geo-from-phone").addEventListener("click", () => { $("#index-modal").classList.add("hidden"); phoneTexts(false); openPhoneModal(); });
     $("#geo-why-body").addEventListener("click", async (e) => {
       const b = e.target.closest("button[data-media]");
       if (!b) return;
@@ -11042,6 +11222,13 @@
     $("#phone-close").addEventListener("click", closePhoneModal);
     $("#ph-cancel").addEventListener("click", closePhoneModal);
     $("#phone-modal").addEventListener("keydown", (e) => { if (e.key === "Escape") closePhoneModal(); });
+    $("#ph-mode").addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-mode]");
+      if (!b) return;
+      phoneTexts(b.dataset.mode === "camera");
+      $("#ph-notes").textContent = "";
+      renderPhoneDevices();
+    });
     $("#ph-refresh").addEventListener("click", (e) => withBusy(e.currentTarget, loadPhoneDevices));
     $("#ph-pick-folder").addEventListener("click", (e) => pickPhoneFolder(e.currentTarget, false));
     $("#ph-dest-pick").addEventListener("click", (e) => pickPhoneFolder(e.currentTarget, true));
@@ -11053,7 +11240,7 @@
       if (!d || !s) return;
       startPhoneScan({
         kind: d.kind, device_path: d.device_path || "", device_name: d.name,
-        storage: s.id, storage_name: s.name, path: d.kind === "fs" ? s.id : "",
+        storage: s.id, storage_name: s.name, path: d.kind === "fs" ? s.id : "", camera_expected: phoneUi.camera,
       }, b);
     });
     $("#ph-folders").addEventListener("change", updatePhoneStartText);
@@ -12161,7 +12348,7 @@
     const dlg = $("#help-dialog");
     $("#help-search").value = "";
     filterHelp();
-    const id = section || { map: "mapa", people: "lide", objects: "predmety", edit: "strih", collections: "telefon", duplicates: "kvalita" }[state.tab]
+    const id = section || { map: "mapa", people: "lide", objects: "predmety", edit: "strih", collections: "telefon", duplicates: "duplicity" }[state.tab]
       || (state.status && !state.status.stats.total_files ? "zacatek" : "hledani");
     $$("#help-body .help-sec").forEach((d) => { d.open = d.id === `help-${id}`; });
     if (!dlg.open) dlg.showModal();
@@ -12199,6 +12386,7 @@
 
   async function init() {
     bindEvents();
+    watchTopbar();
     bindHelpEvents();
     bindImproveEvents();
     bindMcpEvents();
