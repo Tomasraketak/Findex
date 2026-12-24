@@ -81,6 +81,7 @@ def env():
         job = pm.PhoneImportJob(db, ensure_source=ensure_source, start_index=start_index)
         yield {"tmp": tmp, "phone": phone, "disk": disk, "dest": disk / "Fotky" / "Z telefonu", "db": db, "job": job, "calls": calls}
         job.shutdown()
+        db.close()  # Windows otevřenou databázi nesmaže
 
 
 def test_import_skips_duplicates_and_keeps_phone_intact(env):
