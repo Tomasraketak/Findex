@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import argparse
 import sys
+import logging
 import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from findex.config import FindexConfig, resolve_archive_root
 from findex.db import FindexDB
@@ -408,6 +409,21 @@ def _replace_running_instance(host: str, port: int, url: str, force_restart: boo
     return "free" if not _port_busy(host, port) else "foreign"
 
 
+def _auto_connect_mcp(db: Any) -> None:
+    """MCP je ve výchozím stavu zapnuté: nalezené AI aplikace se připojí samy, každá jednou."""
+    from findex.mcp_setup import auto_connect
+
+    try:
+        done = [t for t in (db.get_meta("mcp_auto_connected", "") or "").split(",") if t]
+        now = auto_connect(done)
+        if now != done:
+            db.set_meta("mcp_auto_connected", ",".join(now))
+    except Exception:  # noqa: BLE001 — nesmí zdržet start serveru
+        logging.getLogger("findex.mcp").warning("Automatické připojení MCP selhalo", exc_info=True)
+    finally:
+        db.close()
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
     from findex.server import create_app
@@ -436,6 +452,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return 1
 
     app = create_app(cfg, mock_ai=bool(args.mock_ai))
+
+    if cfg.mcp_auto_connect and not args.mock_ai:
+        threading.Thread(target=_auto_connect_mcp, args=(app.state.db,), name="findex-mcp-connect", daemon=True).start()
 
     if args.open_browser:
         def _delayed_open() -> None:

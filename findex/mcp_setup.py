@@ -9,6 +9,7 @@ Připojení Findexu k AI agentům jedním klikem (``mcp_pripojit.bat`` / ``pytho
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 SERVER_NAME = "findex"
+
+logger = logging.getLogger(__name__)
 
 
 def server_command(python: Optional[str] = None) -> Tuple[str, List[str]]:
@@ -227,6 +230,27 @@ def run_setup(
         "results": results,
         "status": mcp_status(python),
     }
+
+
+def auto_connect(done: List[str], python: Optional[str] = None) -> List[str]:
+    """
+    Připojí Findex k nalezeným AI aplikacím, u kterých to ještě nezkoušel (``done``). Vrací doplněný seznam.
+    Každou aplikaci řeší jen jednou: když ji uživatel potom odpojí, Findex se zpátky nevnutí.
+    Existující záznam ``findex`` nechává být, i kdyby vedl jinam.
+    """
+    st = mcp_status(python)
+    seen = list(done)
+    for target in ("claude_code", "antigravity", "claude_desktop"):
+        info = st[target]
+        if target in seen or not (info.get("available") or info.get("dir_exists")):
+            continue
+        if not info["configured"]:
+            res = run_setup([target], python)["results"][0]
+            logger.info("MCP automaticky — %s: %s", res["label"], res["message"])
+            if res["status"] != "ok":
+                continue  # třeba rozbitý JSON: zkusit znovu při příštím startu
+        seen.append(target)
+    return seen
 
 
 def main(argv: Optional[List[str]] = None) -> int:

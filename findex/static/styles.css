@@ -5594,8 +5594,8 @@ kbd {
 }
 .ov-form { display: flex; flex-direction: column; gap: 8px; }
 @media (max-width: 1380px) {
-  #btn-open-mcp > span { display: none; }
-  #btn-open-mcp { width: 36px; padding: 0; }
+  #btn-open-mcp > span, #btn-open-tools > span { display: none; }
+  #btn-open-mcp, #btn-open-tools { width: 36px; padding: 0; }
 }
 
 
@@ -5815,6 +5815,13 @@ kbd {
 .af-warn { color: var(--color-accent-soft); margin: 6px 0 0; word-break: normal; }
 .af-bar { height: 6px; border-radius: 3px; background: var(--color-line-strong); overflow: hidden; margin-bottom: 6px; }
 .af-bar span { display: block; height: 100%; background: var(--color-accent); transition: width 0.3s ease; }
+
+/* YouTube a zvuk z videa */
+.tools-pane { display: flex; flex-direction: column; gap: 12px; }
+.tools-pane.hidden { display: none; }
+.tools-pane p { margin: 0; }
+.tools-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 12px; }
+#tools-kind { grid-template-columns: 1fr 1fr; }
 
 /* Import z telefonu: pokračování nedokončeného importu */
 .ph-resume {
