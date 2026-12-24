@@ -224,6 +224,12 @@ class PhoneScanRequest(BaseModel):
     storage: str = ""
     storage_name: str = ""
     path: str = ""
+    camera_expected: bool = False  # uživatel zvolil „Fotoaparát Sony“
+
+
+class LinkDuplicatesStart(BaseModel):
+    plan_id: str
+    confirm: bool = False
 
 
 class PhoneImportStart(BaseModel):
@@ -435,7 +441,7 @@ class CollectionItemsAdd(BaseModel):
 
 
 class CollectionMediaRemove(BaseModel):
-    media_ids: List[int] = Field(..., min_length=1, max_length=100000)
+    media_ids: List[int] = Field(..., min_length=1, max_length=1_000_000)
 
 
 class CollectionFolderRequest(BaseModel):
@@ -507,7 +513,7 @@ class FaceIdsRequest(BaseModel):
 
 
 class FileExportRequest(BaseModel):
-    media_ids: List[int] = Field(..., min_length=1, max_length=100000)
+    media_ids: List[int] = Field(..., min_length=1, max_length=1_000_000)
     dest_dir: str = ""
     mode: str = "folder"     # folder | zip
     layout: str = "flat"     # flat | folders (zachovat složky jako v archivu)
@@ -699,6 +705,9 @@ def create_app(
         search_engine.release_vram()
         return None
 
+    from findex.link_duplicates import LinkDuplicatesJob
+
+    link_job = LinkDuplicatesJob(cfg, db, on_finished=lambda: find_duplicates(db, cfg))
     interactive_gate = InteractiveGate()
     index_jobs = IndexJobManager(
         cfg,
@@ -708,7 +717,9 @@ def create_app(
         mock_ai=mock_ai,
         on_finished=_after_indexing,
         blocker=lambda: _gpu_for_index_or_objects(
-            custom_jobs.is_running, "Právě se hledají vaše předměty — počkejte chvíli nebo hledání zastavte."
+            custom_jobs.is_running or link_job.linking,
+            "Právě se slučují duplicity — počkejte na dokončení." if link_job.linking
+            else "Právě se hledají vaše předměty — počkejte chvíli nebo hledání zastavte.",
         ),
         interactive_gate=interactive_gate,
     )
@@ -915,6 +926,7 @@ def create_app(
         await run_in_threadpool(geo_jobs.shutdown)
         await run_in_threadpool(ocr_refresh.shutdown)
         # Při vypnutí serveru bezpečně dokončit dávku a uložit rozběhnutou indexaci
+        await run_in_threadpool(link_job.shutdown)
         await run_in_threadpool(phone_job.shutdown)
         await run_in_threadpool(render_job.shutdown)
         await run_in_threadpool(preview_job.shutdown)
@@ -964,6 +976,7 @@ def create_app(
     app.state.preview_job = preview_job
     app.state.render_job = render_job
     app.state.phone_job = phone_job
+    app.state.link_job = link_job
 
     def _ensure_no_job() -> None:
         if index_jobs.is_running:
@@ -1378,6 +1391,8 @@ def create_app(
         dest = payload.dest_root.strip()
         if not dest:
             raise HTTPException(status_code=400, detail="Vyberte cílovou složku.")
+        if link_job.linking:
+            raise HTTPException(status_code=409, detail="Právě se slučují duplicity — počkejte na dokončení.")
         st = _phone_call(phone_job.start, dest, layout=payload.layout, skip_duplicates=payload.skip_duplicates,
                          folders=payload.folders, index_after=payload.index_after)
         cfg.import_dest_root = dest
@@ -2764,16 +2779,19 @@ def create_app(
                 months=_ids(months),
                 best_of_series=best_of_series,
                 exclude_origins=_csv(exclude_origin),
+                detail="ids" if fmt == "ids" else "export",
             )
             _apply_smart(sq_page, smart)
             return sq_page
 
-        all_items: List[Dict[str, Any]] = []
-        page_size = 500
-        max_export = 50000
+        # Celý výsledek bez stropu (dřív 50 000 → u velkého archivu by se zbytek potichu nezkopíroval).
+        # Metadata se doplňují po stránkách, ať v paměti nezůstávají i karty výsledků.
+        rows: List[Dict[str, Any]] = []
+        found_ids: Dict[int, None] = {}
+        page_size = 1_000_000 if fmt == "ids" else 10_000
         offset = 0
-        while len(all_items) < max_export:
-            sq = _make_sq(offset, min(page_size, max_export - len(all_items)))
+        while True:
+            sq = _make_sq(offset, page_size)
             if similar_media_id is not None:
                 try:
                     page = search_engine.similar(similar_media_id, similar_t, sq)
@@ -2782,7 +2800,10 @@ def create_app(
             else:
                 page = search_engine.search(sq)
             chunk = page.get("items") or []
-            all_items.extend(chunk)
+            if fmt == "ids":
+                found_ids.update((int(it["id"]), None) for it in chunk)
+            else:
+                rows.extend(enrich_export_rows(db, cfg, chunk))
             total = int(page.get("total") or 0)
             offset += len(chunk)
             if not chunk or offset >= total:
@@ -2810,10 +2831,9 @@ def create_app(
 
         if fmt == "ids":  # jen čísla médií (pro kopírování souborů do složky / ZIP)
             return Response(
-                content=json.dumps({"ids": list(dict.fromkeys(int(it["id"]) for it in all_items))}),
+                content=json.dumps({"ids": list(found_ids)}),
                 media_type="application/json",
             )
-        rows = enrich_export_rows(db, cfg, all_items)
         payload, media_type_hdr, ext = format_search_export(rows, fmt=fmt, query_note=" · ".join(note_parts))
         stamp = _dt.datetime.now().strftime("%Y-%m-%d")
         return Response(
@@ -3327,7 +3347,7 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="findex-diagnostika-{stamp}.json"'},
         )
 
-    # --- Duplicity (přísně jen ke čtení — ŽÁDNÉ mazání!) ---
+    # --- Duplicity (hledání a přehled jen čtou) ---
 
     @app.get("/api/duplicates")
     def api_list_duplicates(
@@ -3349,6 +3369,38 @@ def create_app(
         from findex.hardlink_check import analyze_hardlink_savings
 
         return analyze_hardlink_savings(db, cfg)
+
+    # --- Sloučení duplicit pevnými odkazy (jediná akce, která na disku nahrazuje soubory; jen po potvrzení) ---
+
+    def _link_call(fn, *args):
+        from findex.link_duplicates import LinkError
+
+        _ensure_no_job()
+        if phone_job.busy:
+            raise HTTPException(status_code=409, detail="Právě běží import — počkejte na jeho dokončení.")
+        try:
+            return fn(*args)
+        except LinkError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/duplicates/link/status")
+    def api_link_status() -> Dict[str, Any]:
+        return link_job.status()
+
+    @app.post("/api/duplicates/link/analyze")
+    def api_link_analyze() -> Dict[str, Any]:
+        """Najde na disku kopie, které jdou sloučit. Jen čte."""
+        return _link_call(link_job.analyze)
+
+    @app.post("/api/duplicates/link/start")
+    def api_link_start(payload: LinkDuplicatesStart) -> Dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=400, detail="Sloučení je potřeba potvrdit.")
+        return _link_call(link_job.link, payload.plan_id)
+
+    @app.post("/api/duplicates/link/stop")
+    def api_link_stop() -> Dict[str, Any]:
+        return link_job.stop()
 
     # --- Série a téměř stejné fotky (nejlepší snímek) ---
 

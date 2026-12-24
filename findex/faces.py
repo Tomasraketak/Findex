@@ -325,48 +325,65 @@ def _weighted_cosine_dbscan(
     min_samples: int = 2,
     chunk_size: int = 2048,
 ) -> np.ndarray:
-    """Vážený kosinový DBSCAN s blokovým výpočtem sousedů."""
+    """
+    Vážený kosinový DBSCAN. Sousedé se počítají po blocích a neukládají se: seznam sousedů roste s druhou
+    mocninou (člověk na 30 tisících snímků = přes 3 GB RAM), tady stačí pár bloků ``chunk × n``.
+    """
     n = vecs.shape[0]
     if n == 0:
         return np.empty(0, dtype=np.int32)
 
-    sim_threshold = 1.0 - float(eps)
-    neighbors: List[np.ndarray] = [np.empty(0, dtype=np.int32)] * n
+    thr = 1.0 - float(eps)
+    w = np.asarray(weights, dtype=np.float32)
+    # 1) Jádra: body s dost velkým okolím (včetně sebe)
+    core = np.zeros(n, dtype=bool)
     for start in range(0, n, chunk_size):
-        end = min(start + chunk_size, n)
-        sim_block = vecs[start:end] @ vecs.T  # (chunk, n)
-        for offset in range(end - start):
-            row_idx = start + offset
-            nbrs = np.nonzero(sim_block[offset] >= sim_threshold)[0].astype(np.int32)
-            neighbors[row_idx] = nbrs
+        rows = np.arange(start, min(start + chunk_size, n))
+        found = np.zeros(rows.size, dtype=np.float32)
+        for c in range(0, n, 4 * chunk_size):
+            near = (vecs[rows] @ vecs[c : c + 4 * chunk_size].T) >= thr
+            found += near @ w[c : c + 4 * chunk_size]
+            enough = found >= min_samples  # dál už hledat jen sousedy těch, kterým chybí
+            core[rows[enough]] = True
+            rows, found = rows[~enough], found[~enough]
+            if not rows.size:
+                break
 
+    # 2) Shluky = souvislé skupiny jader; každé jádro se porovná jen s těmi, která ještě nikam nepatří
     labels = np.full(n, -1, dtype=np.int32)
-    visited = np.zeros(n, dtype=bool)
+    left = np.flatnonzero(core)
+    left_vecs = vecs[left]
     cluster_id = 0
-
-    for i in range(n):
-        if visited[i]:
-            continue
-        visited[i] = True
-        nbrs = neighbors[i]
-        if int(weights[nbrs].sum()) < min_samples:
-            continue
-        labels[i] = cluster_id
-        queue: deque[int] = deque(int(x) for x in nbrs if int(x) != i)
-        while queue:
-            j = queue.popleft()
-            if not visited[j]:
-                visited[j] = True
-                j_nbrs = neighbors[j]
-                if int(weights[j_nbrs].sum()) >= min_samples:
-                    for nxt in j_nbrs:
-                        nxt_i = int(nxt)
-                        if not visited[nxt_i] or labels[nxt_i] == -1:
-                            queue.append(nxt_i)
-            if labels[j] == -1:
-                labels[j] = cluster_id
+    while left.size:
+        labels[left[0]] = cluster_id
+        frontier = left_vecs[:1]
+        left, left_vecs = left[1:], left_vecs[1:]
+        while frontier.shape[0] and left.size:
+            hit = np.zeros(left.size, dtype=bool)
+            for start in range(0, frontier.shape[0], chunk_size):
+                rest = np.flatnonzero(~hit)
+                if not rest.size:
+                    break
+                pool = left_vecs if rest.size == left.size else left_vecs[rest]
+                hit[rest[((frontier[start : start + chunk_size] @ pool.T) >= thr).any(axis=0)]] = True
+            if not hit.any():
+                break
+            labels[left[hit]] = cluster_id
+            frontier = left_vecs[hit]
+            left, left_vecs = left[~hit], left_vecs[~hit]
         cluster_id += 1
 
+    # 3) Okrajové body: patří k prvnímu shluku, jehož jádro mají v okolí
+    core_idx = np.flatnonzero(core)
+    border = np.flatnonzero(~core)
+    if core_idx.size and border.size:
+        order = core_idx[np.argsort(labels[core_idx], kind="stable")]
+        core_vecs, core_labels = vecs[order], labels[order]
+        for start in range(0, border.size, chunk_size):
+            sub = border[start : start + chunk_size]
+            near = (vecs[sub] @ core_vecs.T) >= thr
+            has = near.any(axis=1)
+            labels[sub[has]] = core_labels[near.argmax(axis=1)[has]]
     return labels
 
 
@@ -394,9 +411,12 @@ def _chunked_cosine_dbscan(
 
     # Rychlá redukce téměř identických obličejů (typicky po sobě jdoucí 1FPS snímky videa)
     merge_sim = max(0.88, 1.0 - float(eps) * 0.25)
-    rep_sums: List[np.ndarray] = []
-    rep_vecs: List[np.ndarray] = []
-    rep_counts: List[int] = []
+    d = vecs.shape[1]
+    cap = 4096
+    rep_vecs = np.empty((cap, d), dtype=np.float32)
+    rep_sums = np.empty((cap, d), dtype=np.float32)
+    rep_counts = np.zeros(cap, dtype=np.int64)
+    n_rep = 0
     assign = np.empty(n, dtype=np.int32)
 
     # Dávková kontrola proti dosavadním zástupcům po blocích 1024 obličejů
@@ -404,49 +424,47 @@ def _chunked_cosine_dbscan(
     for start in range(0, n, block):
         end = min(start + block, n)
         sub = vecs[start:end]
-        if rep_vecs:
-            rep_mat = np.vstack(rep_vecs)
-            sims = sub @ rep_mat.T
+        if n_rep + block > cap:
+            cap = max(cap * 2, n_rep + block)
+            rep_vecs = np.concatenate([rep_vecs[:n_rep], np.empty((cap - n_rep, d), dtype=np.float32)])
+            rep_sums = np.concatenate([rep_sums[:n_rep], np.empty((cap - n_rep, d), dtype=np.float32)])
+            rep_counts = np.concatenate([rep_counts[:n_rep], np.zeros(cap - n_rep, dtype=np.int64)])
+        if n_rep:
+            sims = sub @ rep_vecs[:n_rep].T
             best_idx = np.argmax(sims, axis=1)
             best_sim = sims[np.arange(end - start), best_idx]
         else:
-            best_idx = np.zeros(end - start, dtype=np.int32)
+            best_idx = np.zeros(end - start, dtype=np.int64)
             best_sim = np.full(end - start, -1.0, dtype=np.float32)
 
-        new_start_idx = len(rep_vecs)
+        first_new = n_rep
         for off in range(end - start):
             v = sub[off]
-            if float(best_sim[off]) >= merge_sim:
-                r_i = int(best_idx[off])
-                rep_sums[r_i] = rep_sums[r_i] + v
-                rep_counts[r_i] += 1
-                assign[start + off] = r_i
-                continue
-            # Zkontrolovat i nově přidané zástupce v rámci tohoto bloku
-            matched = -1
-            if len(rep_vecs) > new_start_idx:
-                tail_mat = np.vstack(rep_vecs[new_start_idx:])
-                t_sims = tail_mat @ v
+            r_i = int(best_idx[off]) if float(best_sim[off]) >= merge_sim else -1
+            if r_i < 0 and n_rep > first_new:
+                # Zkontrolovat i nově přidané zástupce v rámci tohoto bloku
+                t_sims = rep_vecs[first_new:n_rep] @ v
                 bi = int(np.argmax(t_sims))
                 if float(t_sims[bi]) >= merge_sim:
-                    matched = new_start_idx + bi
-            if matched >= 0:
-                rep_sums[matched] = rep_sums[matched] + v
-                rep_counts[matched] += 1
-                assign[start + off] = matched
+                    r_i = first_new + bi
+            if r_i >= 0:
+                rep_sums[r_i] += v
+                rep_counts[r_i] += 1
             else:
-                r_i = len(rep_vecs)
-                rep_sums.append(v.copy())
-                rep_vecs.append(v.copy())
-                rep_counts.append(1)
-                assign[start + off] = r_i
-        # Obnovit normalizované centroidy zástupců po bloku
-        for r_i in range(len(rep_vecs)):
-            if rep_counts[r_i] > 1:
-                rep_vecs[r_i] = l2_normalize(rep_sums[r_i]).astype(np.float32)
+                r_i = n_rep
+                rep_sums[r_i] = v
+                rep_vecs[r_i] = v
+                rep_counts[r_i] = 1
+                n_rep += 1
+            assign[start + off] = r_i
+        # Obnovit normalizované centroidy zástupců, které se v bloku změnily
+        touched = np.unique(assign[start:end])
+        touched = touched[rep_counts[touched] > 1]
+        if touched.size:
+            rep_vecs[touched] = l2_normalize(rep_sums[touched]).astype(np.float32)
 
-    rep_mat_final = np.vstack(rep_vecs).astype(np.float32)
-    weights = np.asarray(rep_counts, dtype=np.int32)
+    rep_mat_final = rep_vecs[:n_rep]
+    weights = rep_counts[:n_rep].astype(np.int32)
     rep_labels = _weighted_cosine_dbscan(
         rep_mat_final, weights, eps=eps, min_samples=min_samples, chunk_size=chunk_size
     )

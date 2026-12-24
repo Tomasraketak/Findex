@@ -40,6 +40,11 @@ VIDEO_EXTENSIONS: Set[str] = {
 
 SUPPORTED_EXTENSIONS: Set[str] = PHOTO_EXTENSIONS | VIDEO_EXTENSIONS
 
+# RAW z fotoaparátů: Findex je neindexuje, ale kopíruje je z karty a slučuje jejich duplicity
+RAW_EXTENSIONS: Set[str] = {
+    ".arw", ".srf", ".sr2", ".dng", ".cr2", ".cr3", ".nef", ".nrw", ".raf", ".orf", ".rw2", ".pef", ".srw",
+}
+
 
 @dataclass
 class FindexConfig:
@@ -557,6 +562,23 @@ def resolve_source_root(source: Dict[str, Any]) -> ArchiveStatus:
 
 def clear_resolve_cache() -> None:
     _RESOLVE_CACHE.clear()
+    _REAL_ROOTS.clear()
+
+
+_REAL_ROOTS: Dict[str, Tuple[float, Path]] = {}
+
+
+def _real_root(path: str) -> Path:
+    """Skutečná cesta kořene zdroje. Krátce kešováno: hromadné úlohy se ptají pro každý ze stovek tisíc souborů."""
+    now = time.monotonic()
+    hit = _REAL_ROOTS.get(path)
+    if hit is not None and now - hit[0] < _RESOLVE_TTL_SEC:
+        return hit[1]
+    real = Path(path).resolve()
+    if len(_REAL_ROOTS) > 64:
+        _REAL_ROOTS.clear()
+    _REAL_ROOTS[path] = (now, real)
+    return real
 
 
 def source_statuses(config: FindexConfig) -> List[Tuple[Dict[str, Any], ArchiveStatus]]:
@@ -606,7 +628,7 @@ def resolve_media_abs_path(config: FindexConfig, rel_path: str, source_id: Optio
     status = resolve_source_root(src)
     if not status.connected or not status.resolved_path:
         return None
-    root = Path(status.resolved_path).resolve()
+    root = _real_root(status.resolved_path)
     clean_rel = rel_path.replace("\\", "/").lstrip("/")
     candidate = (root / clean_rel).resolve()
     try:

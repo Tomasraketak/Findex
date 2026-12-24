@@ -93,6 +93,7 @@ class SearchQuery:
     months: List[int] = field(default_factory=list)  # jen tyto měsíce (léto = 6, 7, 8) v libovolném roce
     best_of_series: bool = False           # ze série podobných fotek jen nejlepší snímek
     exclude_origins: List[str] = field(default_factory=list)  # skryté původy (screenshot, chat…), viz origin.py
+    detail: str = "full"                   # "full" (karty) | "export" (bez osob a předmětů) | "ids" (jen čísla médií)
 
 
 # Kolik přidat před a za nalezený úsek (1FPS vzorky → skutečný záběr je o kousek delší)
@@ -929,7 +930,7 @@ class SearchEngine:
         scores = cached[0]
         return sorted(scores, key=lambda m: -scores[m])
 
-    def map_points(self, sq: SearchQuery, max_points: int = 100000) -> Dict[str, Any]:
+    def map_points(self, sq: SearchQuery, max_points: int = 1_000_000) -> Dict[str, Any]:
         """Fotky a videa s GPS pro mapu — se stejnými filtry jako galerie (rychlá přímá cesta bez filtrů)."""
         conn = self.db._get_conn()
         points: List[List[Any]] = []
@@ -1678,7 +1679,7 @@ class SearchEngine:
         # Časové výskyty ve videích načítáme JEN pro videa na aktuální stránce (typicky 0–15 místo stovek!)
         video_hits = (
             self._collect_filter_video_hits(conn, video_page_ids, sq, clean_objects, clean_pids, clean_coids)
-            if video_page_ids
+            if video_page_ids and sq.detail != "ids"
             else defaultdict(list)
         )
         return self._hydrate_page_items(
@@ -1716,13 +1717,18 @@ class SearchEngine:
         quality: Dict[int, Dict[str, Any]],
     ) -> Dict[str, Any]:
         page_ids = sorted({e[0] for e in page})
+        if sq.detail == "ids":
+            return {
+                "total": total_count, "limit": sq.limit, "offset": sq.offset, "mode": mode, "query": query_text,
+                "visual_active": visual_active, "view": view, "items": [{"id": e[0]} for e in page],
+            }
 
         page_objects: Dict[int, List[str]] = defaultdict(list)
         page_persons: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
         if view != "shots":
             quality = media_quality_map(conn, page_ids)
         shot_secs = seconds_map(conn, sorted({e[0] for e in page if e[1] is not None})) if view == "shots" else {}
-        if page_ids:
+        if page_ids and sq.detail == "full":
             for start in range(0, len(page_ids), 500):
                 sub_ids = page_ids[start : start + 500]
                 ph = ",".join("?" for _ in sub_ids)

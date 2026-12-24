@@ -1,10 +1,10 @@
 # 🔍 Findex — Lokální offline AI vyhledávač fotek a videí
 
-**Findex** je 100 % lokální a offline Python aplikace pro indexaci a okamžité vyhledávání velkých archivů fotek (~30 000+) a videí (~1 000+) uložených na externím USB plotnovém HDD.
+**Findex** je 100 % lokální a offline Python aplikace pro indexaci a okamžité vyhledávání velkých archivů fotek a videí (vyzkoušeno se 150 000 položkami) uložených na externím USB plotnovém HDD.
 
 Veškerá indexovaná data (SQLite + FTS5 databáze, normalizované `float16` embeddingy, offline WebP náhledy a výřezy obličejů) jsou uložena na **interním SSD**, takže plné vyhledávání, filtrování podle osob a předmětů i prohlížení duplicit funguje **okamžitě i při odpojeném externím disku**.
 
-> **🔒 Přísně READ-ONLY vůči externímu HDD:** Findex nikdy nic na externím disku nemaže, nepřesouvá ani neupravuje. Jediná mazací akce je volitelné odstranění **nových kopií** z importu z telefonu, které jsou obsahem shodné s už existujícím souborem (jen na výslovné potvrzení, do Koše, viz Import z telefonu).
+> **🔒 Originály Findex jen čte.** Na disku něco změní jen dvě akce, které sami potvrdíte: [sloučení duplicit](#-sloučení-duplicit-jeden-soubor-ve-všech-složkách) (stejné kopie začnou sdílet jedna data, ve složkách zůstanou všechny) a smazání **nových kopií** po importu, které jsou obsahem shodné s už existujícím souborem (do Koše).
 
 ---
 
@@ -87,7 +87,7 @@ Jiná chyba → **Export diagnostiky** v okně složek.
     videi nečeká. Disk přitom nikdy nečte dva soubory naráz.
   - Náhledy, ostrost a OCR klíčových snímků běží v poolu CPU vláken mimo GPU vlákno; modely i výsledky
     jsou stejné jako dřív.
-  - Hledání: vektory se po startu načtou do RAM jako float32 matice (max. 20 % RAM na úložiště,
+  - Hledání: vektory se po startu načtou do RAM jako float32 matice (max. 10 % RAM a 3 GB na úložiště,
     nastavitelné `FINDEX_VECTOR_RAM_MB`). Podobnost se počítá jedním násobením přes všechna jádra —
     ~16× rychleji než čtení ze SSD a se stejnými výsledky. SQLite má větší cache a memory-mapping.
   - Náhled střihu: NVENC na RTX, jinak paralelní kódování úseků na více jádrech.
@@ -107,8 +107,8 @@ Jiná chyba → **Export diagnostiky** v okně složek.
 6. **Popisy fotek a videí (česky):** `Qwen/Qwen3-VL-2B-Instruct` popíše, co je na fotce, co se děje v jednotlivých scénách videa, a napíše celkové shrnutí videa. Popisy jdou vyhledávat.
 7. **Přepis mluveného slova:** `openai/whisper-large-v3-turbo` s časy jednotlivých vět (filtr halucinací na tichu a hudbě). Hledání v řeči skočí přímo na správné místo videa.
 8. **Vlastní předměty:** SigLIP 2 + `facebook/dinov2-base` (rozezná konkrétní kus, ne jen druh věci) a klasifikátor, který se učí z každého Ano/Ne.
-9. **Read-only detekce duplicitních fotek:** Identická velikost + klíčová EXIF metadata (`DateTimeOriginal`, rozlišení, fotoaparát) + volitelný částečný BLAKE2b hash (první + poslední 64 KB) s jasným rozlišením *„100% binární kopie (velikost + metadata + hash)“* vs. *„Shoda velikosti a metadat“* a exportem do `.csv` / `.txt`.
-   **Úspora pevnými odkazy (jen kontrola):** v záložce Duplicity tlačítko *Zkontrolovat úsporu* (nebo `findex hardlink-check`) zjistí formát disku (NTFS / APFS / ext4 pevné odkazy umí, FAT32 / exFAT ne), které kopie už jsou propojené pevným odkazem (sdílí data, místo navíc nezabírají) a kolik místa by se uvolnilo, kdyby každá 100% kopie na stejném disku byla jeden soubor viditelný ve více složkách. Čte jen metadata souborů — nic nepropojuje ani nemění.
+9. **Detekce duplicitních fotek a videí (jen čte):** Identická velikost + klíčová EXIF metadata (`DateTimeOriginal`, rozlišení, fotoaparát) + volitelný částečný BLAKE2b hash (první + poslední 64 KB) s jasným rozlišením *„100% binární kopie (velikost + metadata + hash)“* vs. *„Shoda velikosti a metadat“* a exportem do `.csv` / `.txt`.
+   **Úspora pevnými odkazy (jen kontrola):** v záložce Duplicity tlačítko *Zkontrolovat úsporu* (nebo `findex hardlink-check`) zjistí formát disku (NTFS / APFS / ext4 pevné odkazy umí, FAT32 / exFAT ne), které kopie už jsou propojené pevným odkazem (sdílí data, místo navíc nezabírají) a kolik místa by se uvolnilo, kdyby každá 100% kopie na stejném disku byla jeden soubor viditelný ve více složkách. Čte jen metadata souborů — nic nepropojuje ani nemění. Samotné sloučení viz [Sloučení duplicit](#-sloučení-duplicit-jeden-soubor-ve-všech-složkách).
 
 ---
 
@@ -172,9 +172,60 @@ findex check-env
   `daidalos zážeh` najde fotky z `rakety/daidalos/motor/zážeh 1/` (bez diakritiky i v jiném pádu, třeba „motoru“).
   Složky se předávají i AI popisům jako nápověda. V detailu fotky je cesta klikací — kliknutím na složku zobrazíte vše v ní.
 
+## 🔗 Sloučení duplicit: jeden soubor ve všech složkách
+
+Stejná fotka ve třech složkách zabírá místo třikrát. Po sloučení je na disku fyzicky **jen jednou** a ze všech tří
+složek se otevře jako dřív. Windows to umí samy (pevné odkazy, hard links).
+
+1. Záložka **Duplicity → Najít, co jde sloučit**. Findex projde fotky, videa i RAW ve svých složkách. Zatím jen čte.
+2. Ukáže, kolik souborů jde sloučit a kolik místa se uvolní. Teprve po potvrzení začne slučovat.
+3. Před každým sloučením porovná **celý obsah** obou souborů. Když se liší byť jen v jednom bajtu nebo se soubor
+   mezitím změnil, nechá ho být. Nejdřív vytvoří nový odkaz a teprve jím kopii nahradí;
+   na ponechaná data se přitom vůbec nezapisuje.
+4. Nakonec projde všechny dotčené cesty a napíše, jestli některý soubor nechybí. Seznam všeho, co se sloučilo, je v `<datová složka>/protokoly/propojeni-….csv`.
+
+**Když se disk během slučování odpojí** nebo vypadne proud, nic se neztratí: ponechaná data se před nahrazením kopie
+vynuceně zapíšou až na disk a rozdělaný soubor je poznamenaný na SSD. Findex hned přestane. Disk připojte (klidně pod
+jiným písmenem) a klikněte znovu na **Najít, co jde sloučit**: nejdřív se zkontroluje přerušená práce a případně
+chybějící soubor se vrátí na místo. Schválně ale disk neodpojujte, samotný disk to může poškodit.
+
+**Co je dobré vědět**
+- Sloučené soubory jsou **jeden soubor na více místech**. Když ho některý program přepíše na místě, změní se ve všech
+  složkách. Kdo chce upravenou verzi vedle původní, ať ji uloží pod jiným názvem.
+- Smazání v jedné složce ostatní nechá. Místo se uvolní, až když smažete poslední.
+- Datum změny a práva mají společné; zůstanou ty z nejstarší kopie.
+- Funguje jen v rámci **jednoho disku (oddílu) s NTFS**. exFAT a FAT32, které mívají externí disky a karty z výroby,
+  pevné odkazy neumí a Findex to napíše.
+- Při kopírování na jiný disk se z odkazů stanou zase samostatné soubory. Sloučení **není záloha**.
+
+---
+
+## 📷 Import z fotoaparátu Sony (A6300 a podobné)
+
+Tlačítko **Import** v horní liště → **Fotoaparát Sony**.
+
+1. Vložte kartu do čtečky. Nebo připojte foťák kabelem a v jeho menu nastavte **USB Connection → Mass Storage**.
+2. Vyberte kartu. Findex ji projde celou a ukáže, co kde je:
+
+   | Složka na kartě | Co v ní je |
+   |---|---|
+   | `DCIM/100MSDCF` | fotky JPG a RAW (ARW) |
+   | `PRIVATE/M4ROOT/CLIP` | videa XAVC S (4K / Full HD, `C0001.MP4`) |
+   | `PRIVATE/AVCHD/BDMV/STREAM` | videa AVCHD (`00000.MTS`) |
+   | `MP_ROOT` | videa MP4 |
+
+   Miniatury (`THMBNL`), zmenšené kopie videí (`SUB`) a soubory databáze foťáku vynechá.
+3. Vyberte, kam kopírovat, a potvrďte. Z karty se jen čte, nic se na ní nemaže.
+
+Co už na cílovém disku je, se přeskočí stejně jako u telefonu. Foťák po čase čísluje znovu od začátku; soubor se
+stejným názvem a jiným obsahem se uloží vedle, nic se nepřepíše. **RAW soubory se zkopírují, ale Findex je zatím
+nezobrazuje ani v nich nehledá.**
+
+---
+
 ## 📱 Import z telefonu (kabelem)
 
-Tlačítko **Z telefonu** v horní liště (nebo *Importovat z telefonu…* v okně se složkami a disky).
+Tlačítko **Import** v horní liště → **Telefon** (nebo *Importovat z telefonu nebo foťáku…* v okně se složkami a disky).
 
 1. Připojte telefon kabelem a odemkněte ho. **Android:** v oznámení „Nabíjení přes USB“ zvolte **Přenos souborů**.
    **iPhone:** potvrďte **Důvěřovat**.
@@ -512,7 +563,7 @@ Při přerušení (`Ctrl+C`) se bezpečně uloží rozpracovaná dávka a pří�
 ### 3. Další CLI příkazy
 ```bash
 findex cluster-faces                     # Shlukování obličejů do osob (zachovává pojmenované)
-findex find-duplicates                   # Read-only detekce duplicitních fotek
+findex find-duplicates                   # Detekce duplicitních fotek a videí (jen čte)
 findex hardlink-check                    # Kolik by ušetřily pevné odkazy (jen kontrola)
 findex serve                             # Spuštění webového UI na http://127.0.0.1:8765
 findex export-txt -o archiv.txt          # Export čitelného textového rejstříku archivu
@@ -579,8 +630,9 @@ Findex/
 │   ├── metadata.py          # EXIF (Pillow + pillow-heif), ffprobe/PyAV, GPS -> město/stát, RapidOCR, hash
 │   ├── vision.py            # SigLIP 2 (BF16/FP16), YOLO11m, VRAM rozpočet, 1FPS FFmpeg/PyAV dekodér
 │   ├── faces.py             # InsightFace (buffalo_l, onnxruntime-gpu) + chunked kosinový DBSCAN
-│   ├── duplicates.py        # Read-only detekce duplicitních fotek + export CSV/TXT
+│   ├── duplicates.py        # Detekce duplicitních fotek a videí (jen čte) + export CSV/TXT
 │   ├── hardlink_check.py    # Kontrola úspory pevnými odkazy (formát disku, už propojené kopie)
+│   ├── link_duplicates.py   # Sloučení duplicit pevnými odkazy (jediný soubor, viditelný ve všech složkách)
 │   ├── diagnostics.py       # Log chyb, měření požadavků a export diagnostiky
 │   ├── indexer.py           # HDD-friendly producer-consumer indexer s tqdm progress barem
 │   ├── object_learning.py   # Učení vlastních předmětů: augmentace, klasifikátor, křížová validace, prahy

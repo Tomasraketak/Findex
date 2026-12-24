@@ -81,6 +81,7 @@ def env():
         job = pm.PhoneImportJob(db, ensure_source=ensure_source, start_index=start_index)
         yield {"tmp": tmp, "phone": phone, "disk": disk, "dest": disk / "Fotky" / "Z telefonu", "db": db, "job": job, "calls": calls}
         job.shutdown()
+        db.close()  # Windows otevřenou databázi nesmaže
 
 
 def test_import_skips_duplicates_and_keeps_phone_intact(env):
@@ -402,6 +403,20 @@ def test_resume_after_crash_and_disconnect(env):
         assert _wait(job2)["resume"] is None
     finally:
         job2.shutdown()
+
+
+def test_helper_death_is_remembered():
+    """Pomocník zavře výstup dřív, než skončí: ani další příkaz nesmí čekat na odpověď, která už nepřijde."""
+    code = ("import os, sys, time\n"
+            "print('{\"ready\": true}', flush=True)\n"
+            "sys.stdin.readline(); os.close(1); time.sleep(0.4)\n")
+    helper = pm.PsHelper(cmd=[sys.executable, "-u", "-c", code], start_timeout=20)
+    t0 = time.monotonic()
+    for _ in range(2):
+        with pytest.raises(pm.PhoneImportError):
+            helper.request({"cmd": "copy"}, timeout=20)
+        assert helper.proc.poll() is not None
+    assert time.monotonic() - t0 < 10
 
 
 def test_mtp_reconnects_reports_incomplete_folders_and_skips_known_reads(env, monkeypatch):

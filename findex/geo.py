@@ -1092,7 +1092,8 @@ def find_copy_locations(
 
     def unit(rows: Sequence[Dict[str, Any]]) -> np.ndarray:
         v = np.asarray(get_vectors([int(r["embedding_idx"]) for r in rows]), dtype=np.float32)
-        return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
+        v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)  # na místě: matice má stovky MB
+        return v
 
     hashes: Dict[str, Tuple[Optional[int], Optional[float]]] = {}
 

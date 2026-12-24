@@ -1074,6 +1074,11 @@ input[type="checkbox"] {
   color: var(--color-accent-soft);
 }
 
+.cards-more:not(.hidden) {
+  display: block;
+  margin: 16px auto;
+}
+
 .load-more-wrap {
   display: flex;
   justify-content: center;
@@ -3848,10 +3853,17 @@ kbd {
   .main-nav { gap: 0; }
   .map-offline { top: 12px; bottom: auto; width: calc(100% - 84px); left: auto; right: 12px; transform: none; }
 }
-@media (max-width: 1640px) {
+@media (max-width: 1020px) {
   .nav-tab:not(.active) > span:not(.nav-badge) { display: none; }
   .nav-tab { padding: 0 10px; }
 }
+
+/* Kolik se toho vedle tlačítek vejde, měří fitTopbar() v app.js: popisky a počty nechá jen u otevřené záložky */
+.topbar[data-fit] .nav-tab:not(.active) > span:not(.nav-badge) { display: none; }
+.topbar[data-fit] .nav-tab { padding: 0 10px; }
+.topbar[data-fit="2"] .nav-tab:not(.active) .nav-badge,
+.topbar[data-fit="3"] .nav-tab:not(.active) .nav-badge { display: none; }
+.topbar[data-fit="3"] .brand-stats { display: none; }
 
 /* Leaflet má vlastní .leaflet-marker-icon { display:block } — zvýšit specifičnost */
 .leaflet-marker-icon.fx-cluster { display: flex; }
@@ -5132,6 +5144,7 @@ kbd {
 .ph-disconnect.warn { border-color: rgba(245, 165, 28, 0.45); background: var(--accent-tint); }
 .ph-disconnect.warn strong, .ph-disconnect.warn > .icon { color: var(--color-accent-soft); }
 .ph-errors { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--color-danger); max-height: 120px; overflow: auto; }
+#ph-mode { grid-template-columns: repeat(2, 1fr); }
 .ph-dups { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--color-line); padding-top: 12px; }
 .ph-dups h4 { margin: 0; font-size: 14px; color: var(--color-text); }
 .ph-dups .btn-danger { align-self: flex-start; }
@@ -5693,6 +5706,11 @@ kbd {
 .hl-badge.hl-linkable, .hl-badge.hl-partly_linked { background: rgba(52, 211, 153, 0.16); color: #6ee7b7; }
 .hl-badge.hl-already_linked { background: rgba(99, 102, 241, 0.2); color: #c7d2fe; }
 .hl-badge.hl-unsupported_fs, .hl-badge.hl-changed { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
+.hl-progress { margin-top: 12px; }
+.hl-progress.hidden { display: none; }
+.hl-result .btn-primary { align-self: flex-start; }
+.hl-examples { margin: 8px 0 0; padding-left: 18px; max-height: 260px; overflow: auto; display: grid; gap: 8px; font-size: 12.5px; overflow-wrap: anywhere; }
+#dup-linked-note:empty { display: none; }
 .hl-linked { font-size: 11px; color: #c7d2fe; white-space: nowrap; }
 
 /* Chybová hláška s exportem diagnostiky a ukládání na pozadí */

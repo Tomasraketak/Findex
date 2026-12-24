@@ -1,5 +1,6 @@
 """
-Modul pro detekci duplicitních fotek na externím disku (PŘÍSNĚ READ-ONLY, ŽÁDNÉ MAZÁNÍ).
+Modul pro detekci duplicitních fotek a videí na externím disku (PŘÍSNĚ READ-ONLY, ŽÁDNÉ MAZÁNÍ).
+Slučování duplicit pevnými odkazy je zvlášť v ``link_duplicates.py`` a spouští ho jen uživatel.
 
 Kritéria detekce:
 1. Primární shoda: identická velikost souboru v bajtech + shodná klíčová metadata
@@ -10,6 +11,8 @@ Kritéria detekce:
    - ``exact_binary``: „100% binární kopie (velikost + metadata + hash)“
    - ``metadata_size``: „Shoda velikosti a metadat“
 
+Kopie propojené pevným odkazem (stejné číslo souboru) místo navíc nezabírají, do ``wasted_bytes`` se nepočítají.
+
 Výsledky se ukládají do SQLite pro okamžité offline prohlížení i export do CSV/TXT.
 """
 
@@ -17,7 +20,9 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from findex.config import FindexConfig, resolve_media_abs_path
@@ -40,13 +45,19 @@ def _metadata_key(row: Dict[str, Any]) -> Tuple[Any, ...]:
     return (size, "noexif", w, h)
 
 
+def _wasted(group: Dict[str, Any]) -> int:
+    """Kolik místa zabírají kopie navíc: propojené pevným odkazem mají jen jedna data."""
+    distinct = {it.get("file_key") or f"#{it['id']}" for it in group["items"]}
+    return int(group["file_size"]) * (len(distinct) - 1)
+
+
 def find_duplicates(
     db: FindexDB,
     config: FindexConfig,
     verify_hash: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
-    Vyhledá skupiny duplicitních fotek z lokální databáze (případně dopočítá částečný
+    Vyhledá skupiny duplicitních fotek a videí z lokální databáze (případně dopočítá částečný
     BLAKE2b hash jen pro čtení, pokud je HDD připojen a hash chybí) a uloží je do SQLite.
     Nikdy nic nemaže, nepřesouvá ani nemění na disku.
     """
@@ -54,20 +65,19 @@ def find_duplicates(
     chunk_kb = int(config.duplicate_partial_hash_kb or 64)
 
     conn = db._get_conn()
-    # Načíst jen fotky, jejichž velikost se vyskytuje alespoň 2×
+    # Načíst jen soubory, jejichž velikost se vyskytuje alespoň 2×
     rows = conn.execute(
         """
         SELECT
             id, source_id, rel_path, folder, filename, file_size, width, height,
-            taken_at, taken_at_source, camera_model, content_hash
+            taken_at, taken_at_source, camera_model, content_hash, file_key
         FROM media_files
-        WHERE media_type = 'photo'
-          AND status = 'ok'
+        WHERE status = 'ok'
           AND file_size > 0
           AND file_size IN (
               SELECT file_size
               FROM media_files
-              WHERE media_type = 'photo' AND status = 'ok' AND file_size > 0
+              WHERE status = 'ok' AND file_size > 0
               GROUP BY file_size
               HAVING COUNT(*) >= 2
           )
@@ -83,6 +93,24 @@ def find_duplicates(
 
     candidate_groups = [items for items in meta_buckets.values() if len(items) >= 2]
 
+    # Číslo souboru na disku: stejné mají kopie propojené pevným odkazem (odpojený disk → poslední známé)
+    key_updates: List[Tuple[str, int]] = []
+    paths: Dict[int, Path] = {}
+    for items in candidate_groups:
+        for item in items:
+            abs_path = resolve_media_abs_path(config, item["rel_path"], item.get("source_id"))
+            if abs_path is None:
+                continue
+            try:
+                st = os.stat(abs_path)
+            except OSError:
+                continue
+            paths[int(item["id"])] = abs_path
+            key = f"{st.st_dev}:{st.st_ino}" if st.st_ino else None
+            if key != item.get("file_key"):
+                item["file_key"] = key
+                key_updates.append((key, int(item["id"])))
+
     # Volitelné doplnění částečného hashe pro kandidáty (striktně read-only, jen pokud chybí a HDD je připojen)
     hash_updates: List[Tuple[str, int]] = []
     if do_hash:
@@ -90,7 +118,7 @@ def find_duplicates(
             for item in items:
                 if item.get("content_hash"):
                     continue
-                abs_path = resolve_media_abs_path(config, item["rel_path"], item.get("source_id"))
+                abs_path = paths.get(int(item["id"]))
                 if abs_path is not None:
                     try:
                         h = compute_partial_hash_from_file(abs_path, chunk_kb=chunk_kb)
@@ -170,13 +198,14 @@ def find_duplicates(
 
     # Seřadit podle obsazeného místa navíc (sestupně)
     final_groups.sort(
-        key=lambda g: (g["file_size"] * (len(g["items"]) - 1), len(g["items"])),
+        key=lambda g: (_wasted(g), len(g["items"])),
         reverse=True,
     )
 
     now_iso = utc_now_iso()
     exact_count = 0
     meta_only_count = 0
+    linked_count = 0
     total_files = 0
     total_wasted = 0
 
@@ -184,15 +213,20 @@ def find_duplicates(
         if hash_updates:
             tx.executemany("UPDATE media_files SET content_hash = ? WHERE id = ?", hash_updates)
 
+        if key_updates:
+            tx.executemany("UPDATE media_files SET file_key = ? WHERE id = ?", key_updates)
+
         tx.execute("DELETE FROM duplicate_items")
         tx.execute("DELETE FROM duplicate_groups")
 
         for grp in final_groups:
             n_items = len(grp["items"])
-            wasted = int(grp["file_size"]) * (n_items - 1)
-            total_files += n_items
+            wasted = _wasted(grp)
+            total_files += n_items if wasted else 0
             total_wasted += wasted
-            if grp["match_level"] == "exact_binary":
+            if not wasted:
+                linked_count += 1
+            elif grp["match_level"] == "exact_binary":
                 exact_count += 1
             else:
                 meta_only_count += 1
@@ -225,7 +259,8 @@ def find_duplicates(
             )
 
     return {
-        "group_count": len(final_groups),
+        "group_count": exact_count + meta_only_count,
+        "linked_groups": linked_count,
         "exact_binary_groups": exact_count,
         "metadata_size_groups": meta_only_count,
         "total_duplicate_files": total_files,
@@ -239,8 +274,12 @@ def list_duplicate_groups(
     match_level: Optional[str] = None,
     limit: int = 100,
     offset: int = 0,
+    include_linked: bool = False,
 ) -> Dict[str, Any]:
-    """Načte uložené skupiny duplicit ze SQLite pro offline prohlížení v UI."""
+    """
+    Načte uložené skupiny duplicit ze SQLite pro offline prohlížení v UI. Skupiny, jejichž kopie už sdílí
+    jedna data (pevné odkazy), jen spočítá v souhrnu — ``include_linked`` je vrátí taky.
+    """
     conn = db._get_conn()
 
     summary_row = conn.execute(
@@ -251,15 +290,23 @@ def list_duplicate_groups(
             SUM(CASE WHEN match_level = 'metadata_size' THEN 1 ELSE 0 END) AS meta_groups,
             COALESCE(SUM(item_count), 0) AS total_files,
             COALESCE(SUM(wasted_bytes), 0) AS wasted_bytes
+        FROM duplicate_groups WHERE wasted_bytes > 0
+        """
+    ).fetchone()
+    linked_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(wasted_bytes = 0), 0) AS linked_groups,
+               COALESCE(SUM(file_size * (item_count - 1) - wasted_bytes), 0) AS linked_bytes
         FROM duplicate_groups
         """
     ).fetchone()
 
-    where_sql = ""
+    conds: List[str] = [] if include_linked else ["wasted_bytes > 0"]
     params: List[Any] = []
     if match_level in ("exact_binary", "metadata_size"):
-        where_sql = "WHERE match_level = ?"
+        conds.append("match_level = ?")
         params.append(match_level)
+    where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
 
     total_filtered = int(
         conn.execute(f"SELECT COUNT(*) FROM duplicate_groups {where_sql}", tuple(params)).fetchone()[0]
@@ -339,6 +386,9 @@ def list_duplicate_groups(
             "total_duplicate_files": int(summary_row["total_files"] or 0),
             "wasted_bytes": int(summary_row["wasted_bytes"] or 0),
             "wasted_human": format_bytes_human(int(summary_row["wasted_bytes"] or 0)),
+            "linked_groups": int(linked_row["linked_groups"]),
+            "linked_bytes": int(linked_row["linked_bytes"]),
+            "linked_human": format_bytes_human(int(linked_row["linked_bytes"])),
         },
         "total": total_filtered,
         "limit": int(limit),
@@ -349,7 +399,7 @@ def list_duplicate_groups(
 
 def export_duplicates_content(db: FindexDB, fmt: str = "csv") -> str:
     """Vygeneruje read-only textový nebo CSV report všech zjištěných skupin duplicit."""
-    data = list_duplicate_groups(db, limit=100000, offset=0)
+    data = list_duplicate_groups(db, limit=100000, offset=0, include_linked=True)
     summary = data["summary"]
     groups = data["groups"]
     fmt_clean = (fmt or "csv").lower().strip()
@@ -381,7 +431,7 @@ def export_duplicates_content(db: FindexDB, fmt: str = "csv") -> str:
 
     lines: List[str] = [
         "====================================================================",
-        "  FINDEX — REPORT DUPLICITNÍCH FOTEK (JEN KE ČTENÍ / READ-ONLY)",
+        "  FINDEX — REPORT DUPLICITNÍCH FOTEK A VIDEÍ (JEN KE ČTENÍ / READ-ONLY)",
         "====================================================================",
         f"Skupin duplicit:       {summary['group_count']}",
         f"  - 100% binární:      {summary['exact_binary_groups']}",
