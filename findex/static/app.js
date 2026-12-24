@@ -4802,7 +4802,7 @@
         renderDuplicatesList((state.duplicates && state.duplicates.groups) || []);
       } catch (_) {}
     }
-    if (was && was.running && was.stage === "linking") {
+    if (was && was.running && ["linking", "checking"].includes(was.stage)) {
       state.hardlink = null;
       if (st.result) showToast(`Sloučeno ${st.result.linked.toLocaleString("cs-CZ")} ${pluralWord(st.result.linked, "soubor", "soubory", "souborů")} · uvolněno ${st.result.freed_human}`);
       if (state.tab === "duplicates") loadDuplicates();
@@ -4839,6 +4839,8 @@
       html += `<div class="hl-stats">
         <div class="hl-stat accent"><span>Uvolněno</span><strong>${escHtml(r.freed_human)}</strong><em>${files(r.linked)} sdílí data s jinou kopií</em></div>
         ${r.skipped ? `<div class="hl-stat"><span>Přeskočeno</span><strong>${n(r.skipped)}</strong><em>zůstaly beze změny</em></div>` : ""}</div>
+        ${r.missing ? `${warn(`${files(r.missing)} po sloučení chybí nebo se mezitím změnily. Zkontrolujte, jestli je disk připojený.`)}<ul class="hl-examples">${r.missing_list.map((x) => `<li>${escHtml(x)}</li>`).join("")}</ul>`
+          : r.checked ? `<p class="muted-sm">Kontrola po sloučení: prošlo ${files(r.checked)}, nechybí ani jeden.</p>` : ""}
         ${r.skipped ? `<details class="ph-folders-box"><summary>Přeskočené soubory a proč</summary><ul class="hl-examples">${r.skipped_list.map((i) => `<li>${escHtml(i.path)} <span class="muted-xs">${escHtml(i.reason)}</span></li>`).join("")}</ul></details>` : ""}
         ${r.log ? `<p class="muted-xs">Seznam všech sloučených souborů: ${escHtml(r.log)}</p>` : ""}`;
     } else if (st.plan) {
@@ -10761,6 +10763,7 @@
         <div class="ph-device-head">${icon(d.kind === "mtp" ? "phone" : "hdd")}
           <div><div class="ph-device-name">${escHtml(d.name)}</div><div class="ph-device-detail">${escHtml(d.detail || "")}</div></div>
         </div>
+        ${d.camera && d.kind === "mtp" && !d.locked ? `<div class="ph-locked">Foťák je připojený v režimu MTP a nemusí ukázat všechna videa. V jeho menu nastavte <strong>USB Connection → Mass Storage</strong>, znovu ho připojte a klikněte na Hledat znovu.</div>` : ""}
         ${d.locked
           ? `<div class="ph-locked">${phoneUi.camera ? "Zařízení neukazuje žádné úložiště. U foťáku nastavte USB Connection → Mass Storage a klikněte na Hledat znovu." : `Telefon je zamčený nebo se jen nabíjí — odemkněte ho, zvolte Přenos souborů a klikněte na Hledat znovu.`}</div>`
           : `<div class="ph-storages">${(d.storages || []).map((s, j) =>

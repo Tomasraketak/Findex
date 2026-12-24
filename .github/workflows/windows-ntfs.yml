@@ -1,0 +1,39 @@
+# Slučování duplicit mění soubory na disku → ověřit ho na skutečných Windows a NTFS, ne jen na Linuxu.
+name: Windows NTFS
+on:
+  pull_request:
+    paths:
+      - "findex/link_duplicates.py"
+      - "findex/hardlink_check.py"
+      - "findex/duplicates.py"
+      - "findex/phone_import.py"
+      - "tests/test_link_*.py"
+      - "tests/test_sony_import.py"
+      - ".github/workflows/windows-ntfs.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  slouceni-duplicit:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - name: Testy na NTFS
+        shell: bash
+        run: |
+          powershell -Command "Get-Volume -DriveLetter ((Get-Item \$env:TEMP).PSDrive.Name) | ForEach-Object { '::notice::Disk s testy: ' + \$_.FileSystemType }"
+          set +e
+          python -m pytest -q -p no:warnings tests/test_link_safety.py tests/test_link_duplicates.py tests/test_sony_import.py > vysledek.txt 2>&1
+          rc=$?
+          cat vysledek.txt
+          if [ $rc -eq 0 ]; then echo "::notice::$(tail -n 1 vysledek.txt)"; else grep -E "^(E  |FAILED|ERROR)|passed|failed" vysledek.txt | tail -n 9 | sed 's/^/::error::/'; fi
+          exit $rc

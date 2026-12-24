@@ -180,8 +180,9 @@ složek se otevře jako dřív. Windows to umí samy (pevné odkazy, hard links)
 1. Záložka **Duplicity → Najít, co jde sloučit**. Findex projde fotky, videa i RAW ve svých složkách. Zatím jen čte.
 2. Ukáže, kolik souborů jde sloučit a kolik místa se uvolní. Teprve po potvrzení začne slučovat.
 3. Před každým sloučením porovná **celý obsah** obou souborů. Když se liší byť jen v jednom bajtu nebo se soubor
-   mezitím změnil, nechá ho být. Kopii nahradí jediným přejmenováním, takže v žádné složce ani na chvíli nechybí.
-4. Seznam všeho, co se sloučilo, je v `<datová složka>/protokoly/propojeni-….csv`.
+   mezitím změnil, nechá ho být. Nejdřív vytvoří nový odkaz a teprve jím kopii nahradí;
+   na ponechaná data se přitom vůbec nezapisuje.
+4. Nakonec projde všechny dotčené cesty a napíše, jestli některý soubor nechybí. Seznam všeho, co se sloučilo, je v `<datová složka>/protokoly/propojeni-….csv`.
 
 **Co je dobré vědět**
 - Sloučené soubory jsou **jeden soubor na více místech**. Když ho některý program přepíše na místě, změní se ve všech

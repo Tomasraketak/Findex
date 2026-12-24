@@ -10,7 +10,8 @@ Bezpečnost — v žádném okamžiku nechybí na disku soubor ani data:
 3. Nejdřív vznikne nový odkaz pod dočasným jménem ve stejné složce, ověří se, že ukazuje na ponechaná data
    a že se mezitím ani jeden soubor nezměnil. Teprve pak se kopie jedním atomickým přejmenováním nahradí
    (``os.replace``). Když cokoli selže, původní soubor zůstane, jak byl.
-4. O každém nahrazeném souboru je řádek v CSV protokolu (``<data>/protokoly/propojeni-*.csv``).
+4. Po skončení (i po zastavení nebo chybě) se projdou všechny dotčené cesty a ohlásí se, jestli některá nechybí.
+5. O každém nahrazeném souboru je řádek v CSV protokolu (``<data>/protokoly/propojeni-*.csv``).
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ STAGE_LABELS = {
     "comparing": "Porovnávám soubory stejné velikosti…",
     "ready": "Připraveno ke sloučení",
     "linking": "Ověřuji obsah a slučuji…",
+    "checking": "Kontroluji, že jsou všechny soubory na svém místě…",
     "done": "Hotovo",
     "stopped": "Zastaveno",
     "error": "Chyba",
@@ -248,7 +250,7 @@ class LinkDuplicatesJob:
     @property
     def linking(self) -> bool:
         with self._lock:
-            return bool(self._state["running"]) and self._state["stage"] == "linking"
+            return bool(self._state["running"]) and self._state["stage"] in ("linking", "checking")
 
     def stop(self) -> Dict[str, Any]:
         self._stop.set()
@@ -488,6 +490,7 @@ class LinkDuplicatesJob:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Slučování duplicit se přerušilo: %s", exc)
             stage, error = "error", str(exc)
+        checked, missing = self._final_check(plan)
         try:
             if self._state["linked"] and self.on_finished is not None:
                 self.on_finished()
@@ -500,8 +503,27 @@ class LinkDuplicatesJob:
                 result = {
                     "linked": st["linked"], "freed_bytes": st["freed_bytes"], "freed_human": format_bytes_human(int(st["freed_bytes"])),
                     "skipped": len(skipped), "skipped_list": skipped[:50], "log": str(log_path) if log_path.is_file() else None,
+                    "checked": checked, "missing": len(missing), "missing_list": missing[:50],
                 }
             self._set(stage=stage, running=False, error=error, result=result, current=None, eta_sec=None)
+
+    def _final_check(self, plan: List[PlanGroup]) -> Tuple[int, List[str]]:
+        """Je každý soubor z plánu pořád na svém místě a stejně velký? Jen čte."""
+        self._set(stage="checking", current=None, eta_sec=None)
+        checked, missing = 0, []
+        for g in plan:
+            for path in (p for f in g.files for p in f.paths):
+                checked += 1
+                try:
+                    st = os.lstat(path)
+                    ok = stat.S_ISREG(st.st_mode) and st.st_size == g.size
+                except OSError:
+                    ok = False
+                if not ok:
+                    missing.append(str(path))
+        if missing:
+            logger.warning("Po sloučení chybí nebo se změnilo %d souborů, první: %s", len(missing), missing[0])
+        return checked, missing
 
     def _link_groups(self, plan: List[PlanGroup], log: Any, fo: Any, skipped: List[Dict[str, str]]) -> None:
         started = time.monotonic()
