@@ -223,3 +223,127 @@ def test_missing_file_is_reported(disk, tmp_path):
         assert (arch / "a/foto.jpg").read_bytes() == (arch / "c/kopie.jpg").read_bytes() == b"A" * 9000
     finally:
         db.close()
+
+
+def _job(arch: Path, data: Path):
+    cfg = FindexConfig(archive_root=str(arch), data_dir=str(data))
+    cfg.ensure_ssd_dirs()
+    db = FindexDB(cfg.db_path)
+    return ld.LinkDuplicatesJob(cfg, db), db
+
+
+def _analyze(job) -> dict:
+    job.analyze()
+    while job.busy:
+        time.sleep(0.005)
+    return job.status()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="složku s otevřeným souborem Windows nepřejmenují; tam se odpojuje virtuální disk")
+@pytest.mark.parametrize("call", ["link", "replace", "lstat", "fsync"])
+def test_disk_pulled_out_at_any_step(disk, tmp_path, monkeypatch, call):
+    """Celý archiv v půlce práce zmizí. Findex hned přestane, nic nehlásí jako ztracené a po připojení naváže."""
+    for n in range(1, 9):
+        arch = disk / f"d{n}"
+        before = _fill(arch)
+        job, db = _job(arch, tmp_path / f"d{n}")
+        try:
+            plan_id = _analyze(job)["plan_id"]
+            real, count = getattr(os, call), [0]
+
+            def pulled(*a, **k):
+                count[0] += 1
+                if count[0] == n and arch.exists():
+                    arch.rename(disk / "odpojeno")
+                return real(*a, **k)
+
+            with monkeypatch.context() as m:
+                m.setattr(ld.os, call, pulled)
+                job.link(plan_id)
+                while job.busy:
+                    time.sleep(0.005)
+            if not (disk / "odpojeno").exists():
+                break  # tolik volání už nenastalo
+            st = job.status()
+            assert st["stage"] == "error" and "odpojil" in st["error"], (n, st)
+            assert st["result"]["missing"] == 0 and st["result"]["checked"] == 0
+            assert _hashes(disk / "odpojeno") == before, n
+            (disk / "odpojeno").rename(arch)
+            st = _analyze(job)
+            assert st["recovered"]["missing"] == 0 and st["recovered"]["restored"] == [], (n, st)
+            if st["plan_id"]:
+                job.link(st["plan_id"])
+                while job.busy:
+                    time.sleep(0.005)
+            assert _hashes(arch) == before
+            assert (arch / "c/kopie.jpg").stat().st_nlink == 3 and (arch / "a/video.mp4").stat().st_nlink == 2, n
+            assert not list((tmp_path / f"d{n}" / "protokoly").glob("rozpracovano*"))
+        finally:
+            db.close()
+
+
+@pytest.mark.parametrize("tmp_left", [True, False])
+@pytest.mark.parametrize("moved", [True, False])
+def test_name_lost_by_power_cut_is_restored(disk, tmp_path, monkeypatch, tmp_left, moved):
+    """Nejhorší případ: po výpadku na cestě nic není. Findex soubor vrátí, i když má disk jiné písmeno."""
+    arch = disk / "D"
+    before = _fill(arch)
+    job, db = _job(arch, tmp_path / "data")
+    try:
+        plan_id = _analyze(job)["plan_id"]
+
+        real = ld._replace_patiently
+
+        def cut(src, dst, retry):
+            if ld.TMP_PREFIX not in src.name:  # záznam o rozdělané práci
+                return real(src, dst, retry)
+            os.unlink(dst)
+            if not tmp_left:
+                os.unlink(src)
+            raise KeyboardInterrupt  # proces skončil
+
+        monkeypatch.setattr(ld, "_replace_patiently", cut)
+        monkeypatch.setattr(ld, "_remove_tmp", lambda *_a: None)
+        monkeypatch.setattr(ld.LinkDuplicatesJob, "_final_check", lambda *_a: (0, []))
+        monkeypatch.setattr(threading, "excepthook", lambda *_a: None)
+        job.link(plan_id)
+        job._thread.join()
+    finally:
+        db.close()
+    monkeypatch.undo()
+    assert len(_hashes(arch)) == len(before) - 1
+    if moved:
+        arch = arch.rename(disk / "E")
+    job, db = _job(arch, tmp_path / "data")
+    try:
+        st = _analyze(job)
+        assert len(st["recovered"]["restored"]) == 1 and st["recovered"]["missing"] == 0, st
+        assert _hashes(arch) == before
+        assert _analyze(job)["recovered"] is None
+    finally:
+        db.close()
+
+
+def test_data_is_forced_to_disk_before_the_copy_goes(disk, tmp_path, monkeypatch):
+    """Čerstvě zkopírovaný soubor může být jen v paměti: ponechaná data se musí zapsat dřív, než kopie zmizí."""
+    arch = disk / "archiv"
+    _fill(arch)
+    steps, real_flush, real_replace = [], ld._flush, ld._replace_patiently
+    monkeypatch.setattr(ld, "_flush", lambda p: (steps.append(("flush", p.stat().st_ino)), real_flush(p)))
+
+    def replace(src, dst, retry):
+        if ld.TMP_PREFIX in src.name:
+            steps.append(("replace", src.stat().st_ino))
+        real_replace(src, dst, retry)
+
+    monkeypatch.setattr(ld, "_replace_patiently", replace)
+    job, db = _job(arch, tmp_path / "data")
+    try:
+        assert _run(job)["result"]["linked"] == 3
+    finally:
+        db.close()
+    at = [i for i, s in enumerate(steps) if s[0] == "replace"]
+    assert len(at) == 3
+    for i in at:
+        ino = steps[i][1]
+        assert steps[i - 2:i] == [("flush", ino)] * 2 and steps[i + 1] == ("flush", ino)

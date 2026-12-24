@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 20
     env:
       PYTHONUTF8: "1"
+      FINDEX_VHD_TEST: "1"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -32,8 +33,9 @@ jobs:
         run: |
           powershell -Command "Get-Volume -DriveLetter ((Get-Item \$env:TEMP).PSDrive.Name) | ForEach-Object { '::notice::Disk s testy: ' + \$_.FileSystemType }"
           set +e
-          python -m pytest -q -p no:warnings tests/test_link_safety.py tests/test_link_duplicates.py tests/test_sony_import.py > vysledek.txt 2>&1
+          python -m pytest -q -s -p no:warnings tests/test_link_safety.py tests/test_link_duplicates.py tests/test_link_unplug_windows.py tests/test_sony_import.py > vysledek.txt 2>&1
           rc=$?
           cat vysledek.txt
+          grep "^VYSLEDEK" vysledek.txt | sed 's/^/::notice::/'
           if [ $rc -eq 0 ]; then echo "::notice::$(tail -n 1 vysledek.txt)"; else grep -E "^(E  |FAILED|ERROR)|passed|failed" vysledek.txt | tail -n 9 | sed 's/^/::error::/'; fi
           exit $rc

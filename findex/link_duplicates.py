@@ -11,7 +11,10 @@ Bezpečnost — v žádném okamžiku nechybí na disku soubor ani data:
    a že se mezitím ani jeden soubor nezměnil. Teprve pak se kopie jedním atomickým přejmenováním nahradí
    (``os.replace``). Když cokoli selže, původní soubor zůstane, jak byl.
 4. Po skončení (i po zastavení nebo chybě) se projdou všechny dotčené cesty a ohlásí se, jestli některá nechybí.
-5. O každém nahrazeném souboru je řádek v CSV protokolu (``<data>/protokoly/propojeni-*.csv``).
+5. Vytržení disku nebo výpadek proudu: ponechaná data se před nahrazením vynuceně zapíšou až na disk (čerstvá kopie
+   může být jen v paměti), stejně tak každý krok. Rozdělaný soubor je poznamenaný v ``rozpracovano-*.json`` v datové
+   složce; po připojení disku se nejdřív zkontroluje přerušená práce a případně chybějící jméno se vrátí.
+6. O každém nahrazeném souboru je řádek v CSV protokolu (``<data>/protokoly/propojeni-*.csv``).
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from __future__ import annotations
 import csv
 import datetime
 import hashlib
+import json
 import logging
 import os
 import stat
@@ -66,6 +70,14 @@ class LinkError(RuntimeError):
 
 class _Stopped(RuntimeError):
     pass
+
+
+class DiskGone(LinkError):
+    """Disk během práce zmizel (vytržený kabel, uspání)."""
+
+    def __init__(self) -> None:
+        super().__init__("Disk se během slučování odpojil. Hotové zůstává a ostatní soubory jsou beze změny. "
+                         "Připojte ho a klikněte znovu na „Najít, co jde sloučit“: Findex nejdřív zkontroluje přerušenou práci.")
 
 
 Ref = Tuple[int, str]  # (id zdroje, relativní cesta) — záznam v indexu
@@ -138,6 +150,31 @@ def _is_junction(entry: "os.DirEntry[str]") -> bool:
         return True
 
 
+def _flush(path: Path) -> None:
+    """Počká, až je soubor (obsah i jména) opravdu zapsaný na disku, ne jen v paměti počítače."""
+    if os.name != "nt":
+        for target in (path, path.parent):
+            fd = os.open(target, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return
+    mode = os.lstat(path).st_mode  # Windows zapisují vynuceně jen soubor otevřený pro zápis
+    read_only = not mode & stat.S_IWRITE
+    if read_only:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_BINARY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if read_only:
+            os.chmod(path, stat.S_IMODE(mode))
+
+
 def _remove_tmp(tmp: Path, keeper: Path) -> None:
     """Uklidí dočasné jméno. Nikdy nesmaže poslední jméno dat."""
     try:
@@ -176,14 +213,20 @@ def _replace_patiently(src: Path, dst: Path, retry: bool) -> None:
             time.sleep(wait)
 
 
-def replace_with_link(keeper: Path, keep: DiskFile, victim: Path, vict: DiskFile) -> None:
+def replace_with_link(keeper: Path, keep: DiskFile, victim: Path, vict: DiskFile,
+                      before: Optional[Callable[[Path], None]] = None) -> None:
     """
     Nahradí ``victim`` pevným odkazem na ``keeper``. Shodu obsahu už ověřil volající; tady se hlídá,
     že se od té doby žádný ze souborů nezměnil. Při jakékoli chybě zůstane ``victim`` beze změny.
+    ``before`` dostane dočasné jméno dřív, než se na disku cokoli změní.
     """
     tmp = victim.with_name(f"{TMP_PREFIX}{uuid.uuid4().hex[:12]}{TMP_SUFFIX}")
+    if before is not None:
+        before(tmp)
+    _flush(keeper)
     os.link(keeper, tmp)
     try:
+        _flush(tmp)
         linked = os.lstat(tmp)
         if not _same_state(linked, keep):
             raise LinkError("ponechaný soubor se během práce změnil")
@@ -206,6 +249,7 @@ def replace_with_link(keeper: Path, keep: DiskFile, victim: Path, vict: DiskFile
     done = os.lstat(victim)
     if done.st_ino != keep.ino or done.st_size != keep.size:
         raise LinkError("výsledek neodpovídá ponechanému souboru")
+    _flush(victim)
 
 
 class LinkDuplicatesJob:
@@ -221,12 +265,14 @@ class LinkDuplicatesJob:
         self._plan: List[PlanGroup] = []
         self._plan_id: Optional[str] = None
         self._leftovers: List[Path] = []
+        self._roots_seen: List[Tuple[int, Path]] = []  # složky Findexu při posledním hledání
+        self._journal: Optional[Path] = None
         self._state = self._blank()
 
     @staticmethod
     def _blank() -> Dict[str, Any]:
         return {
-            "stage": "idle", "running": False, "error": None, "plan_id": None, "plan": None, "result": None,
+            "stage": "idle", "running": False, "error": None, "plan_id": None, "plan": None, "result": None, "recovered": None,
             "scanned": 0, "done": 0, "total": 0, "bytes_done": 0, "bytes_total": 0, "current": None,
             "linked": 0, "freed_bytes": 0, "skipped": 0, "eta_sec": None,
         }
@@ -371,6 +417,9 @@ class LinkDuplicatesJob:
             roots = self._roots()
             if not roots:
                 raise LinkError("Žádná složka Findexu není připojená — připojte disk a zkuste to znovu.")
+            self._roots_seen = roots
+            for journal in sorted((self.config.data_path / "protokoly").glob("rozpracovano-*.json")):
+                self._recover(journal)
             by_size = self._walk(roots)
             candidates = [fs for fs in by_size.values() if len(fs) >= 2]
             total = sum(len(fs) for fs in candidates)
@@ -452,6 +501,99 @@ class LinkDuplicatesJob:
             ],
         }
 
+    # --- přerušená práce ---
+
+    def _write_journal(self, log_path: Path, current: Optional[Dict[str, Any]] = None) -> None:
+        self._journal = log_path.with_name(f"rozpracovano-{log_path.stem}.json")
+        data = {"log": str(log_path), "roots": {str(sid): str(root) for sid, root in self._roots_seen}, "current": current}
+        tmp = self._journal.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as fo:
+            json.dump(data, fo, ensure_ascii=False)
+            fo.flush()
+            os.fsync(fo.fileno())
+        _replace_patiently(tmp, self._journal, retry=True)
+
+    def _root_of(self, path: Path) -> Optional[Path]:
+        return next((r for _sid, r in self._roots_seen if relative_subpath(str(path), str(r)) is not None), None)
+
+    def _disk_gone(self, path: Path) -> bool:
+        root = self._root_of(path)
+        return root is not None and not os.path.isdir(root)
+
+    def _recover(self, journal: Path) -> None:
+        """
+        Minulé slučování přerušil pád nebo odpojený disk: zkontroluje, co se stihlo, a rozdělaný soubor dá do pořádku.
+        Když na jeho cestě nic není (jiný souborový systém než NTFS to při výpadku může způsobit), vrátí ho odkazem na
+        ponechaná data, ovšem jen pokud mají přesně zaznamenaný obsah. Existující soubor se nikdy nepřepisuje.
+        """
+        try:
+            data = json.loads(journal.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            logger.warning("Záznam o přerušeném slučování nejde přečíst: %s", exc)
+            return
+        now = {str(sid): root for sid, root in self._roots_seen}
+
+        def here(path: str) -> Optional[Path]:
+            """Cesta na dnešním místě: disk mohl po připojení dostat jiné písmeno."""
+            for sid, old in data["roots"].items():
+                rel = relative_subpath(path, old)
+                if rel is not None and sid in now:
+                    return now[sid].joinpath(*rel.split("/"))
+            return None
+
+        done: List[Tuple[Optional[Path], Optional[Path], int, str]] = []
+        try:
+            with open(data["log"], encoding="utf-8-sig", newline="") as fo:
+                for row in csv.DictReader(fo, delimiter=";"):
+                    if row.get("blake2b"):  # poslední řádek nemusí být po výpadku proudu celý
+                        done.append((here(row["nahrazeno_odkazem"]), here(row["data_sdili_s"]), int(row["velikost_b"]), row["blake2b"]))
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            logger.warning("Protokol přerušeného slučování nejde přečíst: %s", exc)
+        cur = data.get("current")
+        if cur:
+            done.append((here(cur["victim"]), here(cur["keeper"]), int(cur["size"]), str(cur["blake2b"])))
+        if any(p is None for row in done for p in row[:2]):
+            return  # ten disk teď připojený není → zkontroluje se příště
+
+        restored: List[str] = []
+        if cur:
+            victim, keeper, size, digest = done[-1]
+            tmp = victim.with_name(str(cur["tmp"]))
+            for source in (keeper, tmp):
+                if os.path.lexists(victim):
+                    break
+                try:
+                    if os.lstat(source).st_size == size and full_digest(source, self._stop).hex() == digest:
+                        victim.parent.mkdir(parents=True, exist_ok=True)
+                        os.link(source, victim)  # existující soubor nepřepíše, skončí chybou
+                        _flush(victim)
+                        restored.append(str(victim))
+                except OSError as exc:
+                    logger.warning("Soubor %s se nepodařilo vrátit: %s", victim, exc)
+
+        bad: Dict[str, None] = {}
+        for i, (victim, keeper, size, digest) in enumerate(done):
+            for path in (victim, keeper):
+                try:
+                    ok = os.lstat(path).st_size == size
+                    # Naposledy zpracované soubory přečíst celé: u nich by se výpadek projevil
+                    if ok and i >= len(done) - 20:
+                        ok = full_digest(path, self._stop).hex() == digest
+                except OSError:
+                    ok = False
+                if not ok:
+                    bad[str(path)] = None
+                    if self._disk_gone(path):
+                        raise DiskGone()
+        total = self._state["recovered"] or {"checked": 0, "restored": [], "missing": 0, "missing_list": []}
+        self._set(recovered={
+            "checked": total["checked"] + len({str(p) for row in done for p in row[:2]}),
+            "restored": total["restored"] + restored,
+            "missing": total["missing"] + len(bad), "missing_list": (total["missing_list"] + list(bad))[:50]})
+        if bad:
+            logger.warning("Po přerušeném slučování chybí nebo se změnilo %d souborů, první: %s", len(bad), next(iter(bad)))
+        journal.unlink(missing_ok=True)
+
     # --- 2) sloučení ---
 
     def link(self, plan_id: str) -> Dict[str, Any]:
@@ -463,7 +605,7 @@ class LinkDuplicatesJob:
             plan, leftovers = self._plan, self._leftovers
             self._plan, self._plan_id, self._leftovers = [], None, []
             self._state.update(
-                stage="linking", running=True, plan_id=None, error=None, done=0, total=sum(len(g.files) - 1 for g in plan),
+                stage="linking", running=True, plan_id=None, error=None, recovered=None, done=0, total=sum(len(g.files) - 1 for g in plan),
                 bytes_done=0, bytes_total=sum(g.size * len(g.files) for g in plan), linked=0, freed_bytes=0, skipped=0,
             )
             self._launch(self._run_link, plan, leftovers)
@@ -481,16 +623,19 @@ class LinkDuplicatesJob:
                 except OSError:
                     pass
             log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._write_journal(log_path)
             with open(log_path, "w", encoding="utf-8-sig", newline="") as fo:
                 log = csv.writer(fo, delimiter=";")
                 log.writerow(["cas", "nahrazeno_odkazem", "data_sdili_s", "velikost_b", "puvodni_cas_zmeny", "blake2b"])
-                self._link_groups(plan, log, fo, skipped)
+                self._link_groups(plan, log, fo, skipped, log_path)
         except _Stopped:
             stage = "stopped"
         except Exception as exc:  # noqa: BLE001
             logger.warning("Slučování duplicit se přerušilo: %s", exc)
             stage, error = "error", str(exc)
         checked, missing = self._final_check(plan)
+        if checked and not missing and self._journal is not None:  # disk je připojený a prošel → není co dokončovat
+            self._journal.unlink(missing_ok=True)
         try:
             if self._state["linked"] and self.on_finished is not None:
                 self.on_finished()
@@ -508,8 +653,11 @@ class LinkDuplicatesJob:
             self._set(stage=stage, running=False, error=error, result=result, current=None, eta_sec=None)
 
     def _final_check(self, plan: List[PlanGroup]) -> Tuple[int, List[str]]:
-        """Je každý soubor z plánu pořád na svém místě a stejně velký? Jen čte."""
+        """Je každý soubor z plánu pořád na svém místě a stejně velký? Jen čte. (0, []) = disk není připojený."""
         self._set(stage="checking", current=None, eta_sec=None)
+        paths = [p for g in plan for f in g.files for p in f.paths]
+        if any(not os.path.isdir(r) for r in {self._root_of(p) for p in paths} if r is not None):
+            return 0, []
         checked, missing = 0, []
         for g in plan:
             for path in (p for f in g.files for p in f.paths):
@@ -521,11 +669,13 @@ class LinkDuplicatesJob:
                     ok = False
                 if not ok:
                     missing.append(str(path))
+        if missing and self._disk_gone(Path(missing[-1])):  # odpojil se až teď
+            return 0, []
         if missing:
             logger.warning("Po sloučení chybí nebo se změnilo %d souborů, první: %s", len(missing), missing[0])
         return checked, missing
 
-    def _link_groups(self, plan: List[PlanGroup], log: Any, fo: Any, skipped: List[Dict[str, str]]) -> None:
+    def _link_groups(self, plan: List[PlanGroup], log: Any, fo: Any, skipped: List[Dict[str, str]], log_path: Path) -> None:
         started = time.monotonic()
         errors_in_row = 0
         base = 0
@@ -555,6 +705,8 @@ class LinkDuplicatesJob:
                     by_digest[full_digest(path, self._stop, on_bytes)].append(f)
                     errors_in_row = 0
                 except (OSError, LinkError) as exc:
+                    if self._disk_gone(path):
+                        raise DiskGone() from exc
                     skip(path, _reason(exc))
                     errors_in_row += 1
                     self._check_disk(errors_in_row)
@@ -568,8 +720,12 @@ class LinkDuplicatesJob:
                         try:
                             if os.lstat(keep.paths[0]).st_nlink >= MAX_LINKS:
                                 raise LinkError("soubor už má příliš mnoho odkazů")
-                            replace_with_link(keep.paths[0], keep, victim, f)
+                            replace_with_link(keep.paths[0], keep, victim, f, before=lambda tmp: self._write_journal(log_path, {
+                                "victim": str(victim), "keeper": str(keep.paths[0]), "tmp": tmp.name,
+                                "size": f.size, "blake2b": digest.hex()}))
                         except (OSError, LinkError) as exc:
+                            if self._disk_gone(victim):
+                                raise DiskGone() from exc
                             skip(victim, _reason(exc))
                             errors_in_row += 1
                             self._check_disk(errors_in_row)
@@ -580,6 +736,7 @@ class LinkDuplicatesJob:
                                       f.size, datetime.datetime.fromtimestamp(f.mtime_ns / 1e9).isoformat(timespec="seconds"),
                                       digest.hex()])
                         fo.flush()
+                        os.fsync(fo.fileno())
                         self._update_index(f.refs.get(str(victim), []), keep.mtime_ns)
                         with self._lock:
                             self._state["linked"] += 1

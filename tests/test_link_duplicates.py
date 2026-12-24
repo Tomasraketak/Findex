@@ -129,8 +129,12 @@ def test_failure_leaves_original_untouched(env, monkeypatch, broken):
     job.analyze()
     plan_id = _wait(job)["plan_id"]
 
-    def boom(*_a, **_k):
-        raise PermissionError(13, "otevřeno jinde")
+    real = getattr(os, broken)
+
+    def boom(src, dst, **k):
+        if str(arch) in str(dst):
+            raise PermissionError(13, "otevřeno jinde")
+        return real(src, dst, **k)
 
     monkeypatch.setattr(ld.os, broken, boom)
     job.link(plan_id)

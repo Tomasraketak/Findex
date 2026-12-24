@@ -4834,6 +4834,12 @@
     let html = "";
     if (st.error) html += warn(st.error);
     if (st.stage === "stopped") html += warn("Zastaveno. Co je hotové, zůstává; ostatní soubory jsou beze změny.");
+    const rec = st.recovered;
+    if (rec && rec.missing) {
+      html += `${warn(`Po minulém přerušeném slučování ${files(rec.missing)} chybí nebo se mezitím změnily:`)}<ul class="hl-examples">${rec.missing_list.map((x) => `<li>${escHtml(x)}</li>`).join("")}</ul>`;
+    } else if (rec) {
+      html += `<p class="muted-sm">Minulé slučování se přerušilo. Kontrola: prošlo ${files(rec.checked)}, nechybí ani jeden${rec.restored.length ? ` (${files(rec.restored.length)} Findex vrátil na místo)` : ""}.</p>`;
+    }
     const r = st.result;
     if (r) {
       html += `<div class="hl-stats">

@@ -184,6 +184,11 @@ složek se otevře jako dřív. Windows to umí samy (pevné odkazy, hard links)
    na ponechaná data se přitom vůbec nezapisuje.
 4. Nakonec projde všechny dotčené cesty a napíše, jestli některý soubor nechybí. Seznam všeho, co se sloučilo, je v `<datová složka>/protokoly/propojeni-….csv`.
 
+**Když se disk během slučování odpojí** nebo vypadne proud, nic se neztratí: ponechaná data se před nahrazením kopie
+vynuceně zapíšou až na disk a rozdělaný soubor je poznamenaný na SSD. Findex hned přestane. Disk připojte (klidně pod
+jiným písmenem) a klikněte znovu na **Najít, co jde sloučit**: nejdřív se zkontroluje přerušená práce a případně
+chybějící soubor se vrátí na místo. Schválně ale disk neodpojujte, samotný disk to může poškodit.
+
 **Co je dobré vědět**
 - Sloučené soubory jsou **jeden soubor na více místech**. Když ho některý program přepíše na místě, změní se ve všech
   složkách. Kdo chce upravenou verzi vedle původní, ať ji uloží pod jiným názvem.
