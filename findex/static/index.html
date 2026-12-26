@@ -114,7 +114,7 @@
         <svg class="icon"><use href="#i-scan"/></svg>
         <span id="index-btn-text">Indexovat</span>
       </button>
-      <button type="button" class="btn-secondary index-btn" id="btn-open-phone" title="Zkopírovat fotky a videa z telefonu nebo z karty fotoaparátu Sony">
+      <button type="button" class="btn-secondary index-btn" id="btn-open-phone" title="Zkopírovat fotky a videa z telefonu, karty fotoaparátu Sony nebo dronu DJI">
         <svg class="icon"><use href="#i-phone"/></svg>
         <span>Import</span>
       </button>
@@ -1467,8 +1467,8 @@
           <button type="button" class="pick-folder-btn" id="btn-settings-phone">
             <span class="pick-folder-icon"><svg class="icon"><use href="#i-phone"/></svg></span>
             <span class="pick-folder-text">
-              <strong>Importovat z telefonu nebo foťáku…</strong>
-              <span>Zkopíruje fotky a videa z telefonu na kabelu nebo z karty Sony do složky na PC či disku (originály zůstanou)</span>
+              <strong>Importovat z telefonu, foťáku nebo dronu…</strong>
+              <span>Zkopíruje fotky a videa z telefonu, karty Sony nebo dronu DJI (Mini 2 SE…) na disk a rovnou je zaindexuje</span>
             </span>
           </button>
 
@@ -1510,24 +1510,30 @@
     </div>
   </div>
 
-  <!-- MODAL: IMPORT Z TELEFONU / FOTOAPARÁTU SONY (texty data-camera přepíná phoneTexts v app.js) -->
+  <!-- MODAL: IMPORT Z TELEFONU / FOTOAPARÁTU SONY / DRONU DJI (texty data-camera/data-drone přepíná phoneTexts v app.js) -->
   <div class="modal-backdrop hidden" id="phone-modal" role="dialog" aria-modal="true" aria-labelledby="phone-title">
     <div class="dialog-card dialog-wide">
       <div class="dialog-header">
         <div>
-          <span class="kicker" data-camera="Karta se jen čte · fotky a videa na ní zůstanou">Telefon se jen čte · fotky a videa v něm zůstanou</span>
-          <h3 id="phone-title" data-camera="Import z fotoaparátu Sony">Import z telefonu</h3>
+          <span class="kicker" data-camera="Karta se jen čte · fotky a videa na ní zůstanou" data-drone="Karta ani dron se nemění · soubory na microSD zůstanou">Telefon se jen čte · fotky a videa v něm zůstanou</span>
+          <h3 id="phone-title" data-camera="Import z fotoaparátu Sony" data-drone="Import z dronu DJI (Mini 2 SE…)">Import z telefonu</h3>
         </div>
         <button type="button" class="icon-btn" id="phone-close" aria-label="Zavřít"><svg class="icon"><use href="#i-x"/></svg></button>
       </div>
       <div class="dialog-body">
 
-        <!-- 1) Výběr telefonu -->
+        <!-- 1) Výběr zařízení -->
         <section id="ph-step-device">
           <div class="segmented" id="ph-mode" role="group" aria-label="Odkud importovat">
             <button type="button" class="seg-btn active" data-mode="phone" aria-pressed="true">Telefon</button>
             <button type="button" class="seg-btn" data-mode="camera" aria-pressed="false">Fotoaparát Sony (A6300…)</button>
+            <button type="button" class="seg-btn" data-mode="drone" aria-pressed="false">Dron DJI (Mini 2 SE…)</button>
           </div>
+          <ol class="ph-howto hidden" id="ph-howto-drone">
+            <li><strong>Z SD karty:</strong> vyjměte microSD kartu z dronu a vložte ji do čtečky v počítači (nejrychlejší a šetří baterii dronu).</li>
+            <li><strong>Přímo z dronu:</strong> zapněte dron (s vloženou baterií a SD kartou) a připojte ho datovým <strong>USB-C kabelem</strong> — objeví se jako vyměnitelný disk.</li>
+            <li>Vyberte níže kartu nebo dron. Findex načte fotky (JPG i RAW <em>.DNG</em>) a videa z <em>DCIM/100MEDIA</em>, k videím přibalí GPS telemetrii <em>.SRT</em> a vynechá miniatury z <em>MISC</em>. Snímky z <em>PANORAMA</em> jdou zaškrtnout zvlášť.</li>
+          </ol>
           <ol class="ph-howto hidden" id="ph-howto-camera">
             <li>Vložte kartu do čtečky. Nebo připojte foťák kabelem a v jeho menu nastavte <strong>USB Connection → Mass Storage</strong>.</li>
             <li>Vyberte níže kartu. Findex ji projde celou: fotky z <em>DCIM</em> (JPG i RAW) a videa z <em>PRIVATE/M4ROOT/CLIP</em> (XAVC S),
@@ -1544,15 +1550,15 @@
           </div>
           <ul class="ph-devices" id="ph-devices" aria-live="polite"><li class="muted-sm">Hledám telefony…</li></ul>
           <p class="muted-xs" id="ph-notes"></p>
-          <button type="button" class="btn-link" id="ph-pick-folder" data-camera="Karta se nezobrazuje? Vybrat ji ručně…">Telefon se nezobrazuje? Vybrat složku nebo paměťovou kartu ručně…</button>
+          <button type="button" class="btn-link" id="ph-pick-folder" data-camera="Karta se nezobrazuje? Vybrat ji ručně…" data-drone="Karta nebo dron se nezobrazují? Vybrat disk ručně…">Telefon se nezobrazuje? Vybrat složku nebo paměťovou kartu ručně…</button>
           <div class="ph-last hidden" id="ph-last"></div>
         </section>
 
-        <!-- Připojování / procházení telefonu -->
+        <!-- Připojování / procházení zařízení -->
         <section id="ph-step-scan" class="hidden">
           <div class="ph-big"><span class="ph-spinner" aria-hidden="true"></span><strong id="ph-scan-title">Hledám fotky a videa v telefonu…</strong></div>
           <p class="muted-sm" id="ph-scan-line">–</p>
-          <p class="muted-xs" data-camera="Kartu ani foťák teď neodpojujte.">U telefonu s desítkami tisíc fotek to může trvat několik minut. Telefon nechte odemčený.</p>
+          <p class="muted-xs" data-camera="Kartu ani foťák teď neodpojujte." data-drone="Kartu ani dron teď neodpojujte a nevypínejte.">U telefonu s desítkami tisíc fotek to může trvat několik minut. Telefon nechte odemčený.</p>
         </section>
 
         <!-- 2) Co a kam -->
@@ -1566,8 +1572,8 @@
           <div class="ph-warn hidden" id="ph-incomplete" role="status"></div>
           <div class="ph-warn hidden" id="ph-hidden-ready" role="status"></div>
           <details class="ph-folders-box" id="ph-months-box">
-            <summary data-camera="Podle měsíců: co na kartě je a co ještě zbývá">Podle měsíců: co v telefonu je a co ještě zbývá</summary>
-            <div class="ph-months-scroll"><table class="geo-why-table"><thead><tr><th scope="col">Měsíc</th><th scope="col" data-camera="Na kartě">V telefonu</th><th scope="col">Už na disku</th><th scope="col">Zbývá</th></tr></thead><tbody id="ph-months"></tbody></table></div>
+            <summary data-camera="Podle měsíců: co na kartě je a co ještě zbývá" data-drone="Podle měsíců: co na kartě dronu je a co ještě zbývá">Podle měsíců: co v telefonu je a co ještě zbývá</summary>
+            <div class="ph-months-scroll"><table class="geo-why-table"><thead><tr><th scope="col">Měsíc</th><th scope="col" data-camera="Na kartě" data-drone="Na kartě">V telefonu</th><th scope="col">Už na disku</th><th scope="col">Zbývá</th></tr></thead><tbody id="ph-months"></tbody></table></div>
           </details>
           <div class="ph-loc hidden" id="ph-loc">
             <div class="ph-loc-text">
@@ -1579,7 +1585,7 @@
           </div>
           <p class="ph-loc-result hidden" id="ph-loc-result" role="status"></p>
           <details class="ph-folders-box" id="ph-folders-box">
-            <summary><span data-camera="Složky na kartě">Složky v telefonu</span> <span class="muted-xs" id="ph-folders-count"></span></summary>
+            <summary><span data-camera="Složky na kartě" data-drone="Složky na kartě dronu">Složky v telefonu</span> <span class="muted-xs" id="ph-folders-count"></span></summary>
             <div class="ph-folder-tools">
               <button type="button" class="btn-link" id="ph-all">Vybrat vše</button>
               <button type="button" class="btn-link" id="ph-none">Zrušit výběr</button>
@@ -1599,7 +1605,7 @@
             <span>Uspořádání</span>
             <select id="ph-layout" class="select-sm">
               <option value="date">Podle data — 2025 / 2025-08</option>
-              <option value="phone" data-camera="Zachovat složky z karty (DCIM, PRIVATE…)">Zachovat složky z telefonu (DCIM/Camera, WhatsApp…)</option>
+              <option value="phone" data-camera="Zachovat složky z karty (DCIM, PRIVATE…)" data-drone="Zachovat složky z karty (DCIM/100MEDIA, PANORAMA…)">Zachovat složky z telefonu (DCIM/Camera, WhatsApp…)</option>
             </select>
           </label>
           <div class="index-options">
@@ -1632,7 +1638,7 @@
             <div><dt>Rychlost</dt><dd id="ph-stat-speed">–</dd></div>
             <div><dt>Zbývá</dt><dd id="ph-stat-eta">–</dd></div>
           </dl>
-          <p class="muted-xs" data-camera="Kartu neodpojujte, dokud se neobjeví „Kartu můžete odpojit“. Soubory na ní se nemění.">Telefon neodpojujte, dokud se neobjeví „Telefon můžete odpojit“. Soubory v telefonu se nemění.</p>
+          <p class="muted-xs" data-camera="Kartu neodpojujte, dokud se neobjeví „Kartu můžete odpojit“. Soubory na ní se nemění." data-drone="Kartu ani dron neodpojujte, dokud se neobjeví „Kartu / dron můžete odpojit“. Soubory na kartě se nemění.">Telefon neodpojujte, dokud se neobjeví „Telefon můžete odpojit“. Soubory v telefonu se nemění.</p>
         </section>
 
         <!-- 4) Hotovo -->
@@ -2309,10 +2315,11 @@
           </div>
         </details>
         <details class="help-sec" id="help-telefon">
-          <summary>Import z telefonu nebo foťáku Sony a alba</summary>
+          <summary>Import z telefonu, foťáku Sony nebo dronu DJI a alba</summary>
           <div class="help-text">
             <p><b>Import</b> v horní liště zkopíruje fotky z telefonu na kabelu. V telefonu zůstanou a co už máte, se přeskočí.</p>
             <p><b>Import → Fotoaparát Sony</b> zkopíruje z karty všechno: JPG a RAW z DCIM i videa schovaná v PRIVATE a MP_ROOT. RAW soubory se zkopírují, ale Findex v galerii ukazuje jen JPG.</p>
+            <p><b>Import → Dron DJI (Mini 2 SE…)</b> funguje z microSD karty ve čtečce i přímo ze zapnutého dronu přes USB-C kabel. Zkopíruje fotky (JPG i RAW <code>.DNG</code>) a videa z <code>DCIM/100MEDIA</code>, k videím automaticky přibalí doprovodné <code>.SRT</code> s GPS telemetrií (pro mapu), vynechá miniatury v <code>MISC</code> a rovnou nové soubory zaindexuje.</p>
             <p><b>Doplnit jen polohy</b> nic nekopíruje. K fotkám, které už v archivu jsou bez polohy, ji přečte z originálů v telefonu.</p>
             <p><b>Alba</b> plníte v galerii hvězdičkou. V záložce Akce a alba z alba uděláte složku pro DaVinci Resolve.</p>
           </div>

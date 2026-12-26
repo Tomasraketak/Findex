@@ -34,6 +34,8 @@ from findex.analysis import (
 from findex.config import FindexConfig
 from findex.db import (
     ACTIVE_MATCH_SQL,
+    DEDUP_KEY_SQL,
+    DEDUP_REP_ORDER_SQL,
     STOPWORDS,
     FindexDB,
     build_safe_fts_query,
@@ -93,6 +95,7 @@ class SearchQuery:
     months: List[int] = field(default_factory=list)  # jen tyto měsíce (léto = 6, 7, 8) v libovolném roce
     best_of_series: bool = False           # ze série podobných fotek jen nejlepší snímek
     exclude_origins: List[str] = field(default_factory=list)  # skryté původy (screenshot, chat…), viz origin.py
+    hide_duplicates: bool = True           # totožnou fotku/video ve více složkách zobrazit jen jednou
     detail: str = "full"                   # "full" (karty) | "export" (bez osob a předmětů) | "ids" (jen čísla médií)
 
 
@@ -918,6 +921,79 @@ class SearchEngine:
             or sq.exclude_origins
         )
 
+    def _dedup_ranked(
+        self,
+        conn: Any,
+        scores: Dict[int, float],
+        match_reasons: Dict[int, set],
+        video_hits: Dict[int, List[Dict[str, Any]]],
+    ) -> Tuple[Dict[int, float], Dict[int, set], Dict[int, List[Dict[str, Any]]]]:
+        """Z duplicitních kopií stejného souboru ve výsledcích ponechá jedinou nejlepší (podle skóre a kvality metadat)."""
+        if len(scores) <= 1:
+            return scores, match_reasons, video_hits
+        mids = list(scores.keys())
+        by_key: Dict[str, List[Tuple[Tuple[Any, ...], int]]] = defaultdict(list)
+        for i in range(0, len(mids), 900):
+            chunk = mids[i : i + 900]
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"""
+                SELECT m.id, {DEDUP_KEY_SQL} AS dkey, {ORIGIN_SQL} AS origin,
+                       m.gps_lat, m.gps_lon, m.gps_source, m.thumb_rel_path
+                FROM media_files m
+                WHERE m.id IN ({ph})
+                """,
+                tuple(chunk),
+            ):
+                mid = int(r["id"])
+                has_gps = int(
+                    r["gps_lat"] is not None
+                    and r["gps_lon"] is not None
+                    and not (r["gps_lat"] == 0 and r["gps_lon"] == 0)
+                )
+                exact_gps = int(str(r["gps_source"] or "") in ("exif", "sidecar", "gopro", "phone", "manual"))
+                rank = (
+                    round(scores.get(mid, 0.0), 5),
+                    int(r["origin"] == CAMERA),
+                    has_gps,
+                    exact_gps,
+                    int(bool(r["thumb_rel_path"])),
+                    -mid,
+                )
+                by_key[str(r["dkey"])].append((rank, mid))
+        new_scores: Dict[int, float] = {}
+        new_reasons: Dict[int, set] = defaultdict(set)
+        new_hits: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        for group in by_key.values():
+            if len(group) == 1:
+                win = group[0][1]
+                new_scores[win] = scores[win]
+                if win in match_reasons:
+                    new_reasons[win] = match_reasons[win]
+                if win in video_hits:
+                    new_hits[win] = video_hits[win]
+                continue
+            max_sc = max(scores[mid] for _, mid in group)
+            # Mezi téměř rovnocennými skóre (např. délková normalizace BM25) má přednost originál s EXIF/GPS
+            near = [(meta_rank, mid) for (_, *meta_rank), mid in group if scores[mid] >= max_sc - 0.05]
+            near.sort(key=lambda x: x[0], reverse=True)
+            win = near[0][1]
+            new_scores[win] = max_sc
+            merged_reasons: set = set()
+            for _, mid in group:
+                if mid in match_reasons:
+                    merged_reasons.update(match_reasons[mid])
+            if merged_reasons:
+                new_reasons[win] = merged_reasons
+            if video_hits.get(win):
+                new_hits[win] = video_hits[win]
+            else:
+                for _, mid in group:
+                    if video_hits.get(mid):
+                        new_hits[win] = video_hits[mid]
+                        break
+        return new_scores, new_reasons, new_hits
+
     def matching_ids(self, sq: SearchQuery) -> List[int]:
         """Všechna média odpovídající dotazu a filtrům, seřazená podle shody."""
         rank_key = self._rank_key(sq)
@@ -926,6 +1002,25 @@ class SearchEngine:
         if cached is None:  # bez textového dotazu, nebo nic nenalezeno
             if (sq.q or "").strip() or (sq.sound or "").strip():
                 return []
+            if sq.hide_duplicates:
+                conn = self.db._get_conn()
+                where_sql, params, _, _, _ = self._build_filter_where(sq)
+                rows = conn.execute(
+                    f"""
+                    WITH dedup AS (
+                        SELECT m.id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY {DEDUP_KEY_SQL}
+                                   ORDER BY {DEDUP_REP_ORDER_SQL}
+                               ) AS _rn
+                        FROM media_files m
+                        WHERE {where_sql}
+                    )
+                    SELECT id FROM dedup WHERE _rn = 1
+                    """,
+                    tuple(params),
+                ).fetchall()
+                return [int(r["id"]) for r in rows]
             return self._filter_candidate_media_ids(sq, collect_video_hits=False)[0]
         scores = cached[0]
         return sorted(scores, key=lambda m: -scores[m])
@@ -938,17 +1033,85 @@ class SearchEngine:
         approx = 0
 
         if self._is_unfiltered_map_query(sq):
-            # Rychlá cesta: 1 indexovaný SQL dotaz místo načítání všech ID a 30+ dotazů IN (...)
-            total_all = int(conn.execute("SELECT COUNT(*) FROM media_files WHERE status = 'ok'").fetchone()[0])
+            if sq.hide_duplicates:
+                total_all = int(
+                    conn.execute(f"SELECT COUNT(DISTINCT {DEDUP_KEY_SQL}) FROM media_files m WHERE m.status = 'ok'").fetchone()[0]
+                )
+                cur = conn.execute(
+                    f"""
+                    WITH dedup AS (
+                        SELECT m.id, m.gps_lat, m.gps_lon, m.media_type, m.taken_at, m.thumb_rel_path,
+                               m.gps_source, m.gps_accuracy_m, {ORIGIN_SQL} AS origin,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY {DEDUP_KEY_SQL}
+                                   ORDER BY {DEDUP_REP_ORDER_SQL}
+                               ) AS _rn
+                        FROM media_files m
+                        WHERE m.status = 'ok' AND m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL
+                          AND NOT (m.gps_lat = 0 AND m.gps_lon = 0)
+                    )
+                    SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path, gps_source, gps_accuracy_m, origin
+                    FROM dedup
+                    WHERE _rn = 1
+                    ORDER BY taken_at DESC
+                    """
+                )
+            else:
+                total_all = int(conn.execute("SELECT COUNT(*) FROM media_files WHERE status = 'ok'").fetchone()[0])
+                cur = conn.execute(
+                    f"""
+                    SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path, gps_source, gps_accuracy_m,
+                           {ORIGIN_SQL} AS origin
+                    FROM media_files m
+                    WHERE status = 'ok' AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL
+                      AND NOT (gps_lat = 0 AND gps_lon = 0)
+                    ORDER BY taken_at DESC
+                    """
+                )
+            for r in cur:
+                total_gps += 1
+                est = r["gps_source"] in ("nearby", "area", "track")
+                if est:
+                    approx += 1
+                if len(points) < max_points:
+                    points.append(
+                        [int(r["id"]), round(float(r["gps_lat"]), 6), round(float(r["gps_lon"]), 6),
+                         "v" if r["media_type"] == "video" else "p", (r["taken_at"] or "")[:10], r["thumb_rel_path"],
+                         int(r["gps_accuracy_m"] or 1) if est else 0,
+                         int(r["origin"] != CAMERA)]
+                    )
+            return {
+                "points": points,
+                "total": total_gps,
+                "without_gps": max(0, total_all - total_gps),
+                "approx": approx,
+                "fields": ["id", "lat", "lon", "type", "date", "thumb", "approx_m", "foreign"],
+            }
+
+        if not (sq.q or "").strip() and not (sq.sound or "").strip() and sq.hide_duplicates:
+            where_sql, params, _, _, _ = self._build_filter_where(sq)
+            total_all = int(
+                conn.execute(f"SELECT COUNT(DISTINCT {DEDUP_KEY_SQL}) FROM media_files m WHERE {where_sql}", tuple(params)).fetchone()[0]
+            )
             cur = conn.execute(
                 f"""
-                SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path, gps_source, gps_accuracy_m,
-                       {ORIGIN_SQL} AS origin
-                FROM media_files m
-                WHERE status = 'ok' AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL
-                  AND NOT (gps_lat = 0 AND gps_lon = 0)
+                WITH dedup AS (
+                    SELECT m.id, m.gps_lat, m.gps_lon, m.media_type, m.taken_at, m.thumb_rel_path,
+                           m.gps_source, m.gps_accuracy_m, {ORIGIN_SQL} AS origin,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY {DEDUP_KEY_SQL}
+                               ORDER BY {DEDUP_REP_ORDER_SQL}
+                           ) AS _rn
+                    FROM media_files m
+                    WHERE {where_sql} AND m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL
+                      AND NOT (m.gps_lat = 0 AND m.gps_lon = 0)
+                )
+                SELECT id, gps_lat, gps_lon, media_type, taken_at, thumb_rel_path, gps_source, gps_accuracy_m, origin
+                FROM dedup
+                WHERE _rn = 1
                 ORDER BY taken_at DESC
-                """
+                """,
+                tuple(params),
             )
             for r in cur:
                 total_gps += 1
@@ -970,7 +1133,7 @@ class SearchEngine:
                 "fields": ["id", "lat", "lon", "type", "date", "thumb", "approx_m", "foreign"],
             }
 
-        if (sq.q or "").strip():
+        if (sq.q or "").strip() or (sq.sound or "").strip():
             # Stačí ID: karty výsledků (náhledy, osoby, předměty) mapa nepotřebuje a jejich skládání trvalo sekundy
             ids = self.matching_ids(replace(sq, view="files"))
         else:
@@ -1009,11 +1172,21 @@ class SearchEngine:
     def map_places(self, limit: int = 2000) -> List[Dict[str, Any]]:
         """Města a státy z indexu s ohraničením na mapě — pro skok na místo i bez internetu."""
         rows = self.db._get_conn().execute(
-            """
+            f"""
+            WITH dedup AS (
+                SELECT m.city, m.admin1, m.country, m.gps_lat, m.gps_lon,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY {DEDUP_KEY_SQL}
+                           ORDER BY {DEDUP_REP_ORDER_SQL}
+                       ) AS _rn
+                FROM media_files m
+                WHERE m.status = 'ok' AND m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL
+                  AND NOT (m.gps_lat = 0 AND m.gps_lon = 0)
+            )
             SELECT city, admin1, country, COUNT(*) AS n, MIN(gps_lat) AS s, MIN(gps_lon) AS w,
                    MAX(gps_lat) AS nn, MAX(gps_lon) AS e
-            FROM media_files
-            WHERE status = 'ok' AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL AND NOT (gps_lat = 0 AND gps_lon = 0)
+            FROM dedup
+            WHERE _rn = 1
             GROUP BY city, admin1, country
             """
         ).fetchall()
@@ -1440,6 +1613,8 @@ class SearchEngine:
                 "view": sq.view,
                 "items": [],
             }
+        if sq.hide_duplicates:
+            scores, match_reasons, video_hits = self._dedup_ranked(conn, scores, match_reasons, video_hits)
         self._rank_cache_put(rank_key, (scores, match_reasons, video_hits, mode, query_text, visual_active))
         return self._build_results(sq, conn, scores, match_reasons, video_hits, mode, query_text, visual_active)
 
@@ -1629,42 +1804,99 @@ class SearchEngine:
     def _fast_filtered_search(self, conn: Any, sq: SearchQuery, mode: str) -> Dict[str, Any]:
         """Přímý SQL dotaz s COUNT(*) + ORDER BY + LIMIT/OFFSET pro čisté filtry (osoby, předměty, místo, čas…)."""
         where_sql, params, clean_objects, clean_pids, clean_coids = self._build_filter_where(sq)
-        total_count = int(
-            conn.execute(f"SELECT COUNT(*) FROM media_files m WHERE {where_sql}", tuple(params)).fetchone()[0]
-        )
-        if total_count == 0:
-            return {
-                "total": 0,
-                "limit": sq.limit,
-                "offset": sq.offset,
-                "mode": mode,
-                "query": "",
-                "visual_active": False,
-                "view": "files",
-                "items": [],
-            }
-
         sort_mode = (sq.sort or "relevance").lower().strip()
-        if sort_mode == "oldest":
-            order_sql = "CASE WHEN m.taken_at IS NULL OR m.taken_at = '' THEN '9999-99-99' ELSE m.taken_at END ASC, m.id ASC"
-        elif sort_mode == "largest":
-            order_sql = "m.file_size DESC, COALESCE(m.taken_at, '') DESC, m.id DESC"
-        else:
-            order_sql = "COALESCE(m.taken_at, '') DESC, m.id DESC"
+        if sq.hide_duplicates:
+            if sort_mode == "oldest":
+                order_sql = "CASE WHEN taken_at IS NULL OR taken_at = '' THEN '9999-99-99' ELSE taken_at END ASC, id ASC"
+            elif sort_mode == "largest":
+                order_sql = "file_size DESC, COALESCE(taken_at, '') DESC, id DESC"
+            else:
+                order_sql = "COALESCE(taken_at, '') DESC, id DESC"
 
-        rows = conn.execute(
-            f"""
-            SELECT
-                m.id, m.source_id, m.rel_path, m.folder, m.filename, m.media_type, m.file_size,
-                m.width, m.height, m.duration_sec, m.fps, m.taken_at, m.camera_model,
-                m.city, m.country, m.ocr_text, m.thumb_rel_path
-            FROM media_files m
-            WHERE {where_sql}
-            ORDER BY {order_sql}
-            LIMIT ? OFFSET ?
-            """,
-            tuple(params) + (int(sq.limit), int(sq.offset)),
-        ).fetchall()
+            rows = conn.execute(
+                f"""
+                WITH dedup AS (
+                    SELECT
+                        m.id, m.source_id, m.rel_path, m.folder, m.filename, m.media_type, m.file_size,
+                        m.width, m.height, m.duration_sec, m.fps, m.taken_at, m.camera_model,
+                        m.city, m.country, m.ocr_text, m.thumb_rel_path,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY {DEDUP_KEY_SQL}
+                            ORDER BY {DEDUP_REP_ORDER_SQL}
+                        ) AS _rn
+                    FROM media_files m
+                    WHERE {where_sql}
+                )
+                SELECT
+                    id, source_id, rel_path, folder, filename, media_type, file_size,
+                    width, height, duration_sec, fps, taken_at, camera_model,
+                    city, country, ocr_text, thumb_rel_path,
+                    COUNT(*) OVER () AS _total_count
+                FROM dedup
+                WHERE _rn = 1
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                tuple(params) + (int(sq.limit), int(sq.offset)),
+            ).fetchall()
+            if rows:
+                total_count = int(rows[0]["_total_count"])
+            elif sq.offset > 0:
+                total_count = int(
+                    conn.execute(
+                        f"SELECT COUNT(DISTINCT {DEDUP_KEY_SQL}) FROM media_files m WHERE {where_sql}",
+                        tuple(params),
+                    ).fetchone()[0]
+                )
+            else:
+                total_count = 0
+            if total_count == 0:
+                return {
+                    "total": 0,
+                    "limit": sq.limit,
+                    "offset": sq.offset,
+                    "mode": mode,
+                    "query": "",
+                    "visual_active": False,
+                    "view": "files",
+                    "items": [],
+                }
+        else:
+            total_count = int(
+                conn.execute(f"SELECT COUNT(*) FROM media_files m WHERE {where_sql}", tuple(params)).fetchone()[0]
+            )
+            if total_count == 0:
+                return {
+                    "total": 0,
+                    "limit": sq.limit,
+                    "offset": sq.offset,
+                    "mode": mode,
+                    "query": "",
+                    "visual_active": False,
+                    "view": "files",
+                    "items": [],
+                }
+
+            if sort_mode == "oldest":
+                order_sql = "CASE WHEN m.taken_at IS NULL OR m.taken_at = '' THEN '9999-99-99' ELSE m.taken_at END ASC, m.id ASC"
+            elif sort_mode == "largest":
+                order_sql = "m.file_size DESC, COALESCE(m.taken_at, '') DESC, m.id DESC"
+            else:
+                order_sql = "COALESCE(m.taken_at, '') DESC, m.id DESC"
+
+            rows = conn.execute(
+                f"""
+                SELECT
+                    m.id, m.source_id, m.rel_path, m.folder, m.filename, m.media_type, m.file_size,
+                    m.width, m.height, m.duration_sec, m.fps, m.taken_at, m.camera_model,
+                    m.city, m.country, m.ocr_text, m.thumb_rel_path
+                FROM media_files m
+                WHERE {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                tuple(params) + (int(sq.limit), int(sq.offset)),
+            ).fetchall()
 
         meta_rows: Dict[int, Any] = {}
         page: List[Tuple[int, Optional[Dict[str, Any]], float]] = []
@@ -1872,8 +2104,12 @@ class SearchEngine:
         ok = np.zeros(int(max(ids.max(), fi.media.max())) + 2, dtype=bool)
         ok[ids] = True
         ok[-1] = False
-        # Bez samotné předlohy a jejího okolí
-        own = fi.media == int(media_id)
+        # Bez samotné předlohy a jejího okolí (ani duplicitních kopií téhož souboru)
+        if sq.hide_duplicates:
+            own_ids = self.db._dup_media_ids(conn, [int(media_id)])
+            own = np.isin(fi.media, list(own_ids)) if len(own_ids) > 1 else (fi.media == int(media_id))
+        else:
+            own = fi.media == int(media_id)
         if ref_ts is not None:
             own &= np.isnan(fi.ts) | (np.abs(fi.ts - ref_ts) <= 6.0)
         allowed = np.flatnonzero(ok[fi.media] & ~own)
@@ -1896,6 +2132,8 @@ class SearchEngine:
                                         "score": float(raw)})
         if not scores:
             return empty
+        if sq.hide_duplicates:
+            scores, reasons, video_hits = self._dedup_ranked(conn, scores, reasons, video_hits)
         sq.sort = "relevance"
         res = self._build_results(sq, conn, scores, reasons, video_hits, "similar", "podobné", True, semantic=True)
         res["query"] = ""

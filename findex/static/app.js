@@ -10671,8 +10671,8 @@
     pollPreview();
   }
 
-  // --- Import z telefonu (kabel, Přenos souborů) a z karty fotoaparátu Sony ---
-  const phoneUi = { camera: false, devices: [], timer: null, status: null, readyKey: null, dupsFor: null, history: [] };
+  // --- Import z telefonu (kabel, Přenos souborů), z karty fotoaparátu Sony a z dronu DJI ---
+  const phoneUi = { mode: "phone", camera: false, drone: false, devices: [], timer: null, status: null, readyKey: null, dupsFor: null, history: [] };
 
   function pluralWord(n, one, few, many) {
     return n === 1 ? one : n >= 2 && n <= 4 ? few : many;
@@ -10686,20 +10686,36 @@
     return `${n.toLocaleString("cs-CZ", { maximumFractionDigits: i === 0 || n >= 100 ? 0 : 1 })} ${units[i]}`;
   }
 
-  /** Texty okna podle toho, jestli se importuje z telefonu, nebo z karty foťáku. */
-  function phoneTexts(camera) {
-    phoneUi.camera = Boolean(camera);
-    $$("#phone-modal [data-camera]").forEach((el) => {
+  /** Texty okna podle toho, jestli se importuje z telefonu, z karty foťáku Sony, nebo z dronu DJI. */
+  function phoneTexts(mode) {
+    const m = mode === true ? "camera" : mode === false ? "phone" : (mode || "phone");
+    phoneUi.mode = m;
+    phoneUi.camera = m === "camera";
+    phoneUi.drone = m === "drone";
+    $$("#phone-modal [data-camera], #phone-modal [data-drone]").forEach((el) => {
       if (el.dataset.phone === undefined) el.dataset.phone = el.textContent;
-      el.textContent = phoneUi.camera ? el.dataset.camera : el.dataset.phone;
+      el.textContent = m === "drone" ? (el.dataset.drone ?? el.dataset.camera ?? el.dataset.phone)
+        : m === "camera" ? (el.dataset.camera ?? el.dataset.phone)
+        : el.dataset.phone;
     });
     $$("#ph-mode .seg-btn").forEach((b) => {
-      const on = (b.dataset.mode === "camera") === phoneUi.camera;
+      const on = b.dataset.mode === m;
       b.classList.toggle("active", on);
       b.setAttribute("aria-pressed", String(on));
     });
-    $("#ph-howto-phone").classList.toggle("hidden", phoneUi.camera);
-    $("#ph-howto-camera").classList.toggle("hidden", !phoneUi.camera);
+    $("#ph-howto-phone").classList.toggle("hidden", m !== "phone");
+    $("#ph-howto-camera").classList.toggle("hidden", m !== "camera");
+    $("#ph-howto-drone").classList.toggle("hidden", m !== "drone");
+    const destEl = $("#ph-dest");
+    if (destEl) {
+      destEl.placeholder = m === "drone" ? "např. E:\\Fotky\\Dron DJI"
+        : m === "camera" ? "např. E:\\Fotky\\Sony" : "např. E:\\Fotky\\Telefon";
+    }
+    const findEl = $("#ph-find-name");
+    if (findEl) {
+      findEl.placeholder = m === "drone" ? "DJI_0001.MP4"
+        : m === "camera" ? "DSC00001.JPG" : "IMG_20240403_144715.jpg";
+    }
   }
 
   function phoneShow(step) {
@@ -10760,9 +10776,18 @@
 
   function renderPhoneDevices() {
     const ul = $("#ph-devices");
-    // Karta Sony první, když se importuje z foťáku; v režimu telefonu naopak až nakonec
-    phoneUi.devices.sort((a, b) => (Boolean(b.camera) - Boolean(a.camera)) * (phoneUi.camera ? 1 : -1));
+    const rank = (d) => {
+      const dm = d.mode || (d.camera ? "camera" : d.drone ? "drone" : "phone");
+      if (dm === phoneUi.mode) return 0;
+      return dm === "phone" ? 1 : 2;
+    };
+    phoneUi.devices.sort((a, b) => rank(a) - rank(b));
     if (!phoneUi.devices.length) {
+      if (phoneUi.drone) {
+        ul.innerHTML = `<li class="ph-device"><span class="muted-sm">Žádná karta ani dron DJI nenalezeny. Vložte microSD kartu do čtečky,
+          nebo <strong>zapněte dron DJI Mini 2 SE</strong>, připojte ho datovým USB-C kabelem a klikněte na <em>Hledat znovu</em>.</span></li>`;
+        return;
+      }
       if (phoneUi.camera) {
         ul.innerHTML = `<li class="ph-device"><span class="muted-sm">Žádná karta nenalezena. Vložte kartu do čtečky (nebo foťák v režimu
           <strong>Mass Storage</strong>) a klikněte na <em>Hledat znovu</em>.</span></li>`;
@@ -10779,7 +10804,7 @@
         </div>
         ${d.camera && d.kind === "mtp" && !d.locked ? `<div class="ph-locked">Foťák je připojený v režimu MTP a nemusí ukázat všechna videa. V jeho menu nastavte <strong>USB Connection → Mass Storage</strong>, znovu ho připojte a klikněte na Hledat znovu.</div>` : ""}
         ${d.locked
-          ? `<div class="ph-locked">${phoneUi.camera ? "Zařízení neukazuje žádné úložiště. U foťáku nastavte USB Connection → Mass Storage a klikněte na Hledat znovu." : `Telefon je zamčený nebo se jen nabíjí — odemkněte ho, zvolte Přenos souborů a klikněte na Hledat znovu.`}</div>`
+          ? `<div class="ph-locked">${phoneUi.drone ? "Dron neukazuje žádné úložiště. Zkontrolujte, že je v něm vložená microSD karta a dron je zapnutý, pak klikněte na Hledat znovu." : phoneUi.camera ? "Zařízení neukazuje žádné úložiště. U foťáku nastavte USB Connection → Mass Storage a klikněte na Hledat znovu." : "Telefon je zamčený nebo se jen nabíjí — odemkněte ho, zvolte Přenos souborů a klikněte na Hledat znovu."}</div>`
           : `<div class="ph-storages">${(d.storages || []).map((s, j) =>
               `<button type="button" class="btn-primary btn-xs" data-dev="${i}" data-st="${j}">${icon("scan")}${escHtml(s.name)}</button>`).join("")}</div>`}
       </li>`).join("");
@@ -10839,7 +10864,7 @@
     const s = st.summary || {};
     $("#ph-summary").innerHTML = `
       <div><b>${(s.photos || 0).toLocaleString("cs-CZ")}</b><span>fotek${s.raw ? ` · z toho ${s.raw.toLocaleString("cs-CZ")} RAW` : ""}</span></div>
-      <div><b>${(s.videos || 0).toLocaleString("cs-CZ")}</b><span>videí</span></div>
+      <div><b>${(s.videos || 0).toLocaleString("cs-CZ")}</b><span>videí${s.srt ? ` · z toho ${s.srt.toLocaleString("cs-CZ")} s GPS (.SRT)` : ""}</span></div>
       <div><b>${fmtBytes(s.bytes)}</b><span>celkem · ${escHtml(st.device || "telefon")}</span></div>
       ${s.known ? `<div><b class="ph-known">${s.known.toLocaleString("cs-CZ")}</b><span id="ph-known-note">už dříve zkopírováno</span></div>` : ""}`;
     updatePhoneKnownNote();
@@ -10860,9 +10885,12 @@
     $("#ph-months").innerHTML = (s.months || []).map((m) => `<tr><th scope="row">${escHtml(m.month)}</th><td>${fmt(m.files)}</td>
       <td>${fmt(m.known)}</td><td>${fmt(m.files - m.known)}</td></tr>`).join("");
     const noVideo = st.camera && s.files && !s.videos;
-    $("#ph-camera-note").classList.toggle("hidden", !noVideo);
+    const emptyDrone = st.drone && !s.files;
+    $("#ph-camera-note").classList.toggle("hidden", !(noVideo || emptyDrone));
     $("#ph-camera-note").textContent = noVideo
-      ? "Na kartě nejsou žádná videa (prohledala se celá, i PRIVATE a MP_ROOT). Pokud tam být mají, nastavte ve foťáku USB Connection → Mass Storage nebo vložte kartu do čtečky." : "";
+      ? "Na kartě nejsou žádná videa (prohledala se celá, i PRIVATE a MP_ROOT). Pokud tam být mají, nastavte ve foťáku USB Connection → Mass Storage nebo vložte kartu do čtečky."
+      : emptyDrone
+      ? "Na kartě dronu DJI nejsou žádné fotky ani videa (prohledala se celá složka DCIM)." : "";
     const bad = st.incomplete || [];
     $("#ph-incomplete").classList.toggle("hidden", !bad.length);
     $("#ph-incomplete").innerHTML = bad.length ? `<strong>Telefon nevydal všechny soubory</strong>
@@ -10981,7 +11009,8 @@
 
   function renderPhoneStatus(st, prev) {
     const stage = st.stage;
-    if (stage !== "idle" && Boolean(st.camera) !== phoneUi.camera) phoneTexts(st.camera);
+    const stMode = st.mode || (st.camera ? "camera" : st.drone ? "drone" : "phone");
+    if (stage !== "idle" && stMode !== phoneUi.mode) phoneTexts(stMode);
     if (stage === "idle") {
       phoneShow("device");
       return;
@@ -11014,15 +11043,16 @@
       return;
     }
     if ((stage === "error" || stage === "stopped") && !st.import_id) {
-      // chyba při připojování / procházení telefonu
+      // chyba při připojování / procházení zařízení
       phoneShow("device");
       if (stage === "error") $("#ph-notes").textContent = st.error || "";
       loadPhoneDevices();
-      if (stage === "error" && (!prev || prev.stage !== "error")) showToast(st.error || "Telefon se nepodařilo načíst", "err");
+      if (stage === "error" && (!prev || prev.stage !== "error")) showToast(st.error || "Zařízení se nepodařilo načíst", "err");
       return;
     }
+    const disconnectWhat = st.drone ? "kartu / dron" : st.camera ? "kartu" : "telefon";
     if (prev && !prev.safe_to_disconnect && st.safe_to_disconnect) {
-      showToast(`Kopírování dokončeno — ${st.camera ? "kartu" : "telefon"} můžete odpojit`, "ok");
+      showToast(`Kopírování dokončeno — ${disconnectWhat} můžete odpojit`, "ok");
     }
     if (!st.safe_to_disconnect) {
       phoneShow("copy");
@@ -11033,7 +11063,10 @@
       $("#ph-fill").style.width = `${pct}%`;
       $("#ph-current").textContent = stage === "disk_scan"
         ? `${st.disk_root || ""} — zatím ${st.disk_files.toLocaleString("cs-CZ")} fotek a videí`
-        : stage === "reconnecting" ? (st.camera ? "Připojte foťák. Import pak sám pokračuje." : "Připojte a odemkněte telefon (Přenos souborů). Import pak sám pokračuje.")
+        : stage === "reconnecting"
+          ? (st.drone ? "Připojte a zapněte dron DJI (nebo vložte kartu). Import pak sám pokračuje."
+            : st.camera ? "Připojte foťák. Import pak sám pokračuje."
+            : "Připojte a odemkněte telefon (Přenos souborů). Import pak sám pokračuje.")
         : `${st.done.toLocaleString("cs-CZ")} / ${st.total.toLocaleString("cs-CZ")}${st.current ? " · " + st.current : ""}`;
       $("#ph-stat-copied").textContent = st.copied.toLocaleString("cs-CZ");
       $("#ph-stat-dup").textContent = (st.skipped_duplicates + st.skipped_known).toLocaleString("cs-CZ");
@@ -11050,7 +11083,7 @@
     phoneShow("done");
     const stage = st.stage;
     const ok = stage === "done" || st.running;
-    const what = st.camera ? "kartu" : "telefon";
+    const what = st.drone ? "kartu / dron" : st.camera ? "kartu" : "telefon";
     $("#ph-disconnect").classList.toggle("warn", !ok);
     $("#ph-done-title").textContent = stage === "done" || st.running
       ? `Hotovo — ${what} můžete odpojit`
@@ -11200,7 +11233,10 @@
           $("#ph-dest-info").textContent = "";
         } else {
           const name = res.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || res.path;
-          startPhoneScan({ kind: "fs", path: res.path, device_name: name, camera_expected: phoneUi.camera }, null);
+          startPhoneScan({
+            kind: "fs", path: res.path, device_name: name,
+            camera_expected: phoneUi.camera, drone_expected: phoneUi.drone, mode: phoneUi.mode,
+          }, null);
         }
       } catch (e) {
         showToast(`${e.message} — zadejte cestu ručně.`, "err");
@@ -11225,7 +11261,7 @@
         showToast(err.message, "err");
       }
     }));
-    $("#geo-from-phone").addEventListener("click", () => { $("#index-modal").classList.add("hidden"); phoneTexts(false); openPhoneModal(); });
+    $("#geo-from-phone").addEventListener("click", () => { $("#index-modal").classList.add("hidden"); phoneTexts("phone"); openPhoneModal(); });
     $("#geo-why-body").addEventListener("click", async (e) => {
       const b = e.target.closest("button[data-media]");
       if (!b) return;
@@ -11242,7 +11278,7 @@
     $("#ph-mode").addEventListener("click", (e) => {
       const b = e.target.closest("button[data-mode]");
       if (!b) return;
-      phoneTexts(b.dataset.mode === "camera");
+      phoneTexts(b.dataset.mode);
       $("#ph-notes").textContent = "";
       renderPhoneDevices();
     });
@@ -11257,7 +11293,8 @@
       if (!d || !s) return;
       startPhoneScan({
         kind: d.kind, device_path: d.device_path || "", device_name: d.name,
-        storage: s.id, storage_name: s.name, path: d.kind === "fs" ? s.id : "", camera_expected: phoneUi.camera,
+        storage: s.id, storage_name: s.name, path: d.kind === "fs" ? s.id : "",
+        camera_expected: phoneUi.camera, drone_expected: phoneUi.drone, mode: phoneUi.mode,
       }, b);
     });
     $("#ph-folders").addEventListener("change", updatePhoneStartText);

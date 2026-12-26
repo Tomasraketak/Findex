@@ -1,5 +1,6 @@
 """
-Import fotek a videí z telefonu připojeného kabelem (režim „Přenos souborů“) a z karty fotoaparátu Sony.
+Import fotek a videí z telefonu připojeného kabelem (režim „Přenos souborů“), z karty fotoaparátu Sony
+a z dronu DJI (Mini 2 SE, Mini 2/3/4, Mavic, Air — z microSD karty ve čtečce i přímo z dronu na USB-C).
 
 Karta Sony (A6300 a další Alpha) má fotky a videa na různých místech, projde se celá:
 - ``DCIM/100MSDCF`` (nebo ``DCIM/10060405`` podle data) — JPG a RAW ``.ARW``
@@ -7,14 +8,20 @@ Karta Sony (A6300 a další Alpha) má fotky a videa na různých místech, proj
 - ``PRIVATE/AVCHD/BDMV/STREAM`` — videa AVCHD (``.MTS``)
 - ``MP_ROOT/100ANV01`` — videa MP4 (i menší kopie z Dual Video REC)
 
+Karta dronu DJI (Mini 2 SE a podobné):
+- ``DCIM/100MEDIA`` (příp. ``101MEDIA``, ``DJI_001``) — fotky JPG i RAW ``.DNG``, videa ``.MP4`` / ``.MOV``
+  a doprovodné soubory ``.SRT`` s GPS telemetrií (zkopírují se k videu automaticky pro mapu)
+- ``DCIM/PANORAMA`` a ``DCIM/HYPERLAPSE`` — jednotlivé snímky pro složení (nezaškrtnuté předem)
+- ``MISC`` (``MISC/THM``, ``IDX``, ``LOG``, ``GIS``) a ``.LRF`` / ``.THM`` — miniatury a logy dronu → vynechat
+
 Zásady:
-- **Telefon se jen čte.** Žádná cesta kódu na telefonu nic nemaže, nepřesouvá ani nepřejmenovává:
-  ze souborových zdrojů se čte přes ``open(..., "rb")``, z MTP telefonu ve Windows jen kopíruje
+- **Zdrojové zařízení i karta se jen čtou.** Žádná cesta kódu nic nemaže, nepřesouvá ani nepřejmenovává:
+  ze souborových zdrojů se čte přes ``open(..., "rb")``, z MTP zařízení ve Windows jen kopíruje
   (``Folder.CopyHere`` v pomocném skriptu ``phone_mtp.ps1``).
-- **Duplicity se nekopírují** (volba, výchozí zapnuto): soubor z telefonu se porovná s celým cílovým
+- **Duplicity se nekopírují** (volba, výchozí zapnuto): soubor se porovná s celým cílovým
   diskem — nejdřív velikost, pak obsah (BLAKE2b). Soubor stejné velikosti se musí kvůli porovnání
   přenést do dočasné složky; když je obsahově shodný, smaže se jen tahle dočasná kopie. Soubory,
-  které už jednou z telefonu přišly, Findex pozná podle historie importů bez přenášení.
+  které už jednou ze stejného zařízení přišly, Findex pozná podle historie importů bez přenášení.
 - **Po kopírování** se nové soubory ještě jednou porovnají s celým diskem; nalezené duplicity se jen
   nabídnou ke smazání (smaže se vždy jen nová kopie a jen po potvrzení uživatelem).
 - Hotový soubor se objeví v cílové složce až celý (kopíruje se do skryté dočasné složky na stejném disku
@@ -88,6 +95,15 @@ CAMERA_STAGE_LABELS = {
 }
 CAMERA_DEVICE = {"name": "Fotoaparát Sony", "storage": "Paměťová karta"}
 
+# Totéž u dronu DJI (microSD karta ve čtečce nebo zapnutý dron přes USB-C)
+DRONE_STAGE_LABELS = {
+    "connecting": "Otevírám kartu / dron DJI…",
+    "scanning": "Hledám na kartě fotky a videa z dronu…",
+    "copying": "Kopíruji z dronu DJI…",
+    "reconnecting": "Dron DJI se odpojil. Čekám, až se zase připojí…",
+}
+DRONE_DEVICE = {"name": "Dron DJI", "storage": "Paměťová karta"}
+
 PS_ERRORS = {
     "DEVICE_NOT_FOUND": "Telefon nebyl nalezen — je připojený kabelem a odemčený?",
     "STORAGE_NOT_FOUND": "Úložiště telefonu nebylo nalezeno — odemkněte telefon a povolte přenos souborů.",
@@ -121,11 +137,21 @@ def is_raw(name: str) -> bool:
 _SONY_VIDEO_DIRS = {"m4root", "avchd", "mp_root", "avf_info"}
 _SONY_TOP_DIRS = {"dcim", "private", "mp_root", "m4root"}
 
+# Složky a znaky microSD karty dronu DJI (Mini 2 SE, Mini 2/3/4, Mavic, Air…)
+_DJI_TOP_DIRS = {"dcim", "misc"}
+_DJI_MEDIA_DIR_RE = re.compile(r"^(?:\d{3}media|dji_\d{3})$", re.I)
+_DJI_NUMBERED_DIR_RE = re.compile(r"^dji_\d{3}$", re.I)
+_DJI_MISC_MARKERS = {"thm", "idx", "gis", "log"}
 
-def wanted_file(rel_path: str, raw: bool) -> bool:
-    """Fotka nebo video, které se má nabídnout ke kopírování (``raw``: i RAW z fotoaparátu)."""
+
+def wanted_file(rel_path: str, raw: bool, drone: bool = False) -> bool:
+    """Fotka nebo video, které se má nabídnout ke kopírování (``raw``: i RAW z fotoaparátu nebo dronu)."""
     parts = rel_path.lower().split("/")
     if parts[-1].startswith("."):
+        return False
+    if drone and parts[0] == "misc":
+        return False
+    if "misc" in parts[:-1] and "thm" in parts[:-1]:
         return False
     kind = media_kind(parts[-1])
     if kind is None or (is_raw(parts[-1]) and not raw):
@@ -169,8 +195,66 @@ def sony_card_root(path: Path | str) -> Path:
     return p
 
 
+def _has_dji_files(folder: Path, limit: int = 200) -> bool:
+    try:
+        with os.scandir(folder) as it:
+            for i, e in enumerate(it):
+                if i >= limit:
+                    break
+                low = e.name.lower()
+                if e.is_file(follow_symlinks=False) and (low.startswith("dji_") or low.endswith((".lrf", ".srt"))):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def is_dji_card(root: Path | str) -> bool:
+    """Karta z dronu DJI (Mini 2 SE, Mini 2/3/4, Mavic, Air…) — ve čtečce i přímo v dronu na USB-C."""
+    root = Path(root)
+    if is_sony_card(root):
+        return False
+    dcim = _subdir(root, "dcim")
+    if dcim is None:
+        return False
+    misc = _subdir(root, "misc")
+    has_misc = misc is not None
+    try:
+        with os.scandir(dcim) as it:
+            names_low = {e.name.lower(): Path(e.path) for e in it if e.is_dir(follow_symlinks=False)}
+    except OSError:
+        return False
+    if any(_DJI_NUMBERED_DIR_RE.fullmatch(n) for n in names_low):
+        return True
+    media_dirs = [p for n, p in names_low.items() if _DJI_MEDIA_DIR_RE.fullmatch(n)]
+    if media_dirs:
+        if has_misc or "panorama" in names_low or "hyperlapse" in names_low:
+            return True
+        if any(_has_dji_files(p) for p in media_dirs):
+            return True
+    if "panorama" in names_low and has_misc:
+        return True
+    if misc is not None:
+        try:
+            if any(n.lower() in _DJI_MISC_MARKERS for n in os.listdir(misc)):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def dji_card_root(path: Path | str) -> Path:
+    """Kořen karty dronu DJI, i když uživatel vybral složku uvnitř (``E:\\DCIM``, ``E:\\DCIM\\100MEDIA``)."""
+    p = Path(os.path.abspath(path))
+    for cand in reversed((p, *p.parents)):
+        inside = cand == p or p.relative_to(cand).parts[0].lower() in _DJI_TOP_DIRS
+        if inside and is_dji_card(cand):
+            return cand
+    return p
+
+
 def camera_folder_info(folder: str) -> Tuple[str, bool]:
-    """Složka karty → (popis, vybrat rovnou?)."""
+    """Složka karty Sony → (popis, vybrat rovnou?)."""
     low = f"/{folder.lower()}/"
     if "/m4root/sub/" in low:
         return "náhledové kopie videí (proxy)", False
@@ -181,6 +265,18 @@ def camera_folder_info(folder: str) -> Tuple[str, bool]:
     if "/mp_root/" in low:
         return "videa MP4 (u Dual Video REC menší kopie)", True
     return ("fotky", True) if low.startswith("/dcim/") else ("", True)
+
+
+def drone_folder_info(folder: str) -> Tuple[str, bool]:
+    """Složka karty dronu DJI → (popis, vybrat rovnou?)."""
+    low = f"/{folder.lower()}/"
+    if "/panorama/" in low:
+        return "jednotlivé snímky pro složení panoramatu", False
+    if "/hyperlapse/" in low:
+        return "jednotlivé snímky pro hyperlapse", False
+    if re.search(r"/dcim/(?:\d{3}media|dji_\d{3})/", low):
+        return "fotky (JPG / DNG) a videa z dronu", True
+    return ("fotky a videa z dronu", True) if low.startswith("/dcim/") else ("", True)
 
 
 def skip_phone_dir(rel_dir: str) -> bool:
@@ -381,16 +477,20 @@ class FsBackend:
 
     kind = "fs"
 
-    def __init__(self, root: Path | str, camera: bool = False) -> None:
+    def __init__(self, root: Path | str, camera: bool = False, drone: bool = False) -> None:
         self.root = Path(root)
         self.camera = camera
+        self.drone = drone
+        self.sidecars: Dict[str, str] = {}  # lower(rel bez přípony) → relativní cesta k .SRT
         if not self.root.is_dir():
             raise PhoneImportError(f"Složka „{root}“ není dostupná.")
 
     def scan(self, stop: threading.Event, progress: Callable[[int, int], None]) -> List[PhoneFile]:
         out: List[PhoneFile] = []
+        self.sidecars = {}
         stack: List[Tuple[str, str]] = [(str(self.root), "")]
         dirs = 0
+        raw = self.camera or self.drone
         while stack:
             if stop.is_set():
                 raise ImportStopped()
@@ -405,10 +505,15 @@ class FsBackend:
                 child_rel = f"{rel}/{e.name}" if rel else e.name
                 try:
                     if e.is_dir(follow_symlinks=False):
+                        if self.drone and child_rel.lower() == "misc":
+                            continue
                         if not skip_phone_dir(child_rel):
                             stack.append((e.path, child_rel))
                     elif e.is_file(follow_symlinks=False):
-                        if not wanted_file(child_rel, raw=self.camera):
+                        if self.drone and e.name.lower().endswith(".srt") and not e.name.startswith("."):
+                            self.sidecars[os.path.splitext(child_rel)[0].lower()] = child_rel
+                            continue
+                        if not wanted_file(child_rel, raw=raw, drone=self.drone):
                             continue
                         st = e.stat(follow_symlinks=False)
                         out.append(PhoneFile(key=child_rel, rel_path=child_rel, size=int(st.st_size), mtime=float(st.st_mtime)))
@@ -435,7 +540,7 @@ class FsBackend:
                     fo.write(buf)
                     done += len(buf)
                     on_bytes(done)
-                if self.camera:  # kartu uživatel po importu nejspíš naformátuje → data opravdu na disk
+                if self.camera or self.drone:  # kartu uživatel po importu nejspíš naformátuje → data opravdu na disk
                     fo.flush()
                     os.fsync(fo.fileno())
         except ImportStopped:
@@ -448,6 +553,49 @@ class FsBackend:
             _unlink_quiet(dst)
             raise PhoneImportError(f"Soubor {f.rel_path} se nezkopíroval celý ({done} z {f.size} B).")
         return dst
+
+    def has_sidecar(self, f: PhoneFile) -> bool:
+        return self.drone and os.path.splitext(f.rel_path)[0].lower() in self.sidecars
+
+    def copy_sidecar(self, f: PhoneFile, video_target: Path, staging: Path, stop: threading.Event) -> Optional[Path]:
+        """Zkopíruje k videu doprovodný DJI ``.SRT`` soubor s GPS telemetrií (přejmenuje ho podle cílového videa)."""
+        if not self.drone or media_kind(f.name) != "video":
+            return None
+        side_rel = self.sidecars.get(os.path.splitext(f.rel_path)[0].lower())
+        if not side_rel:
+            return None
+        src = self.root / side_rel
+        if not src.is_file():
+            return None
+        dst_final = video_target.with_suffix(Path(side_rel).suffix)
+        if dst_final.exists():
+            return None
+        staging.mkdir(parents=True, exist_ok=True)
+        tmp = staging / _safe_name(dst_final.name)
+        try:
+            with open(src, "rb") as fi, open(tmp, "wb") as fo:
+                while True:
+                    if stop.is_set():
+                        raise ImportStopped()
+                    buf = fi.read(1024 * 1024)
+                    if not buf:
+                        break
+                    fo.write(buf)
+                fo.flush()
+                os.fsync(fo.fileno())
+            os.replace(tmp, dst_final)
+            try:
+                st = src.stat()
+                os.utime(dst_final, (st.st_mtime, st.st_mtime))
+            except OSError:
+                pass
+            return dst_final
+        except ImportStopped:
+            _unlink_quiet(tmp)
+            raise
+        except OSError:
+            _unlink_quiet(tmp)
+            return None
 
     def close(self) -> None:
         pass
@@ -576,8 +724,9 @@ class MtpBackend:
     kind = "mtp"
 
     def __init__(self, device_path: str, device_name: str, storage: str, helper: Optional[PsHelper] = None,
-                 camera: bool = False) -> None:
+                 camera: bool = False, drone: bool = False) -> None:
         self.camera = camera
+        self.drone = drone
         self.device_path = device_path
         self.device_name = device_name
         self.storage = storage
@@ -586,6 +735,7 @@ class MtpBackend:
         # iPhone při přenosu převádí formáty, takže velikost neodpovídá; jinde menší soubor = nedokončený
         self.exact_size = not re.search(r"iphone|ipad|apple", device_name, re.I)
         self.incomplete: List[Dict[str, Any]] = []  # složky, které telefon nevydal celé
+        self.sidecars: Dict[str, PhoneFile] = {}  # lower(rel bez přípony) → .SRT v MTP zařízení
 
     def scan(self, stop: threading.Event, progress: Callable[[int, int], None],
              known: Optional[Dict[str, Tuple[int, float]]] = None, only: Optional[List[str]] = None) -> List[PhoneFile]:
@@ -593,6 +743,8 @@ class MtpBackend:
         out: List[PhoneFile] = []
         known = known or {}
         self.incomplete = []
+        self.sidecars = {}
+        raw = self.camera or self.drone
 
         def on_msg(msg: Dict[str, Any]) -> None:
             if stop.is_set():
@@ -604,7 +756,13 @@ class MtpBackend:
                 rel = str(f.get("p") or "")
                 if not rel or skip_phone_dir(rel.rsplit("/", 1)[0] if "/" in rel else ""):
                     continue
-                if not wanted_file(rel, raw=self.camera):
+                if self.drone and rel.lower().endswith(".srt") and not rel.lower().startswith("misc/"):
+                    self.sidecars[os.path.splitext(rel)[0].lower()] = PhoneFile(
+                        key=str(f.get("i")), rel_path=rel,
+                        size=int(f.get("s") if f.get("s") is not None else -1), mtime=float(f.get("t") or 0),
+                    )
+                    continue
+                if not wanted_file(rel, raw=raw, drone=self.drone):
                     continue
                 if f.get("k") and rel in known:
                     out.append(PhoneFile(key=str(f.get("i")), rel_path=rel, size=known[rel][0], mtime=known[rel][1]))
@@ -613,8 +771,9 @@ class MtpBackend:
                                      mtime=float(f.get("t") or 0)))
             progress(int(msg.get("dirs") or 0), len(out))
 
+        exts = _DISK_EXTENSIONS | ({".srt"} if self.drone else set()) if raw else SUPPORTED_EXTENSIONS
         cmd: Dict[str, Any] = {"cmd": "scan", "device": self.device_path, "device_name": self.device_name,
-                               "storage": self.storage, "exts": sorted(_DISK_EXTENSIONS if self.camera else SUPPORTED_EXTENSIONS)}
+                               "storage": self.storage, "exts": sorted(exts)}
         if only is not None:
             cmd["only"] = sorted(set(only))
         list_file: Optional[Path] = None
@@ -670,6 +829,32 @@ class MtpBackend:
             if time.monotonic() - last_change > limit:
                 raise PhoneImportError(f"Kopírování {f.rel_path} se zastavilo — telefon se možná odpojil nebo zamkl.")
             time.sleep(0.1)
+
+    def has_sidecar(self, f: PhoneFile) -> bool:
+        return self.drone and os.path.splitext(f.rel_path)[0].lower() in self.sidecars
+
+    def copy_sidecar(self, f: PhoneFile, video_target: Path, staging: Path, stop: threading.Event) -> Optional[Path]:
+        if not self.drone or media_kind(f.name) != "video":
+            return None
+        side = self.sidecars.get(os.path.splitext(f.rel_path)[0].lower())
+        if side is None:
+            return None
+        dst_final = video_target.with_suffix(Path(side.name).suffix)
+        if dst_final.exists():
+            return None
+        try:
+            staged = self.fetch(side, staging, stop, lambda _n: None)
+            os.replace(staged, dst_final)
+            if side.mtime > 0:
+                try:
+                    os.utime(dst_final, (side.mtime, side.mtime))
+                except OSError:
+                    pass
+            return dst_final
+        except ImportStopped:
+            raise
+        except Exception:
+            return None
 
     def close(self) -> None:
         self.helper.close()
@@ -758,8 +943,12 @@ def _windows_drives() -> List[Dict[str, Any]]:
             k32.GetVolumeInformationW(ctypes.c_wchar_p(root), label_buf, 261, None, None, None, None, 0)
             has_dcim = os.path.isdir(os.path.join(root, "DCIM"))
             sony = is_sony_card(root)
-            if dtype == 2 or has_dcim or sony:
-                out.append({"root": root, "label": label_buf.value, "dcim": has_dcim, "removable": dtype == 2, "sony": sony})
+            dji = False if sony else is_dji_card(root)
+            if dtype == 2 or has_dcim or sony or dji:
+                out.append({
+                    "root": root, "label": label_buf.value, "dcim": has_dcim,
+                    "removable": dtype == 2, "sony": sony, "dji": dji,
+                })
     except Exception as exc:  # noqa: BLE001
         logger.debug("Výpis disků selhal: %s", exc)
     return out
@@ -773,7 +962,10 @@ def _posix_candidates() -> List[Dict[str, Any]]:
         for dev in sorted(gvfs.iterdir()):
             if dev.name.startswith(("mtp:", "gphoto2:")):
                 storages = [s for s in sorted(dev.iterdir()) if s.is_dir()] if dev.is_dir() else []
-                out.append({"name": dev.name.split("=", 1)[-1].replace("_", " "), "path": str(dev),
+                name = dev.name.split("=", 1)[-1].replace("_", " ")
+                sony = bool(_CAMERA_NAME.search(name))
+                dji = (not sony) and bool(_DRONE_NAME.search(name))
+                out.append({"name": name, "path": str(dev), "sony": sony, "dji": dji,
                             "storages": [{"id": str(s), "name": s.name} for s in storages]})
     user = os.environ.get("USER") or ""
     for base in (Path("/media") / user, Path("/run/media") / user, Path("/Volumes")):
@@ -781,16 +973,20 @@ def _posix_candidates() -> List[Dict[str, Any]]:
             continue
         for vol in sorted(base.iterdir()):
             sony = is_sony_card(vol)
-            if sony or (vol / "DCIM").is_dir():
-                out.append({"name": vol.name, "path": str(vol), "storages": [{"id": str(vol), "name": "Celý disk"}], "sony": sony})
+            dji = False if sony else is_dji_card(vol)
+            if sony or dji or (vol / "DCIM").is_dir():
+                out.append({"name": vol.name, "path": str(vol),
+                            "storages": [{"id": str(vol), "name": "Celý disk"}], "sony": sony, "dji": dji})
     return out
 
 
 _CAMERA_NAME = re.compile(r"\b(ILCE|ILCA|ILME|DSC|ZV)-", re.I)  # telefony Sony Xperia sem nepatří
+# Bez samotného „Mini/Air/Neo/Flip“ — to mají i telefony (iPhone mini, Galaxy Z Flip, Moto Edge Neo)
+_DRONE_NAME = re.compile(r"\b(?:DJI|MAVIC|AVATA|PHANTOM|MINI\s*2\s*SE|FC7303|FC3582|FC8482)\b", re.I)
 
 
 def list_devices(helper_factory: Optional[Callable[[], PsHelper]] = None) -> Dict[str, Any]:
-    """Telefony a karty, ze kterých jde importovat."""
+    """Telefony, fotoaparáty, drony a karty, ze kterých jde importovat."""
     devices: List[Dict[str, Any]] = []
     notes: List[str] = []
     if os.name == "nt" or helper_factory is not None:
@@ -800,13 +996,18 @@ def list_devices(helper_factory: Optional[Callable[[], PsHelper]] = None) -> Dic
             res = helper.request({"cmd": "devices"}, timeout=60)
             for d in _as_list(res.get("devices")):
                 storages = [s for s in _as_list(d.get("storages")) if isinstance(s, dict)]
+                dev_name = str(d.get("name") or "Telefon")
+                is_cam = bool(_CAMERA_NAME.search(dev_name))
+                is_drn = (not is_cam) and bool(_DRONE_NAME.search(dev_name))
                 devices.append({
                     "id": "mtp:" + str(d.get("path") or ""),
                     "kind": "mtp",
-                    "name": str(d.get("name") or "Telefon"),
-                    "detail": str(d.get("type") or "Telefon / přenosné zařízení"),
+                    "name": dev_name,
+                    "detail": "Dron DJI (USB)" if is_drn else str(d.get("type") or "Telefon / přenosné zařízení"),
                     "device_path": str(d.get("path") or ""),
-                    "camera": bool(_CAMERA_NAME.search(str(d.get("name") or ""))),
+                    "camera": is_cam,
+                    "drone": is_drn,
+                    "mode": "camera" if is_cam else ("drone" if is_drn else "phone"),
                     "locked": not storages,
                     "storages": [{"id": str(s.get("name") or ""), "name": str(s.get("name") or "")} for s in storages],
                 })
@@ -818,17 +1019,32 @@ def list_devices(helper_factory: Optional[Callable[[], PsHelper]] = None) -> Dic
     if os.name == "nt":
         for drv in _windows_drives():
             label = drv["label"] or ("Vyměnitelný disk" if drv["removable"] else "Disk")
+            if drv["sony"]:
+                detail = "Karta z fotoaparátu Sony"
+            elif drv["dji"]:
+                detail = "Karta / dron DJI (Mini 2 SE…)"
+            else:
+                detail = "Paměťová karta / telefon jako disk" + (" · složka DCIM" if drv["dcim"] else "")
             devices.append({
                 "id": "fs:" + drv["root"], "kind": "fs", "name": f"{label} ({drv['root'][:2]})",
-                "detail": "Karta z fotoaparátu Sony" if drv["sony"]
-                else "Paměťová karta / telefon jako disk" + (" · složka DCIM" if drv["dcim"] else ""),
+                "detail": detail,
                 "camera": drv["sony"],
+                "drone": drv["dji"],
+                "mode": "camera" if drv["sony"] else ("drone" if drv["dji"] else "phone"),
                 "locked": False, "storages": [{"id": drv["root"], "name": "Celý disk"}],
             })
     else:
         for c in _posix_candidates():
+            sony, dji = bool(c.get("sony")), bool(c.get("dji"))
+            if sony:
+                detail = f"Karta z fotoaparátu Sony · {c['path']}"
+            elif dji:
+                detail = f"Karta / dron DJI · {c['path']}"
+            else:
+                detail = c["path"]
             devices.append({"id": "fs:" + c["path"], "kind": "fs", "name": c["name"],
-                            "detail": f"Karta z fotoaparátu Sony · {c['path']}" if c.get("sony") else c["path"], "camera": bool(c.get("sony")),
+                            "detail": detail, "camera": sony, "drone": dji,
+                            "mode": "camera" if sony else ("drone" if dji else "phone"),
                             "locked": not c["storages"], "storages": c["storages"]})
     return {"devices": devices, "notes": notes}
 
@@ -1178,14 +1394,16 @@ class PhoneImportJob:
             "index_started": False, "index_source_id": None, "speed_bps": 0, "eta_sec": None,
             "free_bytes": None, "started_at": None, "finished_at": None, "resume": None,
             "loc_offer": None, "loc": None, "loc_result": None,
-            "incomplete": [], "hidden": None, "reconnects": 0, "camera": False,
+            "incomplete": [], "hidden": None, "reconnects": 0, "camera": False, "drone": False, "mode": "phone",
         }
 
     def _set(self, **kw: Any) -> None:
         with self._lock:
             self._state.update(kw)
             if "stage" in kw:
-                labels = {**STAGE_LABELS, **(CAMERA_STAGE_LABELS if self._state["camera"] else {})}
+                extra = (CAMERA_STAGE_LABELS if self._state["camera"]
+                         else DRONE_STAGE_LABELS if self._state["drone"] else {})
+                labels = {**STAGE_LABELS, **extra}
                 self._state["stage_label"] = labels.get(kw["stage"], kw["stage"])
 
     def status(self) -> Dict[str, Any]:
@@ -1206,32 +1424,55 @@ class PhoneImportJob:
             helper = (self.helper_factory or PsHelper)()
             try:
                 return MtpBackend(str(spec.get("device_path") or ""), str(spec.get("device_name") or ""),
-                                  str(spec.get("storage") or ""), helper=helper, camera=bool(spec.get("camera")))
+                                  str(spec.get("storage") or ""), helper=helper,
+                                  camera=bool(spec.get("camera")), drone=bool(spec.get("drone")))
             except Exception:
                 helper.close()
                 raise
         path = str(spec.get("path") or spec.get("storage") or "")
         if not path:
             raise PhoneImportError("Vyberte telefon nebo složku.")
-        return FsBackend(path, camera=bool(spec.get("camera")))
+        return FsBackend(path, camera=bool(spec.get("camera")), drone=bool(spec.get("drone")))
 
     def scan(self, spec: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Připojí se k vybranému úložišti a najde v něm fotky a videa (nic nekopíruje). ``camera``: karta nebo
-        foťák Sony — vezmou se i RAW a projde se celá karta, i když uživatel ukázal jen na složku v ní.
+        Připojí se k vybranému úložišti a najde v něm fotky a videa (nic nekopíruje).
+        ``camera``: karta nebo foťák Sony; ``drone``: microSD karta nebo dron DJI (Mini 2 SE…) —
+        vezmou se i RAW (ARW/DNG), u DJI i doprovodné ``.SRT`` s GPS a projde se celá karta,
+        i když uživatel ukázal jen na složku v ní.
         """
         spec = dict(spec)
         path = str(spec.get("path") or spec.get("storage") or "")
+        camera_expected = bool(spec.get("camera_expected") or spec.get("mode") == "camera")
+        drone_expected = bool(spec.get("drone_expected") or spec.get("mode") == "drone")
         if spec.get("kind") != "mtp" and path:
-            root = sony_card_root(path)
-            spec["camera"] = is_sony_card(root)
-            if spec["camera"]:
-                spec["path"] = str(root)
-            elif spec.get("camera_expected"):
+            s_root = sony_card_root(path)
+            is_sony = is_sony_card(s_root)
+            d_root = dji_card_root(path)
+            is_dji = (not is_sony) and is_dji_card(d_root)
+            if is_sony:
+                if drone_expected:
+                    raise PhoneImportError("Tohle vypadá jako karta z fotoaparátu Sony, ne z dronu DJI. "
+                                           "Přepněte nahoře na Fotoaparát Sony.")
+                spec["camera"], spec["drone"], spec["path"] = True, False, str(s_root)
+            elif is_dji:
+                if camera_expected:
+                    raise PhoneImportError("Tohle vypadá jako karta z dronu DJI, ne z fotoaparátu Sony. "
+                                           "Přepněte nahoře na Dron DJI.")
+                spec["camera"], spec["drone"], spec["path"] = False, True, str(d_root)
+            elif camera_expected:
                 raise PhoneImportError("Tohle nevypadá jako karta z fotoaparátu Sony: chybí složky DCIM a PRIVATE. "
                                        "Vyberte kartu samotnou (třeba E:\\).")
+            elif drone_expected:
+                raise PhoneImportError("Tohle nevypadá jako karta z dronu DJI: chybí složka DCIM/100MEDIA (nebo DJI_001). "
+                                       "Vyberte kartu samotnou (třeba E:\\), nebo zapněte dron a připojte ho USB-C kabelem.")
+            else:
+                spec["camera"], spec["drone"] = False, False
         else:
-            spec["camera"] = bool(spec.get("camera_expected") or _CAMERA_NAME.search(str(spec.get("device_name") or "")))
+            dev_name = str(spec.get("device_name") or "")
+            is_sony = bool(camera_expected or _CAMERA_NAME.search(dev_name))
+            is_dji = (not is_sony) and bool(drone_expected or _DRONE_NAME.search(dev_name))
+            spec["camera"], spec["drone"] = is_sony, is_dji
         with self._lock:
             if self.busy:
                 raise PhoneImportError("Import už běží.")
@@ -1242,7 +1483,11 @@ class PhoneImportJob:
             storage = str(spec.get("storage_name") or spec.get("storage") or "")
             if spec["camera"]:  # písmeno ani jméno karty nehrají roli, historie importů má platit pro všechny
                 name, storage = CAMERA_DEVICE["name"], CAMERA_DEVICE["storage"]
+            elif spec["drone"]:
+                name, storage = DRONE_DEVICE["name"], DRONE_DEVICE["storage"]
             self._state["camera"] = spec["camera"]
+            self._state["drone"] = spec["drone"]
+            self._state["mode"] = "camera" if spec["camera"] else ("drone" if spec["drone"] else "phone")
             self._device = {"name": name, "storage": storage, "kind": spec.get("kind")}
             self._spec = dict(spec)
             self._hits = {}
@@ -1381,10 +1626,13 @@ class PhoneImportJob:
             m = months.setdefault(file_month(f), {"files": 0, "known": 0})
             m["files"] += 1
             m["known"] += int(f.rel_path in self._hits)
+        has_sc = getattr(self._backend, "has_sidecar", None)
+        n_srt = sum(1 for f in files if media_kind(f.name) == "video" and has_sc is not None and has_sc(f))
         return {
             "files": len(files), "photos": photos, "videos": len(files) - photos,
             "bytes": size, "size_human": format_bytes_human(size), "known": n_known,
             "raw": sum(1 for f in files if is_raw(f.name)),
+            "srt": n_srt,
             "months": [{"month": k, **months[k]} for k in sorted(months, reverse=True)],
         }
 
@@ -1401,7 +1649,12 @@ class PhoneImportJob:
         for g in out:
             g["size_human"] = format_bytes_human(g["bytes"])
             g["label"] = g["folder"] or "(kořen úložiště)"
-            g["note"], g["preselect"] = camera_folder_info(g["folder"]) if self._state["camera"] else ("", True)
+            if self._state["camera"]:
+                g["note"], g["preselect"] = camera_folder_info(g["folder"])
+            elif self._state["drone"]:
+                g["note"], g["preselect"] = drone_folder_info(g["folder"])
+            else:
+                g["note"], g["preselect"] = "", True
         return out
 
     def start(
@@ -1459,8 +1712,8 @@ class PhoneImportJob:
 
     def _location_offer(self, files: List[PhoneFile]) -> Optional[Dict[str, Any]]:
         """Kolika souborům archivu bez polohy odpovídá něco v telefonu (podle názvu a času, bez čtení telefonu)."""
-        if self._state["camera"]:
-            return None  # fotoaparát polohu neukládá
+        if self._state["camera"] or self._state["drone"]:
+            return None  # platí jen pro originály v telefonu (u dronu se GPS zkopíruje přímo s EXIF / .SRT)
         try:
             matches = self._location_matches(files)
         except Exception as exc:  # noqa: BLE001 — nabídka navíc nesmí shodit import
@@ -1720,6 +1973,13 @@ class PhoneImportJob:
                         os.utime(target, (f.mtime, f.mtime))
                     except OSError:
                         pass
+                if media_kind(f.name) == "video" and hasattr(self._backend, "copy_sidecar"):
+                    try:
+                        self._backend.copy_sidecar(f, target, staging, self._stop)
+                    except ImportStopped:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 — doprovodný .SRT nesmí shodit import videa
+                        logger.debug("Kopírování doprovodného .SRT pro %s selhalo: %s", f.rel_path, exc)
                 taken.add(os.path.normcase(str(target)))
                 row_id = self._record(import_id, f, "copied", dest=target, size=size)
                 new_files.append((row_id, target, f))

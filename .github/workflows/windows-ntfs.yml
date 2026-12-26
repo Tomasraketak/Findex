@@ -9,6 +9,7 @@ on:
       - "findex/phone_import.py"
       - "tests/test_link_*.py"
       - "tests/test_sony_import.py"
+      - "tests/test_dji_import.py"
       - ".github/workflows/windows-ntfs.yml"
   workflow_dispatch:
 permissions:
@@ -33,7 +34,7 @@ jobs:
         run: |
           powershell -Command "Get-Volume -DriveLetter ((Get-Item \$env:TEMP).PSDrive.Name) | ForEach-Object { '::notice::Disk s testy: ' + \$_.FileSystemType }"
           set +e
-          python -m pytest -q -s -p no:warnings tests/test_link_safety.py tests/test_link_duplicates.py tests/test_link_unplug_windows.py tests/test_sony_import.py > vysledek.txt 2>&1
+          python -m pytest -q -s -p no:warnings tests/test_link_safety.py tests/test_link_duplicates.py tests/test_link_unplug_windows.py tests/test_sony_import.py tests/test_dji_import.py > vysledek.txt 2>&1
           rc=$?
           cat vysledek.txt
           grep "^VYSLEDEK" vysledek.txt | sed 's/^/::notice::/'

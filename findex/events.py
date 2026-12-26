@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from findex.ai_text import folder_context
 from findex.coco_cz import strip_diacritics
 from findex.czech import fold
-from findex.db import FindexDB, utc_now_iso
+from findex.db import DEDUP_KEY_SQL, FindexDB, utc_now_iso
 
 MIN_EVENT_MEDIA = 3
 NOT_EVENT_ORIGINS = ("screenshot", "chat", "social")
@@ -306,10 +306,11 @@ def rebuild_events(
     old_of: Dict[int, int] = {int(r["media_id"]): int(r["event_id"]) for r in conn.execute("SELECT media_id, event_id FROM event_media")}
     old_events = {int(r["id"]): r for r in conn.execute("SELECT * FROM events WHERE COALESCE(dismissed, 0) = 0")}
     raw = conn.execute(
-        """
+        f"""
         SELECT m.id, m.taken_at, m.gps_lat, m.gps_lon, m.city, m.country, m.country_code, m.folder, m.media_type,
                COALESCE(m.duration_sec, 0) AS dur, a.quality, m.taken_at_source,
-               media_origin(m.filename, m.folder, m.camera_model, m.media_type) AS origin
+               media_origin(m.filename, m.folder, m.camera_model, m.media_type) AS origin,
+               {DEDUP_KEY_SQL} AS dkey
         FROM media_files m LEFT JOIN media_analysis a ON a.media_id = m.id
         WHERE m.status = 'ok' AND m.taken_at IS NOT NULL AND m.taken_at != ''
         """
@@ -330,6 +331,7 @@ def rebuild_events(
             continue
         rows.append({
             "id": mid,
+            "dkey": str(r["dkey"]),
             "t": t,
             "lat": r["gps_lat"],
             "lon": r["gps_lon"],
@@ -344,6 +346,17 @@ def rebuild_events(
             and r["gps_lat"] is None and not r["city"],
         })
     rows.sort(key=lambda r: (r["t"], r["id"]))
+
+    def _uniq_cluster(cl: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        seen: set = set()
+        out_u: List[Dict[str, Any]] = []
+        for r in cl:
+            dk = r["dkey"]
+            if dk not in seen:
+                seen.add(dk)
+                out_u.append(r)
+        return out_u
+
     clusters = [
         c
         for c in cluster_media(
@@ -355,8 +368,8 @@ def rebuild_events(
             home_country=home_country,
             trip_max_gap_days=trip_max_gap_days,
         )
-        if len(c) >= MIN_EVENT_MEDIA
-        and (2 * sum(r["unsure"] for r in c) <= len(c) or any(old_of.get(r["id"]) in wanted for r in c))
+        if len(_uniq_cluster(c)) >= MIN_EVENT_MEDIA
+        and (2 * sum(r["unsure"] for r in _uniq_cluster(c)) <= len(_uniq_cluster(c)) or any(old_of.get(r["id"]) in wanted for r in c))
     ]
 
     # Ručně sloučené akce si svoje spojení uchovají i po budoucí indexaci / přepočtu
@@ -393,7 +406,8 @@ def rebuild_events(
     with db.transaction() as tx:
         tx.execute("DELETE FROM event_media")
         for cl in clusters:
-            name, city, country = event_name(cl)
+            ucl = _uniq_cluster(cl)
+            name, city, country = event_name(ucl)
             votes = Counter(old_of[r["id"]] for r in cl if r["id"] in old_of)
             reuse = None
             # Nejdřív preferuj ručně sloučenou akci, jinak většinovou shodu >= 50 %
@@ -406,11 +420,11 @@ def rebuild_events(
                     if eid not in used and eid in old_events and n >= len(cl) * 0.5:
                         reuse = eid
                         break
-            videos = [r for r in cl if r["type"] == "video"]
-            cover_pool = videos or cl
+            videos = [r for r in ucl if r["type"] == "video"]
+            cover_pool = videos or ucl
             cover = max(cover_pool, key=lambda r: (r["quality"] or 0.0, r["dur"]))["id"]
-            vals = (city, country, cover, len(cl), len(cl) - len(videos), len(videos), round(sum(r["dur"] for r in videos), 1),
-                    cl[0]["t"].isoformat(sep=" "), cl[-1]["t"].isoformat(sep=" "), now)
+            vals = (city, country, cover, len(ucl), len(ucl) - len(videos), len(videos), round(sum(r["dur"] for r in videos), 1),
+                    ucl[0]["t"].isoformat(sep=" "), ucl[-1]["t"].isoformat(sep=" "), now)
             if reuse is not None:
                 used.add(reuse)
                 custom = bool(old_events[reuse]["custom_name"])

@@ -39,6 +39,30 @@ ACTIVE_MATCH_SQL = (
     "(cm.decision = 'confirmed' OR (cm.decision IS NULL AND o.thr_auto IS NOT NULL AND cm.score >= o.thr_auto))"
 )
 
+# Klíč totožného obsahu pro skrytí duplicit ve vyhledávání, na mapě a v albech (alias tabulky ``media_files`` je ``m``):
+# 1) částečný BLAKE2b hash (velikost + začátek a konec souboru),
+# 2) stejný pevný odkaz (file_key),
+# 3) stejná skupina z tabulky duplicate_items (i u starších videí bez hashe),
+# 4) jinak samotné ID (unikátní soubor).
+DEDUP_KEY_SQL = (
+    "COALESCE("
+    "NULLIF(m.content_hash, ''), "
+    "CASE WHEN m.file_key IS NOT NULL AND m.file_key != '' THEN 'k:' || m.file_key END, "
+    "(SELECT 'g:' || MIN(di.group_id) FROM duplicate_items di WHERE di.media_id = m.id), "
+    "'id:' || m.id"
+    ")"
+)
+
+# Pořadí výběru nejlepší kopie ze skupiny duplicit:
+# vlastní záběr z foťáku/telefonu před přijatým/staženým → přesná GPS → jakákoli GPS → existující náhled → nejnižší ID.
+DEDUP_REP_ORDER_SQL = (
+    "(media_origin(m.filename, m.folder, m.camera_model, m.media_type) = 'camera') DESC, "
+    "(m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL AND NOT (m.gps_lat = 0 AND m.gps_lon = 0)) DESC, "
+    "(COALESCE(m.gps_source, '') IN ('exif', 'sidecar', 'gopro', 'phone', 'manual')) DESC, "
+    "(m.thumb_rel_path IS NOT NULL AND m.thumb_rel_path != '') DESC, "
+    "m.id ASC"
+)
+
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -1718,13 +1742,15 @@ class FindexDB:
 
         geo_count = int(
             conn.execute(
-                "SELECT COUNT(*) FROM media_files WHERE status = 'ok' AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL AND NOT (gps_lat = 0 AND gps_lon = 0)"
+                f"SELECT COUNT(DISTINCT {DEDUP_KEY_SQL}) FROM media_files m "
+                "WHERE m.status = 'ok' AND m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL AND NOT (m.gps_lat = 0 AND m.gps_lon = 0)"
             ).fetchone()[0]
         )
         own_geo_count = int(
             conn.execute(
-                "SELECT COUNT(*) FROM media_files WHERE status = 'ok' AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL "
-                "AND NOT (gps_lat = 0 AND gps_lon = 0) AND media_origin(filename, folder, camera_model, media_type) = 'camera'"
+                f"SELECT COUNT(DISTINCT {DEDUP_KEY_SQL}) FROM media_files m "
+                "WHERE m.status = 'ok' AND m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL "
+                "AND NOT (m.gps_lat = 0 AND m.gps_lon = 0) AND media_origin(m.filename, m.folder, m.camera_model, m.media_type) = 'camera'"
             ).fetchone()[0]
         )
         return {
@@ -3023,16 +3049,68 @@ class FindexDB:
             out[kind] = {"count": int(r["n"]), "label": str(r["label"])} if r else {"count": 0, "label": None}
         return out
 
-    # --- Kolekce (oblíbené záběry, B-roll knihovna) ---
+    # --- Kolekce / alba (oblíbené záběry, B-roll knihovna) ---
+
+    @staticmethod
+    def _dup_media_ids(conn: sqlite3.Connection, media_ids: Sequence[int]) -> set:
+        """Všechna ``media_id`` se stejným obsahem jako předané položky (včetně jich samotných)."""
+        ids = list(dict.fromkeys(int(i) for i in media_ids))
+        out = set(ids)
+        if not ids:
+            return out
+        hashes: set = set()
+        fkeys: set = set()
+        gids: set = set()
+        for i in range(0, len(ids), 900):
+            sub = ids[i : i + 900]
+            ph = ",".join("?" for _ in sub)
+            for r in conn.execute(
+                f"""
+                SELECT m.content_hash, m.file_key,
+                       (SELECT MIN(di.group_id) FROM duplicate_items di WHERE di.media_id = m.id) AS gid
+                FROM media_files m WHERE m.id IN ({ph})
+                """,
+                tuple(sub),
+            ):
+                if r["content_hash"]:
+                    hashes.add(str(r["content_hash"]))
+                elif r["file_key"]:
+                    fkeys.add(str(r["file_key"]))
+                elif r["gid"] is not None:
+                    gids.add(int(r["gid"]))
+        for vals, col in ((sorted(hashes), "content_hash"), (sorted(fkeys), "file_key")):
+            for i in range(0, len(vals), 900):
+                sub = vals[i : i + 900]
+                ph = ",".join("?" for _ in sub)
+                for r in conn.execute(f"SELECT id FROM media_files WHERE status = 'ok' AND {col} IN ({ph})", tuple(sub)):
+                    out.add(int(r[0]))
+        if gids:
+            glist = sorted(gids)
+            for i in range(0, len(glist), 900):
+                sub = glist[i : i + 900]
+                ph = ",".join("?" for _ in sub)
+                for r in conn.execute(
+                    f"SELECT di.media_id FROM duplicate_items di JOIN media_files m ON m.id = di.media_id "
+                    f"WHERE m.status = 'ok' AND di.group_id IN ({ph})",
+                    tuple(sub),
+                ):
+                    out.add(int(r[0]))
+        return out
 
     def list_collections(self) -> List[Dict[str, Any]]:
         rows = self._get_conn().execute(
-            """
-            SELECT c.*, COUNT(ci.id) AS n,
+            f"""
+            SELECT c.*,
+                   (SELECT COUNT(DISTINCT
+                        {DEDUP_KEY_SQL} || '|' || COALESCE(CAST(x.in_sec AS TEXT), '') || '|' || COALESCE(CAST(x.out_sec AS TEXT), '')
+                    )
+                    FROM collection_items x
+                    JOIN media_files m ON m.id = x.media_id
+                    WHERE x.collection_id = c.id AND m.status = 'ok') AS n,
                    (SELECT m.thumb_rel_path FROM collection_items x JOIN media_files m ON m.id = x.media_id
-                    WHERE x.collection_id = c.id ORDER BY x.id DESC LIMIT 1) AS cover_thumb
-            FROM collections c LEFT JOIN collection_items ci ON ci.collection_id = c.id
-            GROUP BY c.id ORDER BY c.updated_at DESC, c.id DESC
+                    WHERE x.collection_id = c.id AND m.status = 'ok' ORDER BY x.id DESC LIMIT 1) AS cover_thumb
+            FROM collections c
+            ORDER BY c.updated_at DESC, c.id DESC
             """
         ).fetchall()
         return [{"id": int(r["id"]), "name": str(r["name"]), "note": str(r["note"] or ""), "item_count": int(r["n"] or 0),
@@ -3061,31 +3139,45 @@ class FindexDB:
         with self.transaction() as conn:
             if not conn.execute("SELECT 1 FROM collections WHERE id = ?", (int(collection_id),)).fetchone():
                 raise KeyError(collection_id)
+            existing: Dict[Tuple[str, Any, Any], int] = {}
+            for er in conn.execute(
+                f"""
+                SELECT ci.id, ci.in_sec, ci.out_sec, {DEDUP_KEY_SQL} AS dkey
+                FROM collection_items ci
+                JOIN media_files m ON m.id = ci.media_id
+                WHERE ci.collection_id = ?
+                """,
+                (int(collection_id),),
+            ):
+                existing[(str(er["dkey"]), er["in_sec"], er["out_sec"])] = int(er["id"])
             for it in items:
                 mid = int(it["media_id"])
-                if not conn.execute("SELECT 1 FROM media_files WHERE id = ?", (mid,)).fetchone():
+                mrow = conn.execute(
+                    f"SELECT {DEDUP_KEY_SQL} AS dkey FROM media_files m WHERE m.id = ?",
+                    (mid,),
+                ).fetchone()
+                if not mrow:
                     continue
                 t_in = it.get("in_sec")
                 t_out = it.get("out_sec")
-                dup = conn.execute(
-                    "SELECT id FROM collection_items WHERE collection_id = ? AND media_id = ? AND in_sec IS ? AND out_sec IS ?",
-                    (int(collection_id), mid, t_in, t_out),
-                ).fetchone()
-                if dup:
-                    ids.append(int(dup["id"]))
+                sig = (str(mrow["dkey"]), t_in, t_out)
+                if sig in existing:
+                    ids.append(existing[sig])
                     continue
-                ids.append(int(conn.execute(
+                new_id = int(conn.execute(
                     "INSERT INTO collection_items(collection_id, media_id, in_sec, out_sec, note, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                     (int(collection_id), mid, t_in, t_out, str(it.get("note") or ""), now),
-                ).lastrowid))
+                ).lastrowid)
+                existing[sig] = new_id
+                ids.append(new_id)
             conn.execute("UPDATE collections SET updated_at = ? WHERE id = ?", (now, int(collection_id)))
         return ids
 
     def remove_collection_media(self, collection_id: int, media_ids: Sequence[int]) -> int:
-        """Odebere z alba všechny položky (i úseky) daných souborů. Soubory samotné zůstávají."""
-        ids = list(dict.fromkeys(int(i) for i in media_ids))
+        """Odebere z alba všechny položky (i úseky a duplicitní kopie) daných souborů. Soubory samotné zůstávají."""
         removed = 0
         with self.transaction() as conn:
+            ids = sorted(self._dup_media_ids(conn, media_ids))
             for i in range(0, len(ids), 900):
                 sub = ids[i : i + 900]
                 ph = ",".join("?" for _ in sub)
@@ -3098,9 +3190,11 @@ class FindexDB:
         return removed
 
     def collection_media_ids(self, collection_id: int) -> List[int]:
-        return [int(r[0]) for r in self._get_conn().execute(
+        conn = self._get_conn()
+        direct = [int(r[0]) for r in conn.execute(
             "SELECT DISTINCT media_id FROM collection_items WHERE collection_id = ?", (int(collection_id),)
         ).fetchall()]
+        return sorted(self._dup_media_ids(conn, direct))
 
     def delete_collection_item(self, item_id: int) -> bool:
         with self.transaction() as conn:
@@ -3113,11 +3207,24 @@ class FindexDB:
             return None
         items = []
         for r in conn.execute(
-            """
-            SELECT ci.id, ci.media_id, ci.in_sec, ci.out_sec, ci.note, m.source_id, m.rel_path, m.filename, m.media_type,
-                   m.duration_sec, m.width, m.height, m.fps, m.taken_at, m.thumb_rel_path
-            FROM collection_items ci JOIN media_files m ON m.id = ci.media_id
-            WHERE ci.collection_id = ? ORDER BY ci.id DESC
+            f"""
+            WITH dedup AS (
+                SELECT ci.id, ci.media_id, ci.in_sec, ci.out_sec, ci.note,
+                       m.source_id, m.rel_path, m.filename, m.media_type,
+                       m.duration_sec, m.width, m.height, m.fps, m.taken_at, m.thumb_rel_path,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY {DEDUP_KEY_SQL}, ci.in_sec, ci.out_sec
+                           ORDER BY {DEDUP_REP_ORDER_SQL}, ci.id DESC
+                       ) AS _rn
+                FROM collection_items ci
+                JOIN media_files m ON m.id = ci.media_id
+                WHERE ci.collection_id = ? AND m.status = 'ok'
+            )
+            SELECT id, media_id, in_sec, out_sec, note, source_id, rel_path, filename, media_type,
+                   duration_sec, width, height, fps, taken_at, thumb_rel_path
+            FROM dedup
+            WHERE _rn = 1
+            ORDER BY id DESC
             """,
             (int(collection_id),),
         ).fetchall():
@@ -3140,12 +3247,24 @@ class FindexDB:
         return {"id": int(c["id"]), "name": str(c["name"]), "note": str(c["note"] or ""), "items": items}
 
     def collections_of_media(self, media_id: int) -> List[Dict[str, Any]]:
-        return [{"collection_id": int(r["collection_id"]), "name": str(r["name"]), "item_id": int(r["id"]),
-                 "in_sec": r["in_sec"], "out_sec": r["out_sec"]}
-                for r in self._get_conn().execute(
-                    "SELECT ci.id, ci.collection_id, ci.in_sec, ci.out_sec, c.name FROM collection_items ci "
-                    "JOIN collections c ON c.id = ci.collection_id WHERE ci.media_id = ? ORDER BY ci.id", (int(media_id),)
-                ).fetchall()]
+        conn = self._get_conn()
+        siblings = sorted(self._dup_media_ids(conn, [int(media_id)]))
+        ph = ",".join("?" for _ in siblings)
+        out: List[Dict[str, Any]] = []
+        seen: set = set()
+        for r in conn.execute(
+            f"SELECT ci.id, ci.collection_id, ci.in_sec, ci.out_sec, c.name FROM collection_items ci "
+            f"JOIN collections c ON c.id = ci.collection_id WHERE ci.media_id IN ({ph}) "
+            f"ORDER BY (ci.media_id = ?) DESC, ci.id",
+            (*siblings, int(media_id)),
+        ).fetchall():
+            sig = (int(r["collection_id"]), r["in_sec"], r["out_sec"])
+            if sig in seen:
+                continue
+            seen.add(sig)
+            out.append({"collection_id": int(r["collection_id"]), "name": str(r["name"]), "item_id": int(r["id"]),
+                        "in_sec": r["in_sec"], "out_sec": r["out_sec"]})
+        return out
 
     # --- Uložená hledání ---
 

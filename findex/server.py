@@ -228,6 +228,8 @@ class PhoneScanRequest(BaseModel):
     storage_name: str = ""
     path: str = ""
     camera_expected: bool = False  # uživatel zvolil „Fotoaparát Sony“
+    drone_expected: bool = False   # uživatel zvolil „Dron DJI“
+    mode: str = ""                 # volitelně "phone" | "camera" | "drone"
 
 
 class LinkDuplicatesStart(BaseModel):
@@ -2761,6 +2763,7 @@ def create_app(
         months: Optional[str] = Query(default=None, description="Čárkou oddělené měsíce 1–12"),
         best_of_series: bool = Query(default=False, description="Ze série podobných fotek jen nejlepší"),
         exclude_origin: Optional[str] = Query(default=None, description="Skrýt: screenshot,chat,social,other,camera"),
+        hide_duplicates: bool = Query(default=True, description="Stejnou fotku/video zobrazit jen jednou"),
     ) -> Dict[str, Any]:
         obj_list = [o.strip() for o in (objects or "").split(",") if o.strip()]
         pid_list: List[int] = []
@@ -2803,6 +2806,7 @@ def create_app(
             months=_ids(months),
             best_of_series=best_of_series,
             exclude_origins=_csv(exclude_origin),
+            hide_duplicates=hide_duplicates,
         )
         understood = _apply_smart(sq, smart)
         res = search_engine.search(sq)
@@ -2846,6 +2850,7 @@ def create_app(
         months: Optional[str] = Query(default=None, description="Čárkou oddělené měsíce 1–12"),
         best_of_series: bool = Query(default=False, description="Ze série podobných fotek jen nejlepší"),
         exclude_origin: Optional[str] = Query(default=None, description="Skrýt: screenshot,chat,social,other,camera"),
+        hide_duplicates: bool = Query(default=True, description="Stejnou fotku/video zobrazit jen jednou"),
     ) -> Response:
         """Hromadný export všech vyfiltrovaných výsledků (CSV / TXT / JSON) včetně cest, osob, AI popisů a hodnocení."""
         import datetime as _dt
@@ -2890,6 +2895,7 @@ def create_app(
                 months=_ids(months),
                 best_of_series=best_of_series,
                 exclude_origins=_csv(exclude_origin),
+                hide_duplicates=hide_duplicates,
                 detail="ids" if fmt == "ids" else "export",
             )
             _apply_smart(sq_page, smart)
@@ -3017,6 +3023,7 @@ def create_app(
         months: Optional[str] = Query(default=None, description="Čárkou oddělené měsíce 1–12"),
         best_of_series: bool = Query(default=False, description="Ze série podobných fotek jen nejlepší"),
         exclude_origin: Optional[str] = Query(default=None, description="Skrýt: screenshot,chat,social,other,camera"),
+        hide_duplicates: bool = Query(default=True, description="Stejnou fotku/video zobrazit jen jednou"),
     ) -> Response:
         """Všechna místa, kde vznikly fotky/videa odpovídající filtrům galerie (kompaktní gzip JSON)."""
         sq = SearchQuery(
@@ -3047,6 +3054,7 @@ def create_app(
             months=_ids(months),
             best_of_series=best_of_series,
             exclude_origins=_csv(exclude_origin),
+            hide_duplicates=hide_duplicates,
         )
         _apply_smart(sq, smart)
         data = search_engine.map_points(sq)

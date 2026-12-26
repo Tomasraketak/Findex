@@ -49,6 +49,7 @@ from findex.metadata import (
     OcrEngine,
     OfflineGeocoder,
     compute_partial_hash_from_bytes,
+    compute_partial_hash_from_file,
     extract_photo_metadata,
     extract_video_metadata,
     open_image_for_indexing,
@@ -1149,6 +1150,15 @@ class ArchiveIndexer:
             combined_ocr = "\n".join(dict.fromkeys(line.strip() for line in video_ocr_lines if line.strip()))
             cover_thumb = best_cover_thumb or (frame_records[0]["thumb_rel_path"] if frame_records else None)
 
+            video_hash: Optional[str] = None
+            try:
+                video_hash = compute_partial_hash_from_file(
+                    cand.abs_path,
+                    chunk_kb=int(self.config.duplicate_partial_hash_kb or 64),
+                )
+            except OSError:
+                video_hash = None
+
             self._yield_if_interactive(max_wait=0.5)
             with self.db.transaction() as conn:
                 rec = {
@@ -1161,7 +1171,7 @@ class ArchiveIndexer:
                     "mtime": cand.mtime,
                     "ocr_text": combined_ocr,
                     "thumb_rel_path": cover_thumb,
-                    "content_hash": None,
+                    "content_hash": video_hash,
                     "embedding_idx": None,
                     "status": "ok",
                     **meta,

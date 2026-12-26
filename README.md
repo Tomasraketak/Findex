@@ -27,6 +27,7 @@ Spustit indexaci**. Hledat jde hned, jak se objeví první fotky. Příště ind
 | podle složky nebo názvu souboru | `daidalos zážeh` |
 
 Pod hledáním je vidět, co Findex z věty pochopil; **Hledat doslova** to vypne. Zúžit výsledky jde filtry vlevo.
+Stejnou fotku nebo video ve více složkách Findex ve vyhledávání, na mapě i v albech zobrazí jen jednou (všechny kopie zůstávají v záložce **Duplicity**).
 
 **3. Lidé a vlastní věci.** V záložce **Lidé** osobu pojmenujte, rozdělenou osobu spojte přes **Sloučit**. Vlastní věc
 označíte v detailu fotky klávesou `M`; nejisté nálezy potvrdíte v **Moje předměty → Rychlá kontrola**.
@@ -226,6 +227,27 @@ Tlačítko **Import** v horní liště → **Fotoaparát Sony**.
 Co už na cílovém disku je, se přeskočí stejně jako u telefonu. Foťák po čase čísluje znovu od začátku; soubor se
 stejným názvem a jiným obsahem se uloží vedle, nic se nepřepíše. **RAW soubory se zkopírují, ale Findex je zatím
 nezobrazuje ani v nich nehledá.**
+
+---
+
+## 🛸 Import z dronu DJI (Mini 2 SE a podobné)
+
+Tlačítko **Import** v horní liště → **Dron DJI (Mini 2 SE…)**.
+
+1. **Z microSD karty:** vyjměte kartu z dronu a vložte ji do čtečky v počítači (nejrychlejší a šetří baterii dronu).
+   **Nebo přímo z dronu:** zapněte dron (s vloženou baterií a SD kartou) a připojte ho datovým **USB-C kabelem** — v počítači se objeví jako vyměnitelný disk.
+2. Vyberte kartu nebo dron. Findex rozpozná kartu DJI automaticky (i když vyberete podsložku `DCIM/100MEDIA`) a ukáže, co na ní je:
+
+   | Složka na kartě | Co v ní je |
+   |---|---|
+   | `DCIM/100MEDIA` (příp. `101MEDIA`, `DJI_001`) | fotky JPG i RAW (`.DNG`), videa `.MP4` / `.MOV` a telemetrie `.SRT` |
+   | `DCIM/PANORAMA`, `DCIM/HYPERLAPSE` | jednotlivé snímky pro složení (předem nezaškrtnuté, jde je jedním klikem vybrat) |
+
+   Miniatury a logy v `MISC/` (`MISC/THM`, `IDX`, `LOG`, `GIS`) i náhledové `.LRF` / `.THM` soubory automaticky vynechá.
+3. Vyberte cílovou složku na disku a klikněte na **Kopírovat**. Z karty se jen čte, nic se na ní nemaže.
+   - K videím, která mají vedle sebe soubor **`.SRT`** (Video Subtitles v DJI Fly), ho Findex zkopíruje automaticky se stejným názvem (i při přejmenování po naformátování karty, např. `DJI_0001_1.MP4` + `DJI_0001_1.SRT`), takže se videa při indexaci objeví i na **Mapě**.
+   - Po dokončení kopírování Findex ukáže, že kartu nebo dron můžete odpojit (a vypnout), cílovou složku případně přidá jako zdroj a nové fotky a videa rovnou zaindexuje.
+   - Historie importů platí pro kartu ve čtečce i přímo v dronu stejně, takže už zkopírované soubory se příště přeskočí. **RAW (`.DNG`) soubory se bezpečně zkopírují, v galerii ale Findex ukazuje JPG a videa.**
 
 ---
 
