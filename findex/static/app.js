@@ -2664,7 +2664,9 @@
     if (missing) {
       const err = ai.caption_error || ai.transcript_error;
       $("#lb-ai-empty-text").textContent = err
-        ? `Popis se nepovedl: ${err}`
+        ? ai.error_retryable
+          ? "Popis se naposledy nepovedl kvůli paměti grafické karty — program ho zkusí znovu automaticky."
+          : `Popis se nepovedl: ${err}`
         : isVideo
           ? "Popis a přepis řeči se teprve připravují na pozadí."
           : "Popis se teprve připravuje na pozadí.";

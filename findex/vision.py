@@ -37,10 +37,19 @@ def cleanup_cuda_cache() -> None:
         import torch
 
         if torch.cuda.is_available():
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
+            try:
+                torch.cuda.synchronize()
+            except Exception:
+                pass
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
             if hasattr(torch.cuda, "ipc_collect"):
-                torch.cuda.ipc_collect()
+                try:
+                    torch.cuda.ipc_collect()
+                except Exception:
+                    pass
     except Exception:
         pass
 

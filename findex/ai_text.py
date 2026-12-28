@@ -25,12 +25,33 @@ from PIL import Image, ImageOps
 
 from findex.config import FindexConfig, resolve_media_abs_path
 from findex.db import FindexDB, utc_now_iso
-from findex.hf_models import ModelUnavailableError, extract_audio, recommended_caption_batch_size
+from findex.hf_models import (
+    ModelUnavailableError,
+    RETRYABLE_GPU_ERROR_PATTERNS,
+    _release_cuda,
+    extract_audio,
+    is_retryable_gpu_error,
+    recommended_caption_batch_size,
+)
 
 logger = logging.getLogger(__name__)
 
 SCENE_FRAMES_FOR_SUMMARY = 6
 _UNSET = object()
+
+
+def _retryable_error_sql(col: str) -> str:
+    """SQL podmínka pro chybový sloupec: bez chyby, nebo dočasná CUDA/VRAM chyba (zkusit znovu)."""
+    low = f"LOWER(COALESCE({col}, ''))"
+    pats = " OR ".join(f"{low} LIKE '%{p}%'" for p in RETRYABLE_GPU_ERROR_PATTERNS)
+    return (
+        f"({col} IS NULL OR {pats} "
+        f"OR ({low} LIKE '%cuda%' AND ({low} LIKE '%memory%' OR {low} LIKE '%alloc%' OR {low} LIKE '%oom%')))"
+    )
+
+
+def _is_error_pending(err: Optional[str]) -> bool:
+    return err is None or is_retryable_gpu_error(err)
 
 
 _GENERIC_FOLDER = re.compile(
@@ -62,15 +83,24 @@ def pick_evenly(items: Sequence[Any], n: int) -> List[Any]:
 
 
 class AiTextEngine:
-    def __init__(self, config: FindexConfig, db: FindexDB, mock_ai: bool = False) -> None:
+    def __init__(
+        self,
+        config: FindexConfig,
+        db: FindexDB,
+        mock_ai: bool = False,
+        on_vram_pressure: Optional[Callable[[], None]] = None,
+    ) -> None:
         self.config = config
         self.db = db
         self.mock_ai = mock_ai
+        self.on_vram_pressure = on_vram_pressure
         self._captioner: Any = None
         self._transcriber: Any = None
         self._lock = threading.RLock()
         self.last_model_error: Optional[str] = None
         self.last_item_error: Optional[str] = None  # poslední chyba jednoho souboru (pro UI)
+        self.cuda_retry_attempts = 3
+        self.cuda_retry_delay_sec = 0.5
 
     # --- Modely (líně) ---
 
@@ -98,6 +128,63 @@ class AiTextEngine:
                 except Exception:
                     pass
 
+    def _recover_vram(self, keep: Optional[str] = None, full: bool = False) -> None:
+        """Uvolní VRAM při chybě CUDA/OOM: shodí konkurenční model (při full=True oba) a vyčistí cache."""
+        if full or keep != "transcript":
+            if self._transcriber is not None:
+                try:
+                    self._transcriber.unload()
+                except Exception:
+                    pass
+        if full or keep != "caption":
+            if self._captioner is not None:
+                try:
+                    self._captioner.unload()
+                except Exception:
+                    pass
+        if self.on_vram_pressure is not None:
+            try:
+                self.on_vram_pressure()
+            except Exception:
+                pass
+        _release_cuda()
+
+    def _call_with_cuda_retry(
+        self,
+        kind: str,
+        fn: Callable[[], Any],
+        label: str = "",
+        stop_event: Optional[threading.Event] = None,
+    ) -> Any:
+        """Spustí GPU operaci; při CUDA/OOM uvolní VRAM (včetně druhého modelu) a zkusí znovu."""
+        max_attempts = max(1, int(self.cuda_retry_attempts))
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return fn()
+            except ModelUnavailableError:
+                raise
+            except Exception as exc:
+                if not is_retryable_gpu_error(exc) or attempt >= max_attempts:
+                    raise
+                if stop_event is not None and stop_event.is_set():
+                    raise
+                full = attempt >= 2
+                logger.warning(
+                    "CUDA/VRAM chyba u %s (pokus %d/%d): %s — uvolňuji VRAM a zkouším znovu",
+                    label or kind,
+                    attempt,
+                    max_attempts,
+                    str(exc)[:180],
+                )
+                self._recover_vram(keep=kind, full=full)
+                delay = float(self.cuda_retry_delay_sec) * attempt
+                if delay > 0:
+                    if stop_event is not None:
+                        if stop_event.wait(delay):
+                            raise
+                    else:
+                        time.sleep(delay)
+
     @property
     def caption_model_name(self) -> str:
         return "mock-captioner" if self.mock_ai else self.config.caption_model
@@ -111,9 +198,11 @@ class AiTextEngine:
     def _pending_sql(self) -> Tuple[str, List[Any]]:
         conds: List[str] = []
         if self.config.enable_captions:
-            conds.append("(a.caption_at IS NULL AND a.caption_error IS NULL)")
+            conds.append(f"(a.caption_at IS NULL AND {_retryable_error_sql('a.caption_error')})")
         if self.config.enable_transcripts:
-            conds.append("(m.media_type = 'video' AND a.transcript_at IS NULL AND a.transcript_error IS NULL)")
+            conds.append(
+                f"(m.media_type = 'video' AND a.transcript_at IS NULL AND {_retryable_error_sql('a.transcript_error')})"
+            )
         if not conds:
             return "", []
         where = f"m.status = 'ok' AND ({' OR '.join(conds)})"
@@ -246,11 +335,11 @@ class AiTextEngine:
         with self._lock:
             if row["media_type"] == "photo":
                 if self.config.enable_captions and (force or ai is None or ai["caption_at"] is None):
-                    self._caption_photo(row)
+                    self._caption_photo(row, stop_event=stop_event)
             else:
                 transcript_text = str(ai["transcript"] or "") if ai is not None else ""
                 if self.config.enable_transcripts and (force or ai is None or ai["transcript_at"] is None):
-                    transcript_text = self._transcribe(row)
+                    transcript_text, _ = self._transcribe(row, stop_event=stop_event)
                 if stop_event is not None and stop_event.is_set():
                     return self.media_ai(media_id)
                 if self.config.enable_captions and (force or ai is None or ai["caption_at"] is None):
@@ -258,26 +347,44 @@ class AiTextEngine:
         self.db.sync_fts_for_media_ids([int(media_id)])
         return self.media_ai(media_id)
 
-    def _caption_photo(self, row: Any, preloaded_img: Any = _UNSET) -> None:
+    def _caption_photo(
+        self,
+        row: Any,
+        preloaded_img: Any = _UNSET,
+        stop_event: Optional[threading.Event] = None,
+        cuda_failed: Optional[List[int]] = None,
+    ) -> bool:
         img = self._photo_image(row) if preloaded_img is _UNSET else preloaded_img
+        mid = int(row["id"])
         if img is None:
-            self._upsert(int(row["id"]), caption_error="Obrázek nejde načíst (odpojený disk a chybí náhled).")
-            return
+            self._upsert(mid, caption_error="Obrázek nejde načíst (odpojený disk a chybí náhled).")
+            return False
+        ctx = folder_context(row["folder"])
         try:
-            text = self.captioner.describe_photo(img, context=folder_context(row["folder"]))
+            text = self._call_with_cuda_retry(
+                "caption",
+                lambda: self.captioner.describe_photo(img, context=ctx),
+                label=str(row["filename"]),
+                stop_event=stop_event,
+            )
         except ModelUnavailableError:
             raise
         except Exception as exc:
             logger.warning("Popis fotky %s selhal: %s", row["rel_path"], exc)
             self.last_item_error = f"{row['filename']}: {exc}"[:300]
-            self._upsert(int(row["id"]), caption_error=str(exc)[:300])
-            return
-        self._upsert(int(row["id"]), caption=text, caption_model=self.caption_model_name, caption_at=utc_now_iso(), caption_error=None)
+            self._upsert(mid, caption_error=str(exc)[:300])
+            if cuda_failed is not None and is_retryable_gpu_error(exc):
+                cuda_failed.append(mid)
+            return False
+        self._upsert(mid, caption=text, caption_model=self.caption_model_name, caption_at=utc_now_iso(), caption_error=None)
+        return True
 
     def _caption_photo_batch(
         self,
         rows: Sequence[Dict[str, Any]],
         preloaded_imgs: Sequence[Optional[Image.Image]],
+        stop_event: Optional[threading.Event] = None,
+        cuda_failed: Optional[List[int]] = None,
     ) -> int:
         """Popíše dávku fotek v jednom průchodu na GPU a uloží najednou. Vrací počet chyb."""
         valid: List[Tuple[Dict[str, Any], Image.Image, str]] = []
@@ -304,6 +411,8 @@ class AiTextEngine:
                 raise
             except Exception as exc:
                 logger.warning("Dávkový popis fotek selhal (%s) — zkouším po jedné", exc)
+                if is_retryable_gpu_error(exc):
+                    self._recover_vram(keep="caption", full=False)
                 texts = None
 
         now = utc_now_iso()
@@ -331,9 +440,16 @@ class AiTextEngine:
 
         # Fallback po jedné fotce (při chybě jedné fotky nespadne celá dávka)
         for row, img, ctx in valid:
+            if stop_event is not None and stop_event.is_set():
+                break
             mid = int(row["id"])
             try:
-                text = self.captioner.describe_photo(img, context=ctx)
+                text = self._call_with_cuda_retry(
+                    "caption",
+                    lambda im=img, c=ctx: self.captioner.describe_photo(im, context=c),
+                    label=str(row["filename"]),
+                    stop_event=stop_event,
+                )
                 self._upsert(mid, caption=text, caption_model=self.caption_model_name, caption_at=utc_now_iso(), caption_error=None)
                 ok_ids.append(mid)
             except ModelUnavailableError:
@@ -343,31 +459,52 @@ class AiTextEngine:
                 logger.warning("Popis fotky %s selhal: %s", row["rel_path"], exc)
                 self.last_item_error = f"{row['filename']}: {exc}"[:300]
                 self._upsert(mid, caption_error=str(exc)[:300])
+                if cuda_failed is not None and is_retryable_gpu_error(exc):
+                    cuda_failed.append(mid)
         if ok_ids:
             self.db.sync_fts_for_media_ids(ok_ids)
         return failed
 
-    def _transcribe(self, row: Any, preloaded_audio: Any = _UNSET) -> str:
+    def _transcribe(
+        self,
+        row: Any,
+        preloaded_audio: Any = _UNSET,
+        stop_event: Optional[threading.Event] = None,
+        cuda_failed: Optional[List[int]] = None,
+    ) -> Tuple[str, bool]:
         abs_path = resolve_media_abs_path(self.config, str(row["rel_path"]), row["source_id"])
         if abs_path is None and preloaded_audio is _UNSET:
-            return ""  # přepis potřebuje originál — zkusí se příště, až bude disk připojený
+            return "", True  # přepis potřebuje originál — zkusí se příště, až bude disk připojený
+        mid = int(row["id"])
         try:
             transcribe_audio = getattr(self.transcriber, "transcribe_audio", None)
             if preloaded_audio is not _UNSET and transcribe_audio is not None:
-                res = transcribe_audio(preloaded_audio)
+                res = self._call_with_cuda_retry(
+                    "transcript",
+                    lambda: self.transcriber.transcribe_audio(preloaded_audio),
+                    label=f"{row['filename']} (přepis)",
+                    stop_event=stop_event,
+                )
             else:
                 if abs_path is None:
-                    return ""
-                res = self.transcriber.transcribe(str(abs_path))
+                    return "", True
+                res = self._call_with_cuda_retry(
+                    "transcript",
+                    lambda: self.transcriber.transcribe(str(abs_path)),
+                    label=f"{row['filename']} (přepis)",
+                    stop_event=stop_event,
+                )
         except ModelUnavailableError:
             raise
         except Exception as exc:
             logger.warning("Přepis videa %s selhal: %s", row["rel_path"], exc, exc_info=True)
             self.last_item_error = f"{row['filename']}: přepis řeči: {exc}"[:300]
-            self._upsert(int(row["id"]), transcript_error=str(exc)[:300])
-            return ""
+            self._upsert(mid, transcript_error=str(exc)[:300])
+            if cuda_failed is not None and is_retryable_gpu_error(exc):
+                cuda_failed.append(mid)
+            return "", False
         self._upsert(
-            int(row["id"]),
+            mid,
             transcript=res.get("text") or "",
             transcript_json=json.dumps(res.get("segments") or [], ensure_ascii=False),
             transcript_model=self.asr_model_name,
@@ -375,7 +512,7 @@ class AiTextEngine:
             transcript_error=None,
             has_audio=1 if res.get("has_audio") else 0,
         )
-        return str(res.get("text") or "")
+        return str(res.get("text") or ""), True
 
     def queue_transcripts_again(self) -> int:
         """Zařadí videa s rozpoznanou řečí k novému přepisu (původní text zůstane, dokud nevznikne nový)."""
@@ -417,54 +554,84 @@ class AiTextEngine:
         transcript: str,
         stop_event: Optional[threading.Event],
         preloaded_scenes: Optional[Sequence[Tuple[Dict[str, Any], Image.Image]]] = None,
-    ) -> None:
+        cuda_failed: Optional[List[int]] = None,
+    ) -> bool:
+        mid = int(row["id"])
         if preloaded_scenes is not None:
             loaded = list(preloaded_scenes)
         else:
-            chosen = self._video_scene_frames(int(row["id"]))
+            chosen = self._video_scene_frames(mid)
             loaded = self._load_video_scenes(dict(row), chosen, stop_event=stop_event)
         if stop_event is not None and stop_event.is_set():
-            return
+            return True
         images = [img for _fr, img in loaded]
+        if not images:
+            self._upsert(mid, caption_error="Snímky videa nejdou načíst (odpojený disk a chybí náhledy).")
+            return False
         scene_rows: List[Tuple[int, float, Optional[float], str]] = []
         try:
-            if images:
-                batch_scenes = getattr(self.captioner, "describe_scenes_batch", None)
-                if batch_scenes is not None and len(images) > 1:
-                    caps = batch_scenes(images)
-                else:
-                    caps = []
-                    for img in images:
-                        if stop_event is not None and stop_event.is_set():
-                            return
-                        caps.append(self.captioner.describe_scene(img))
-                for (fr, _img), cap in zip(loaded, caps):
-                    scene_rows.append((int(fr["id"]), float(fr["timestamp_sec"]), fr["end_timestamp_sec"], cap))
+            batch_scenes = getattr(self.captioner, "describe_scenes_batch", None)
+            caps: Optional[List[str]] = None
+            if batch_scenes is not None and len(images) > 1:
+                try:
+                    caps = self._call_with_cuda_retry(
+                        "caption",
+                        lambda: self.captioner.describe_scenes_batch(images),
+                        label=f"{row['filename']} (scény)",
+                        stop_event=stop_event,
+                    )
+                except ModelUnavailableError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Dávkový popis scén videa %s selhal (%s) — zkouším po jednom snímku", row["rel_path"], exc)
+                    if is_retryable_gpu_error(exc):
+                        self._recover_vram(keep="caption", full=False)
+                    caps = None
+            if caps is None or len(caps) != len(images):
+                caps = []
+                for img in images:
+                    if stop_event is not None and stop_event.is_set():
+                        return True
+                    caps.append(
+                        self._call_with_cuda_retry(
+                            "caption",
+                            lambda im=img: self.captioner.describe_scene(im),
+                            label=f"{row['filename']} (snímek)",
+                            stop_event=stop_event,
+                        )
+                    )
+            for (fr, _img), cap in zip(loaded, caps):
+                scene_rows.append((int(fr["id"]), float(fr["timestamp_sec"]), fr["end_timestamp_sec"], cap))
             summary = ""
-            if images or transcript:
-                frames_for_summary = pick_evenly(images, SCENE_FRAMES_FOR_SUMMARY)
-                if frames_for_summary:
-                    summary = self.captioner.describe_video(frames_for_summary, transcript, context=folder_context(row["folder"]))
+            frames_for_summary = pick_evenly(images, SCENE_FRAMES_FOR_SUMMARY)
+            if frames_for_summary:
+                ctx = folder_context(row["folder"])
+                summary = self._call_with_cuda_retry(
+                    "caption",
+                    lambda: self.captioner.describe_video(frames_for_summary, transcript, context=ctx),
+                    label=str(row["filename"]),
+                    stop_event=stop_event,
+                )
         except ModelUnavailableError:
             raise
         except Exception as exc:
             logger.warning("Popis videa %s selhal: %s", row["rel_path"], exc, exc_info=True)
             self.last_item_error = f"{row['filename']}: {exc}"[:300]
-            self._upsert(int(row["id"]), caption_error=str(exc)[:300])
-            return
-        if not images:
-            self._upsert(int(row["id"]), caption_error="Snímky videa nejdou načíst (odpojený disk a chybí náhledy).")
-            return
+            self._upsert(mid, caption_error=str(exc)[:300])
+            if cuda_failed is not None and is_retryable_gpu_error(exc):
+                cuda_failed.append(mid)
+            return False
         with self.db.transaction() as tx:
-            tx.execute("DELETE FROM frame_captions WHERE media_id = ?", (int(row["id"]),))
+            tx.execute("DELETE FROM frame_captions WHERE media_id = ?", (mid,))
             tx.executemany(
                 """
                 INSERT OR REPLACE INTO frame_captions(frame_id, media_id, timestamp_sec, end_timestamp_sec, caption, model)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                [(fid, int(row["id"]), ts, te, cap, self.caption_model_name) for fid, ts, te, cap in scene_rows if cap],
+                [(fid, mid, ts, te, cap, self.caption_model_name) for fid, ts, te, cap in scene_rows if cap],
             )
-        self._upsert(int(row["id"]), caption=summary, caption_model=self.caption_model_name, caption_at=utc_now_iso(), caption_error=None)
+        self._upsert(mid, caption=summary, caption_model=self.caption_model_name, caption_at=utc_now_iso(), caption_error=None)
+        return True
 
     # --- Pro UI ---
 
@@ -482,15 +649,18 @@ class AiTextEngine:
             segments = json.loads(a["transcript_json"] or "[]") if a is not None else []
         except Exception:
             segments = []
+        cap_err = a["caption_error"] if a is not None else None
+        tr_err = a["transcript_error"] if a is not None else None
         return {
             "caption": str(a["caption"] or "") if a is not None else "",
             "caption_done": bool(a is not None and a["caption_at"]),
-            "caption_error": a["caption_error"] if a is not None else None,
+            "caption_error": cap_err,
             "caption_model": a["caption_model"] if a is not None else None,
             "scenes": scenes,
             "transcript": segments,
             "transcript_done": bool(a is not None and a["transcript_at"]),
-            "transcript_error": a["transcript_error"] if a is not None else None,
+            "transcript_error": tr_err,
+            "error_retryable": bool(is_retryable_gpu_error(cap_err) or is_retryable_gpu_error(tr_err)),
             "has_audio": (bool(a["has_audio"]) if a is not None and a["has_audio"] is not None else None),
             "enabled": {"captions": bool(self.config.enable_captions), "transcripts": bool(self.config.enable_transcripts)},
         }
@@ -528,7 +698,7 @@ class AiTextEngine:
                 f"""
                 SELECT m.id, m.filename, m.rel_path, m.source_id, m.folder, m.thumb_rel_path,
                        m.media_type, m.duration_sec,
-                       a.caption_at, a.transcript_at, a.transcript
+                       a.caption_at, a.caption_error, a.transcript_at, a.transcript_error, a.transcript
                 FROM media_files m LEFT JOIN media_ai_text a ON a.media_id = m.id
                 WHERE m.id IN ({ph})
                 """,
@@ -570,6 +740,14 @@ class AiTextEngine:
         first_photo_rate: Optional[float] = None
         first_video_rate: Optional[float] = None
         seen: set = set()
+        cuda_retry_ids: List[int] = []
+        cuda_retry_set: set = set()
+
+        def _queue_cuda_retry(ids: Sequence[int]) -> None:
+            for mid in ids:
+                if mid not in cuda_retry_set:
+                    cuda_retry_set.add(mid)
+                    cuda_retry_ids.append(mid)
 
         def _estimate_eta() -> Optional[float]:
             rem_photos = max(0, photos_total - photos_done)
@@ -631,14 +809,24 @@ class AiTextEngine:
                     video_units: List[Tuple[str, Any]] = []
                     for r in rows:
                         if r["media_type"] == "photo":
-                            if self.config.enable_captions and r.get("caption_at") is None:
+                            if self.config.enable_captions and r.get("caption_at") is None and _is_error_pending(r.get("caption_error")):
                                 photo_buf.append(r)
                                 if len(photo_buf) >= photo_bs:
                                     units.append(("photos", photo_buf))
                                     photo_buf = []
                         else:
-                            need_asr = bool(self.config.enable_transcripts and r.get("transcript_at") is None)
-                            need_cap = bool(self.config.enable_captions and r.get("caption_at") is None)
+                            need_asr = bool(
+                                self.config.enable_transcripts
+                                and r.get("transcript_at") is None
+                                and _is_error_pending(r.get("transcript_error"))
+                            )
+                            need_cap = bool(
+                                self.config.enable_captions
+                                and r.get("caption_at") is None
+                                and _is_error_pending(r.get("caption_error"))
+                            )
+                            if not need_asr and not need_cap:
+                                continue
                             frames = self._video_scene_frames(int(r["id"])) if need_cap else []
                             video_units.append(("video", (r, need_asr, need_cap, frames)))
                     if photo_buf:
@@ -678,15 +866,21 @@ class AiTextEngine:
                                 break
                             had_cap = self.captioner.is_loaded
                             t0 = time.monotonic()
+                            batch_cuda_failed: List[int] = []
                             try:
                                 with self._lock:
-                                    err_n = self._caption_photo_batch(p_rows, preloaded_imgs)
+                                    err_n = self._caption_photo_batch(
+                                        p_rows, preloaded_imgs, stop_event=stop_event, cuda_failed=batch_cuda_failed
+                                    )
                             except ModelUnavailableError:
                                 raise
                             except Exception as exc:  # noqa: BLE001
                                 err_n = len(p_rows)
                                 last_error = f"{p_rows[0]['filename']}: {exc}"[:300]
+                                if is_retryable_gpu_error(exc):
+                                    batch_cuda_failed.extend(int(r["id"]) for r in p_rows)
                                 logger.exception("AI popis dávky fotek selhal")
+                            _queue_cuda_retry(batch_cuda_failed)
                             dt = max(0.01, time.monotonic() - t0)
                             failed += err_n
                             done += len(p_rows)
@@ -707,29 +901,48 @@ class AiTextEngine:
                                 pre_audio, pre_scenes = _UNSET, None
                             if stop_event.is_set():
                                 break
+                            was_skipped = False
                             if need_asr and pre_audio is _UNSET and resolve_media_abs_path(
                                 self.config, str(v_row["rel_path"]), v_row["source_id"]
                             ) is None:
                                 # Přepis řeči potřebuje originál — zkusí se znovu, až bude soubor k dispozici
                                 skipped += 1
+                                was_skipped = True
                                 need_asr = False
                             had_cap = self.captioner.is_loaded
                             had_asr = self.transcriber.is_loaded
                             t0 = time.monotonic()
+                            vid_cuda_failed: List[int] = []
+                            vid_ok = True
                             try:
                                 with self._lock:
                                     transcript_text = str(v_row.get("transcript") or "")
                                     if need_asr:
-                                        transcript_text = self._transcribe(v_row, preloaded_audio=pre_audio)
+                                        transcript_text, asr_ok = self._transcribe(
+                                            v_row, preloaded_audio=pre_audio, stop_event=stop_event, cuda_failed=vid_cuda_failed
+                                        )
+                                        vid_ok = vid_ok and asr_ok
                                     if not stop_event.is_set() and need_cap:
-                                        self._caption_video(v_row, transcript_text, stop_event, preloaded_scenes=pre_scenes)
+                                        cap_ok = self._caption_video(
+                                            v_row,
+                                            transcript_text,
+                                            stop_event,
+                                            preloaded_scenes=pre_scenes,
+                                            cuda_failed=vid_cuda_failed,
+                                        )
+                                        vid_ok = vid_ok and cap_ok
                                 self.db.sync_fts_for_media_ids([int(v_row["id"])])
                             except ModelUnavailableError:
                                 raise
                             except Exception as exc:  # noqa: BLE001
-                                failed += 1
+                                vid_ok = False
                                 last_error = f"{v_row['filename']}: {exc}"[:300]
+                                if is_retryable_gpu_error(exc):
+                                    vid_cuda_failed.append(int(v_row["id"]))
                                 logger.exception("AI popis %s selhal", v_row["id"])
+                            if not vid_ok and not was_skipped:
+                                failed += 1
+                            _queue_cuda_retry(vid_cuda_failed)
                             dt = max(0.01, time.monotonic() - t0)
                             done += 1
                             videos_done += 1
@@ -742,6 +955,83 @@ class AiTextEngine:
                             elif first_video_rate is None:
                                 first_video_rate = min(2.0, max(0.05, dt / w_vid))
                     _emit("")
+
+            # Závěrečný opakovací průchod po úplném uvolnění VRAM pro soubory, které narazily na CUDA/OOM
+            if cuda_retry_ids and not stop_event.is_set():
+                logger.info("Opakuji %d souborů po dočasné chybě CUDA/VRAM", len(cuda_retry_ids))
+                with self._lock:
+                    self._recover_vram(full=True)
+                if self.cuda_retry_delay_sec > 0:
+                    stop_event.wait(float(self.cuda_retry_delay_sec) * 2.0)
+                consec_cuda_fail = 0
+                for mid in cuda_retry_ids:
+                    if stop_event.is_set():
+                        break
+                    retry_rows = self._fetch_pending_rows([mid])
+                    if not retry_rows:
+                        continue
+                    r = retry_rows[0]
+                    _emit(f"Opakuji: {r['filename']}")
+                    retry_cuda_fail: List[int] = []
+                    ok = True
+                    try:
+                        with self._lock:
+                            if r["media_type"] == "photo":
+                                if (
+                                    self.config.enable_captions
+                                    and r.get("caption_at") is None
+                                    and _is_error_pending(r.get("caption_error"))
+                                ):
+                                    ok = self._caption_photo(r, stop_event=stop_event, cuda_failed=retry_cuda_fail)
+                            else:
+                                need_asr = bool(
+                                    self.config.enable_transcripts
+                                    and r.get("transcript_at") is None
+                                    and _is_error_pending(r.get("transcript_error"))
+                                )
+                                need_cap = bool(
+                                    self.config.enable_captions
+                                    and r.get("caption_at") is None
+                                    and _is_error_pending(r.get("caption_error"))
+                                )
+                                transcript_text = str(r.get("transcript") or "")
+                                if need_asr:
+                                    transcript_text, asr_ok = self._transcribe(
+                                        r, stop_event=stop_event, cuda_failed=retry_cuda_fail
+                                    )
+                                    ok = ok and asr_ok
+                                if not stop_event.is_set() and need_cap:
+                                    cap_ok = self._caption_video(
+                                        r, transcript_text, stop_event, cuda_failed=retry_cuda_fail
+                                    )
+                                    ok = ok and cap_ok
+                        if ok and not stop_event.is_set():
+                            self.db.sync_fts_for_media_ids([mid])
+                    except ModelUnavailableError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        ok = False
+                        last_error = f"{r['filename']}: {exc}"[:300]
+                        if is_retryable_gpu_error(exc):
+                            retry_cuda_fail.append(mid)
+                        logger.exception("Opakovaný AI popis %s selhal", mid)
+                    if ok:
+                        failed = max(0, failed - 1)
+                        consec_cuda_fail = 0
+                    elif retry_cuda_fail:
+                        consec_cuda_fail += 1
+                        if consec_cuda_fail >= 5:
+                            logger.warning(
+                                "VRAM je stále obsazená (%d po sobě jdoucích chyb CUDA) — zbývající soubory se zkusí příště",
+                                consec_cuda_fail,
+                            )
+                            break
+                    else:
+                        consec_cuda_fail = 0
+                if failed == 0:
+                    last_error = None
+                    self.last_item_error = None
+                _emit("")
         finally:
             self.release_vram()
         return {

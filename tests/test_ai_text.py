@@ -496,3 +496,288 @@ def test_missing_originals_do_not_block_background_queues():
         assert st["result"]["skipped"] == ghosts, st["result"]
         assert st["totals"]["analyzed"] >= 2, st["totals"]
         assert st["totals"]["pending"] == ghosts, st["totals"]
+
+
+_REAL_CUDA_OOM_MSG = (
+    "CUDA error: out of memory Search for `cudaErrorMemoryAllocation' in "
+    "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html for more information. "
+    "CUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace "
+    "below might be incorrect. For debugging cons"
+)
+
+
+def test_past_cuda_oom_errors_are_automatically_retried_and_permanent_errors_stay_skipped(tmp_path):
+    """Všechny dřívější chyby CUDA out of memory v DB se automaticky zařadí zpět a zkusí znovu."""
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    Image.new("RGB", (320, 240), (200, 40, 40)).save(archive / "cervena.jpg")
+    Image.new("RGB", (320, 240), (40, 160, 60)).save(archive / "trvala_chyba.jpg")
+    _create_test_video_mp4(archive / "video_oom_popis.mp4")
+    _create_test_video_mp4(archive / "video_oom_prepis.mp4")
+
+    cfg = FindexConfig(archive_root=str(archive), data_dir=str(tmp_path / "data"), cpu_workers=2, enable_ocr=False)
+    app = create_app(cfg, mock_ai=True)
+    app.state.ai_engine._transcriber = FakeTranscriber()
+    app.state.ai_engine.cuda_retry_delay_sec = 0.0
+    client = TestClient(app)
+    client.post("/api/ai-text/stop")
+
+    client.post("/api/index/start", json={"with_post": False})
+    assert _wait(client, "/api/index/status")["stage"] == "done"
+
+    engine = app.state.ai_engine
+    conn = engine.db._get_conn()
+    ids = {r["filename"]: int(r["id"]) for r in conn.execute("SELECT id, filename FROM media_files").fetchall()}
+
+    # Simulujeme starý stav databáze: fotka a video s CUDA OOM v caption_error, video s CUDA OOM v transcript_error
+    # a jednu fotku s trvalou chybou (chybějící soubor).
+    with engine.db.transaction() as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO media_ai_text(media_id, caption_at, caption_error) VALUES (?, NULL, ?)",
+            (ids["cervena.jpg"], _REAL_CUDA_OOM_MSG),
+        )
+        tx.execute(
+            "INSERT OR REPLACE INTO media_ai_text(media_id, caption_at, caption_error) VALUES (?, NULL, ?)",
+            (ids["trvala_chyba.jpg"], "Obrázek nejde načíst (odpojený disk a chybí náhled)."),
+        )
+        tx.execute(
+            "INSERT OR REPLACE INTO media_ai_text(media_id, transcript, transcript_json, transcript_at, caption_at, caption_error) "
+            "VALUES (?, 'Ahoj světe', '[]', '2026-01-01', NULL, ?)",
+            (ids["video_oom_popis.mp4"], _REAL_CUDA_OOM_MSG),
+        )
+        tx.execute(
+            "INSERT OR REPLACE INTO media_ai_text(media_id, caption, caption_at, transcript_at, transcript_error) "
+            "VALUES (?, 'Hotový popis', '2026-01-01', NULL, ?)",
+            (ids["video_oom_prepis.mp4"], "CUDA out of memory. Tried to allocate 1.50 GiB."),
+        )
+
+    assert engine.pending_count() == 3
+    assert set(engine.pending_ids(None)) == {
+        ids["cervena.jpg"],
+        ids["video_oom_popis.mp4"],
+        ids["video_oom_prepis.mp4"],
+    }
+    assert engine.media_ai(ids["cervena.jpg"])["error_retryable"] is True
+    assert engine.media_ai(ids["video_oom_popis.mp4"])["error_retryable"] is True
+    assert engine.media_ai(ids["video_oom_prepis.mp4"])["error_retryable"] is True
+    assert engine.media_ai(ids["trvala_chyba.jpg"])["error_retryable"] is False
+
+    res = engine.run_pending()
+    assert res["failed"] == 0, res
+    assert engine.pending_count() == 0
+
+    ai_red = engine.media_ai(ids["cervena.jpg"])
+    assert ai_red["caption_done"] is True
+    assert ai_red["caption_error"] is None
+    assert ai_red["error_retryable"] is False
+    assert "červená" in ai_red["caption"]
+
+    ai_vcap = engine.media_ai(ids["video_oom_popis.mp4"])
+    assert ai_vcap["caption_done"] is True
+    assert ai_vcap["caption_error"] is None
+    assert ai_vcap["caption"]
+
+    ai_vasr = engine.media_ai(ids["video_oom_prepis.mp4"])
+    assert ai_vasr["transcript_done"] is True
+    assert ai_vasr["transcript_error"] is None
+    assert ai_vasr["transcript"]
+
+    # Trvalá chyba nebyla zbytečně opakována
+    ai_perm = engine.media_ai(ids["trvala_chyba.jpg"])
+    assert ai_perm["caption_done"] is False
+    assert "Obrázek nejde načíst" in (ai_perm["caption_error"] or "")
+
+
+def test_future_cuda_oom_triggers_vram_recovery_and_immediate_retry(tmp_path):
+    """Při budoucí chybě CUDA OOM engine uvolní konkurenční model i VRAM hledání a soubor hned zkusí znovu."""
+    from findex.hf_models import MockCaptioner
+
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    Image.new("RGB", (320, 240), (200, 40, 40)).save(archive / "fotka.jpg")
+    _create_test_video_mp4(archive / "video.mp4")
+
+    cfg = FindexConfig(archive_root=str(archive), data_dir=str(tmp_path / "data"), cpu_workers=2, enable_ocr=False)
+    app = create_app(cfg, mock_ai=True)
+    engine = app.state.ai_engine
+    engine.cuda_retry_delay_sec = 0.0
+
+    vram_pressure_calls = []
+    transcriber_unloads = []
+    captioner_unloads = []
+    engine.on_vram_pressure = lambda: vram_pressure_calls.append(1)
+
+    class _FlakyCaptioner(MockCaptioner):
+        def __init__(self):
+            self.photo_calls = 0
+            self.video_calls = 0
+
+        def unload(self):
+            captioner_unloads.append(1)
+
+        def describe_photo(self, img, context=""):
+            self.photo_calls += 1
+            if self.photo_calls == 1:
+                raise RuntimeError(_REAL_CUDA_OOM_MSG)
+            return super().describe_photo(img, context=context)
+
+        def describe_video(self, frames, speech="", context=""):
+            self.video_calls += 1
+            if self.video_calls == 1:
+                raise RuntimeError(_REAL_CUDA_OOM_MSG)
+            return super().describe_video(frames, speech=speech, context=context)
+
+    class _FlakyTranscriber(FakeTranscriber):
+        def __init__(self):
+            self.calls = 0
+
+        def unload(self):
+            transcriber_unloads.append(1)
+
+        def transcribe(self, path: str):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("CUDA out of memory")
+            return super().transcribe(path)
+
+    cap = _FlakyCaptioner()
+    tr = _FlakyTranscriber()
+    engine._captioner = cap
+    engine._transcriber = tr
+
+    client = TestClient(app)
+    client.post("/api/ai-text/stop")
+    client.post("/api/index/start", json={"with_post": False})
+    assert _wait(client, "/api/index/status")["stage"] == "done"
+
+    res = engine.run_pending()
+    assert res["failed"] == 0, res
+    assert engine.pending_count() == 0
+    assert cap.photo_calls == 2
+    assert cap.video_calls == 2
+    assert tr.calls == 2
+    assert len(vram_pressure_calls) >= 3
+    assert len(transcriber_unloads) >= 2
+    assert len(captioner_unloads) >= 1
+
+
+def test_deferred_cuda_retry_and_next_run_recovery(tmp_path):
+    """Pokud OOM přetrvá i při okamžitých pokusech, zkusí se na konci běhu a případně v příštím běhu."""
+    from findex.hf_models import MockCaptioner
+
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    Image.new("RGB", (320, 240), (40, 70, 200)).save(archive / "modra.jpg")
+
+    cfg = FindexConfig(
+        archive_root=str(archive), data_dir=str(tmp_path / "data"), cpu_workers=2, enable_ocr=False, enable_transcripts=False
+    )
+    app = create_app(cfg, mock_ai=True)
+    engine = app.state.ai_engine
+    engine.cuda_retry_attempts = 2
+    engine.cuda_retry_delay_sec = 0.0
+
+    # A) Selžou oba okamžité pokusy v hlavním průchodu, ale závěrečný opakovací průchod už uspěje
+    class _PassTwoCaptioner(MockCaptioner):
+        def __init__(self):
+            self.calls = 0
+
+        def describe_photo(self, img, context=""):
+            self.calls += 1
+            if self.calls <= 2:
+                raise RuntimeError(_REAL_CUDA_OOM_MSG)
+            return super().describe_photo(img, context=context)
+
+    cap = _PassTwoCaptioner()
+    engine._captioner = cap
+
+    client = TestClient(app)
+    client.post("/api/ai-text/stop")
+    client.post("/api/index/start", json={"with_post": False})
+    assert _wait(client, "/api/index/status")["stage"] == "done"
+
+    res = engine.run_pending()
+    assert res["failed"] == 0, res
+    assert engine.pending_count() == 0
+    assert cap.calls == 3
+
+    # B) GPU zůstane plná celý první běh -> nespadne do nekonečné smyčky, zůstane pending a uspěje v dalším běhu
+    mid = engine.db._get_conn().execute("SELECT id FROM media_files WHERE filename = 'modra.jpg'").fetchone()[0]
+    with engine.db.transaction() as tx:
+        tx.execute("UPDATE media_ai_text SET caption = '', caption_at = NULL, caption_error = NULL WHERE media_id = ?", (mid,))
+
+    allow_ok = {"ok": False}
+
+    class _BusyThenFreeCaptioner(MockCaptioner):
+        def describe_photo(self, img, context=""):
+            if not allow_ok["ok"]:
+                raise RuntimeError(_REAL_CUDA_OOM_MSG)
+            return super().describe_photo(img, context=context)
+
+    engine._captioner = _BusyThenFreeCaptioner()
+    res1 = engine.run_pending()
+    assert res1["failed"] == 1
+    assert engine.pending_count() == 1
+    assert engine.media_ai(mid)["error_retryable"] is True
+
+    allow_ok["ok"] = True
+    res2 = engine.run_pending()
+    assert res2["failed"] == 0, res2
+    assert engine.pending_count() == 0
+    assert engine.media_ai(mid)["caption_done"] is True
+    assert engine.media_ai(mid)["caption_error"] is None
+
+
+def test_vision_captioner_and_whisper_oom_fallbacks(monkeypatch, tmp_path):
+    """VisionCaptioner při OOM zmenší fotku / ubere snímky videa a Whisper rozpůlí batch_size."""
+    import numpy as np
+    from findex.hf_models import SpeechTranscriber, VisionCaptioner
+
+    cfg = FindexConfig(data_dir=str(tmp_path / "data"))
+    cap = VisionCaptioner(cfg)
+    photo_sides = []
+
+    def _fake_gen_photo(images, prompt, max_new_tokens):
+        side = max(images[0].size)
+        photo_sides.append(side)
+        if side > 512:
+            raise RuntimeError(_REAL_CUDA_OOM_MSG)
+        return "Fotka v menším rozlišení."
+
+    monkeypatch.setattr("findex.hf_models._release_cuda", lambda: None)
+    monkeypatch.setattr(cap, "_generate", _fake_gen_photo)
+    assert cap.describe_photo(Image.new("RGB", (1200, 900), (10, 20, 30))) == "Fotka v menším rozlišení."
+    assert photo_sides == [896, 512]
+
+    video_attempts = []
+
+    def _fake_gen_video(images, prompt, max_new_tokens):
+        video_attempts.append((len(images), max(images[0].size)))
+        if len(images) > 2:
+            raise RuntimeError("CUDA error: out of memory")
+        return "Shrnutí ze 2 snímků."
+
+    monkeypatch.setattr(cap, "_generate", _fake_gen_video)
+    frames = [Image.new("RGB", (600, 400), (i * 30, 10, 10)) for i in range(6)]
+    assert cap.describe_video(frames) == "Shrnutí ze 2 snímků."
+    assert video_attempts == [(6, 448), (4, 336), (2, 280)]
+
+    # Whisper batch_size halving 8 -> 4 -> 2
+    st = SpeechTranscriber(cfg)
+    whisper_batches = []
+
+    def _fake_pipe(inp, **kwargs):
+        bs = kwargs["batch_size"]
+        whisper_batches.append(bs)
+        if bs > 2:
+            raise RuntimeError("CUDA error: out of memory")
+        return {"chunks": [{"timestamp": (0.0, 2.0), "text": "Ahoj tady test."}]}
+
+    st._pipe = _fake_pipe
+    monkeypatch.setattr(st, "detect_language", lambda audio: "cs")
+    audio = np.full(16000 * 2, 0.2, dtype=np.float32)
+    out = st.transcribe_audio(audio)
+    assert whisper_batches == [8, 4, 2]
+    assert st._adaptive_batch_cap == 2
+    assert "Ahoj tady test." in out["text"]
+

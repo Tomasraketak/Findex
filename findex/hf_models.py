@@ -66,6 +66,31 @@ def hf_from_pretrained(loader: Callable[..., Any], model_id: str, config: Findex
             ) from exc
 
 
+RETRYABLE_GPU_ERROR_PATTERNS = (
+    "out of memory",
+    "cudaerrormemoryallocation",
+    "cuda error",
+    "cuda kernel error",
+    "cublas_status_alloc_failed",
+    "cudnn_status_alloc_failed",
+    "hip out of memory",
+)
+
+
+def is_retryable_gpu_error(err: Any) -> bool:
+    """True pro dočasnou chybu GPU/VRAM (CUDA out of memory apod.), kterou má smysl zkusit znovu."""
+    if err is None:
+        return False
+    if isinstance(err, BaseException) and "outofmemory" in type(err).__name__.lower():
+        return True
+    msg = str(err).lower()
+    if not msg:
+        return False
+    if any(pat in msg for pat in RETRYABLE_GPU_ERROR_PATTERNS):
+        return True
+    return "cuda" in msg and ("memory" in msg or "alloc" in msg or "oom" in msg)
+
+
 def _release_cuda() -> None:
     try:
         from findex.vision import cleanup_cuda_cache
@@ -254,6 +279,7 @@ class VisionCaptioner:
         self.device = "cpu"
         self.dtype = None
         self._batch_supported = True
+        self._adaptive_batch_cap: Optional[int] = None
 
     @property
     def is_loaded(self) -> bool:
@@ -268,8 +294,8 @@ class VisionCaptioner:
 
             loader = getattr(transformers, "AutoModelForImageTextToText", None) or getattr(transformers, "AutoModelForVision2Seq")
             self.device, self.dtype = _device_and_dtype(self.config)
-            self._processor = hf_from_pretrained(AutoProcessor.from_pretrained, self.model_id, self.config)
-            tok = getattr(self._processor, "tokenizer", None)
+            processor = hf_from_pretrained(AutoProcessor.from_pretrained, self.model_id, self.config)
+            tok = getattr(processor, "tokenizer", None)
             if tok is not None:
                 tok.padding_side = "left"
                 if getattr(tok, "pad_token_id", None) is None and getattr(tok, "eos_token_id", None) is not None:
@@ -278,13 +304,28 @@ class VisionCaptioner:
                 loader.from_pretrained, self.model_id, self.config,
                 dtype=self.dtype if self.device == "cuda" else None,
             )
-            self._model = model.to(self.device).eval()
+            try:
+                self._model = model.to(self.device).eval()
+                self._processor = processor
+            except Exception as exc:
+                self._model = None
+                self._processor = None
+                if is_retryable_gpu_error(exc):
+                    _release_cuda()
+                raise
 
     def unload(self) -> None:
         with self._lock:
             self._model = None
             self._processor = None
+            self._adaptive_batch_cap = None
         _release_cuda()
+
+    def _effective_batch_size(self, maximum: int = 16) -> int:
+        bs = max(1, min(maximum, recommended_caption_batch_size(self.config)))
+        if self._adaptive_batch_cap is not None:
+            bs = max(1, min(bs, self._adaptive_batch_cap))
+        return bs
 
     def _generate(self, images: Sequence[Image.Image], prompt: str, max_new_tokens: int) -> str:
         self.load()
@@ -294,18 +335,29 @@ class VisionCaptioner:
         content: List[Dict[str, Any]] = [{"type": "image", "image": im} for im in images]
         content.append({"type": "text", "text": prompt})
         messages = [{"role": "user", "content": content}]
-        with self._lock:
-            inputs = self._processor.apply_chat_template(
-                messages, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
-            )
-            inputs = {k: (v.to(self.device) if hasattr(v, "to") else v) for k, v in inputs.items()}
-            with torch.inference_mode():
-                out = self._model.generate(
-                    **inputs, max_new_tokens=max_new_tokens, do_sample=False, repetition_penalty=1.05
+        inputs = None
+        out = None
+        try:
+            with self._lock:
+                inputs = self._processor.apply_chat_template(
+                    messages, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
                 )
-            new_tokens = out[:, inputs["input_ids"].shape[1]:]
-            text = self._processor.batch_decode(new_tokens, skip_special_tokens=True)[0]
-        return clean_caption(text)
+                inputs = {k: (v.to(self.device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+                with torch.inference_mode():
+                    out = self._model.generate(
+                        **inputs, max_new_tokens=max_new_tokens, do_sample=False, repetition_penalty=1.05
+                    )
+                new_tokens = out[:, inputs["input_ids"].shape[1]:]
+                text = self._processor.batch_decode(new_tokens, skip_special_tokens=True)[0]
+            return clean_caption(text)
+        except Exception as exc:
+            inputs = None
+            out = None
+            if is_retryable_gpu_error(exc):
+                _release_cuda()
+            raise
+        finally:
+            del inputs, out
 
     def _generate_batch(
         self,
@@ -325,6 +377,8 @@ class VisionCaptioner:
             [{"role": "user", "content": [{"type": "image", "image": im} for im in imgs] + [{"type": "text", "text": prompt}]}]
             for imgs, prompt in items
         ]
+        inputs = None
+        out = None
         try:
             with self._lock:
                 tok = getattr(self._processor, "tokenizer", None)
@@ -350,47 +404,77 @@ class VisionCaptioner:
                 raise RuntimeError(f"Batched decode returned {len(texts)} != {len(items)}")
             return [clean_caption(t) for t in texts]
         except Exception as exc:
-            msg = str(exc).lower()
-            if "out of memory" in msg or "cuda" in msg and "memory" in msg:
+            inputs = None
+            out = None
+            if is_retryable_gpu_error(exc):
                 _release_cuda()
                 if len(items) > 1:
                     mid = len(items) // 2
-                    logger.info("Qwen-VL batch OOM (n=%d) — půlím dávku", len(items))
+                    self._adaptive_batch_cap = (
+                        min(self._adaptive_batch_cap, mid) if self._adaptive_batch_cap is not None else mid
+                    )
+                    logger.info("Qwen-VL batch OOM (n=%d) — půlím dávku na %d", len(items), mid)
                     return self._generate_batch(items[:mid], max_new_tokens) + self._generate_batch(items[mid:], max_new_tokens)
                 raise
             logger.info("Qwen-VL dávkový režim nepodporován (%s) — přepínám na jednotlivé snímky", exc)
             self._batch_supported = False
             return [self._generate(imgs, prompt, max_new_tokens) for imgs, prompt in items]
+        finally:
+            del inputs, out
 
     def _context(self, context: str) -> str:
         context = re.sub(r"\s+", " ", context or "").strip()
         return PROMPTS[self.lang]["context"].format(path=context[:160]) if context else ""
 
     def describe_photo(self, img: Image.Image, context: str = "") -> str:
-        return self._generate([_fit(img, 896)], PROMPTS[self.lang]["photo"] + self._context(context), 180)
+        prompt = PROMPTS[self.lang]["photo"] + self._context(context)
+        sides = (896, 512, 384)
+        for idx, side in enumerate(sides):
+            try:
+                return self._generate([_fit(img, side)], prompt, 180)
+            except Exception as exc:
+                if not is_retryable_gpu_error(exc) or idx + 1 >= len(sides):
+                    raise
+                logger.info("Qwen-VL OOM u fotky (%d px) — zkouším menší rozlišení (%d px)", side, sides[idx + 1])
+                _release_cuda()
+        raise RuntimeError("Nepodařilo se popsat fotku")
 
     def describe_photos_batch(self, items: Sequence[tuple[Image.Image, str]]) -> List[str]:
         if not items:
             return []
         prepared = [([_fit(img, 896)], PROMPTS[self.lang]["photo"] + self._context(ctx)) for img, ctx in items]
-        bs = recommended_caption_batch_size(self.config)
         out: List[str] = []
-        for i in range(0, len(prepared), bs):
+        i = 0
+        while i < len(prepared):
+            bs = self._effective_batch_size(16)
             out.extend(self._generate_batch(prepared[i : i + bs], 180))
+            i += bs
         return out
 
     def describe_scene(self, img: Image.Image) -> str:
-        return self._generate([_fit(img, 640)], PROMPTS[self.lang]["scene"], 70)
+        prompt = PROMPTS[self.lang]["scene"]
+        sides = (640, 384)
+        for idx, side in enumerate(sides):
+            try:
+                return self._generate([_fit(img, side)], prompt, 70)
+            except Exception as exc:
+                if not is_retryable_gpu_error(exc) or idx + 1 >= len(sides):
+                    raise
+                logger.info("Qwen-VL OOM u snímku videa (%d px) — zkouším menší rozlišení (%d px)", side, sides[idx + 1])
+                _release_cuda()
+        raise RuntimeError("Nepodařilo se popsat snímek videa")
 
     def describe_scenes_batch(self, images: Sequence[Image.Image]) -> List[str]:
         if not images:
             return []
         prompt = PROMPTS[self.lang]["scene"]
         prepared = [([_fit(img, 640)], prompt) for img in images]
-        bs = min(8, max(2, recommended_caption_batch_size(self.config)))
         out: List[str] = []
-        for i in range(0, len(prepared), bs):
+        i = 0
+        while i < len(prepared):
+            bs = self._effective_batch_size(8)
             out.extend(self._generate_batch(prepared[i : i + bs], 70))
+            i += bs
         return out
 
     def describe_video(self, frames: Sequence[Image.Image], speech: str = "", context: str = "") -> str:
@@ -398,7 +482,29 @@ class VisionCaptioner:
         speech = re.sub(r"\s+", " ", speech or "").strip()
         sp = p["speech"].format(text=speech[:700]) if speech else ""
         prompt = p["video"].format(speech=sp) + self._context(context)
-        return self._generate([_fit(f, 448) for f in frames[:6]], prompt, 220)
+        src = list(frames)
+        profiles = ((6, 448), (4, 336), (2, 280))
+        for idx, (max_n, side) in enumerate(profiles):
+            if len(src) <= max_n:
+                picked = src
+            else:
+                step = (len(src) - 1) / max(1, max_n - 1)
+                picked = [src[round(i * step)] for i in range(max_n)]
+            try:
+                return self._generate([_fit(f, side) for f in picked], prompt, 220)
+            except Exception as exc:
+                if not is_retryable_gpu_error(exc) or idx + 1 >= len(profiles):
+                    raise
+                nxt_n, nxt_side = profiles[idx + 1]
+                logger.info(
+                    "Qwen-VL OOM u shrnutí videa (%d snímků, %d px) — zkouším %d snímků (%d px)",
+                    len(picked),
+                    side,
+                    min(len(src), nxt_n),
+                    nxt_side,
+                )
+                _release_cuda()
+        raise RuntimeError("Nepodařilo se popsat video")
 
 
 class MockCaptioner:
@@ -640,6 +746,7 @@ class SpeechTranscriber:
         self.model_id = config.whisper_model
         self._pipe = None
         self._lock = threading.RLock()
+        self._adaptive_batch_cap = 8
 
     @property
     def is_loaded(self) -> bool:
@@ -661,7 +768,12 @@ class SpeechTranscriber:
                 dtype=dt,
                 low_cpu_mem_usage=True,
             )
-            model = model.to(device).eval()
+            try:
+                model = model.to(device).eval()
+            except Exception as exc:
+                if is_retryable_gpu_error(exc):
+                    _release_cuda()
+                raise
             processor = hf_from_pretrained(AutoProcessor.from_pretrained, self.model_id, self.config)
             common: Dict[str, Any] = dict(
                 model=model,
@@ -680,6 +792,7 @@ class SpeechTranscriber:
     def unload(self) -> None:
         with self._lock:
             self._pipe = None
+            self._adaptive_batch_cap = 8
         _release_cuda()
 
     def detect_language(self, audio: np.ndarray) -> Optional[str]:
@@ -715,7 +828,9 @@ class SpeechTranscriber:
             try:
                 with self._lock:
                     lang = self.detect_language(audio)
-            except Exception:  # noqa: BLE001 — bez rozpoznání jazyka se přepisuje jako dřív
+            except Exception as exc:  # noqa: BLE001 — bez rozpoznání jazyka se přepisuje jako dřív
+                if is_retryable_gpu_error(exc):
+                    _release_cuda()
                 logger.debug("Jazyk řeči nejde určit předem", exc_info=True)
         if lang:
             base_gen["language"] = str(lang).strip()
@@ -744,19 +859,32 @@ class SpeechTranscriber:
         with self._lock:
             res = None
             last_err: Optional[Exception] = None
+            bs = max(1, min(8, int(self._adaptive_batch_cap)))
             for gen_kw in gen_candidates:
-                try:
-                    res = self._pipe(
-                        {"raw": audio, "sampling_rate": SAMPLE_RATE},
-                        return_timestamps=True,
-                        chunk_length_s=30,
-                        batch_size=8,
-                        generate_kwargs=gen_kw,
-                    )
+                while True:
+                    try:
+                        res = self._pipe(
+                            {"raw": audio, "sampling_rate": SAMPLE_RATE},
+                            return_timestamps=True,
+                            chunk_length_s=30,
+                            batch_size=bs,
+                            generate_kwargs=gen_kw,
+                        )
+                        break
+                    except (TypeError, ValueError) as exc:
+                        last_err = exc
+                        break
+                    except Exception as exc:
+                        if is_retryable_gpu_error(exc):
+                            _release_cuda()
+                            if bs > 1:
+                                bs = max(1, bs // 2)
+                                self._adaptive_batch_cap = min(self._adaptive_batch_cap, bs)
+                                logger.info("Whisper OOM — snižuji batch_size na %d", bs)
+                                continue
+                        raise
+                if res is not None:
                     break
-                except (TypeError, ValueError) as exc:
-                    last_err = exc
-                    continue
             if res is None:
                 assert last_err is not None
                 raise last_err

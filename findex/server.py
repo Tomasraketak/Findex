@@ -670,7 +670,7 @@ def create_app(
 
     custom_engine = CustomObjectEngine(cfg, db, visual_store, mock_ai=mock_ai)
     custom_jobs: CustomObjectJobManager
-    ai_engine = AiTextEngine(cfg, db, mock_ai=mock_ai)
+    ai_engine = AiTextEngine(cfg, db, mock_ai=mock_ai, on_vram_pressure=search_engine.release_vram)
     ai_jobs: AiTextJobManager
     analyzer = ShotAnalyzer(cfg, db, visual_store, text_encoder=search_engine._encode_query_text, mock_ai=mock_ai)
     search_engine.sound_search = analyzer.sound_hits
@@ -3199,6 +3199,7 @@ def create_app(
     def api_ai_text_start() -> Dict[str, Any]:
         db.set_meta("ai_text_paused", "0")
         try:
+            search_engine.release_vram()
             return _ai_text_payload(ai_jobs.start(user=True))
         except JobBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
