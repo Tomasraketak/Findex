@@ -40,15 +40,17 @@ import queue
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections import Counter, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from findex.config import PHOTO_EXTENSIONS, RAW_EXTENSIONS, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS
 from findex.db import FindexDB, format_bytes_human, utc_now_iso
@@ -59,6 +61,10 @@ logger = logging.getLogger(__name__)
 PS_SCRIPT = Path(__file__).with_name("phone_mtp.ps1")
 STAGING_DIR_NAME = ".findex-import-tmp"
 MIN_FREE_BYTES = 200 * 1024 * 1024
+_PARTIAL_CHUNK = 64 * 1024
+# Velká videa nad 16 MB s totožným názvem, velikostí i časem stačí na FS ověřit přes 9 kontrolních bloků
+_SAMPLED_VERIFY_MIN_BYTES = 16 * 1024 * 1024
+_MTP_FAST_MATCH_MIN_BYTES = 4096
 
 # Složky, které se na cílovém disku při hledání duplicit neprocházejí (systém, programy, koš)
 _DISK_SKIP_DIRS = {
@@ -320,19 +326,104 @@ def _safe_name(name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Hashování (s keší — kandidáti na disku se hashují jen jednou za import)
+# Hashování (s paměťovou i trvalou SQLite keší — kandidáti na disku se čtou jen jednou)
 # ---------------------------------------------------------------------------
 
-def partial_hash(path: Path, chunk: int = 64 * 1024) -> str:
+def _norm_key(p: Path | str) -> str:
+    return os.path.normcase(os.path.abspath(str(p)))
+
+
+def _same_mtime(t1: float, t2: float, allow_tz_shift: bool = True) -> bool:
+    """Časy jsou stejné (±2 s), nebo posunuté o celé hodiny (Windows MTP / letní čas / jiné pásmo)."""
+    diff = abs(t1 - t2)
+    if diff <= 2.0:
+        return True
+    if not allow_tz_shift:
+        return False
+    return diff <= 14 * 3600 + 2 and min(diff % 3600, 3600 - diff % 3600) <= 2.0
+
+
+def partial_hash(path: Path, chunk: int = _PARTIAL_CHUNK) -> str:
+    """Rychlý částečný BLAKE2b hash (velikost + prvních a posledních 64 KB) — shodný s ``media_files.content_hash``."""
     size = path.stat().st_size
-    h = hashlib.blake2b(digest_size=16)
-    h.update(str(size).encode())
+    h = hashlib.blake2b(digest_size=20)
+    h.update(struct.pack("<Q", size))
     with open(path, "rb") as f:
-        h.update(f.read(chunk))
-        if size > chunk:
-            f.seek(max(chunk, size - chunk))
+        if size <= chunk * 2:
+            h.update(f.read())
+        else:
+            h.update(f.read(chunk))
+            f.seek(size - chunk)
             h.update(f.read(chunk))
     return h.hexdigest()
+
+
+def sampled_hash(path: Path, chunk: int = _PARTIAL_CHUNK, stop: Optional[threading.Event] = None) -> str:
+    """BLAKE2b přes 7 rovnoměrně rozmístěných 64KB bloků uvnitř velkého souboru (doplněk k ``partial_hash``)."""
+    size = path.stat().st_size
+    h = hashlib.blake2b(digest_size=20)
+    h.update(struct.pack("<Q", size))
+    span = max(0, size - chunk)
+    with open(path, "rb") as f:
+        for i in range(1, 8):
+            if stop is not None and stop.is_set():
+                raise ImportStopped()
+            f.seek((span * i) // 8)
+            h.update(f.read(chunk))
+    return h.hexdigest()
+
+
+class StreamHasher:
+    """Spočítá částečný (shodný s ``media_files.content_hash``) i plný BLAKE2b hash v jediném průchodu."""
+
+    def __init__(self, chunk: int = _PARTIAL_CHUNK) -> None:
+        self._chunk = chunk
+        self._limit = chunk * 2
+        self._total = 0
+        self._full = hashlib.blake2b(digest_size=20)
+        self._head = bytearray()
+        self._tail = bytearray()
+
+    def update(self, data: bytes | memoryview) -> None:
+        if not data:
+            return
+        n = len(data)
+        self._full.update(data)
+        if len(self._head) < self._limit:
+            self._head.extend(data[: self._limit - len(self._head)])
+        if n >= self._chunk:
+            self._tail = bytearray(data[-self._chunk:])
+        else:
+            self._tail.extend(data)
+            if len(self._tail) > self._chunk:
+                del self._tail[:-self._chunk]
+        self._total += n
+
+    def finish(self) -> Tuple[str, str]:
+        ph = hashlib.blake2b(digest_size=20)
+        ph.update(struct.pack("<Q", self._total))
+        if self._total <= self._limit:
+            ph.update(self._head)
+        else:
+            ph.update(self._head[: self._chunk])
+            ph.update(self._tail[-self._chunk:])
+        return ph.hexdigest(), self._full.hexdigest()
+
+
+def full_and_partial_hash(
+    path: Path, stop: Optional[threading.Event] = None, chunk: int = _PARTIAL_CHUNK
+) -> Tuple[str, str]:
+    """V jednom sekvenčním čtení spočítá ``(partial_hash, full_hash)``."""
+    sh = StreamHasher(chunk=chunk)
+    with open(path, "rb") as f:
+        while True:
+            if stop is not None and stop.is_set():
+                raise ImportStopped()
+            buf = f.read(4 * 1024 * 1024)
+            if not buf:
+                break
+            sh.update(buf)
+    return sh.finish()
 
 
 def full_hash(path: Path, stop: Optional[threading.Event] = None) -> str:
@@ -349,35 +440,374 @@ def full_hash(path: Path, stop: Optional[threading.Event] = None) -> str:
 
 
 class HashCache:
-    def __init__(self) -> None:
+    """
+    Vláknově bezpečná keš hashů s volitelnou trvalou vrstvou v SQLite (``disk_file_hashes``)
+    a znovupoužitím ``media_files.content_hash``. Čtení z cílového HDD se serializuje, aby se
+    u plotnového USB disku netloukly hlavičky; zdrojové soubory (SD karta / SSD) se čtou paralelně.
+    """
+
+    def __init__(self, persist: bool = False) -> None:
+        self._persist = persist
+        self._lock = threading.RLock()
+        self._hdd_lock = threading.Lock()
         self._partial: Dict[str, str] = {}
         self._full: Dict[str, str] = {}
+        self._sampled: Dict[str, str] = {}
+        # norm_key -> (size, mtime_ns, partial_hash, full_hash) z disk_file_hashes
+        self._db_hashes: Dict[str, Tuple[int, int, Optional[str], Optional[str]]] = {}
+        # norm_key -> (size, mtime_sec, content_hash, taken_at) z media_files
+        self._indexed: Dict[str, Tuple[int, float, Optional[str], Optional[str]]] = {}
+        # norm_key -> (size, mtime_ns, partial_hash, full_hash) čekající na dávkový zápis
+        self._pending: Dict[str, Tuple[int, int, Optional[str], Optional[str]]] = {}
+
+    def preload(
+        self,
+        db: FindexDB,
+        sizes: Iterable[int],
+        indexed_info: Optional[Dict[str, Tuple[int, float, Optional[str], Optional[str]]]] = None,
+    ) -> None:
+        """Načte uložené hashe pro sledované velikosti (volat jen z hlavního vlákna importu)."""
+        size_list = sorted({int(s) for s in sizes if int(s) >= 0})
+        loaded: Dict[str, Tuple[int, int, Optional[str], Optional[str]]] = {}
+        if size_list:
+            conn = db._get_conn()
+            for i in range(0, len(size_list), 900):
+                chunk = size_list[i : i + 900]
+                ph = ",".join("?" * len(chunk))
+                for r in conn.execute(
+                    f"SELECT path_key, size, mtime_ns, partial_hash, full_hash FROM disk_file_hashes WHERE size IN ({ph})",
+                    chunk,
+                ):
+                    loaded[str(r["path_key"])] = (
+                        int(r["size"]),
+                        int(r["mtime_ns"]),
+                        str(r["partial_hash"]) if r["partial_hash"] else None,
+                        str(r["full_hash"]) if r["full_hash"] else None,
+                    )
+        with self._lock:
+            self._db_hashes.update(loaded)
+            if indexed_info:
+                self._indexed.update(indexed_info)
+
+    def indexed_taken_at(self, path: Path | str) -> Optional[str]:
+        with self._lock:
+            info = self._indexed.get(_norm_key(path))
+            return info[3] if info else None
+
+    def flush(self, db: FindexDB) -> int:
+        """Dávkově zapíše nově spočítané hashe diskových souborů do ``disk_file_hashes`` (z hlavního vlákna)."""
+        if not self._persist:
+            return 0
+        with self._lock:
+            if not self._pending:
+                return 0
+            items = list(self._pending.items())
+            self._pending.clear()
+        now = utc_now_iso()
+        rows = [(pk, sz, mt, ph, fh, now) for pk, (sz, mt, ph, fh) in items]
+        with db.transaction() as conn:
+            conn.executemany(
+                "INSERT INTO disk_file_hashes(path_key, size, mtime_ns, partial_hash, full_hash, updated_at) "
+                "VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(path_key) DO UPDATE SET "
+                "  partial_hash = CASE WHEN disk_file_hashes.size = excluded.size AND disk_file_hashes.mtime_ns = excluded.mtime_ns "
+                "    THEN COALESCE(excluded.partial_hash, disk_file_hashes.partial_hash) ELSE excluded.partial_hash END, "
+                "  full_hash = CASE WHEN disk_file_hashes.size = excluded.size AND disk_file_hashes.mtime_ns = excluded.mtime_ns "
+                "    THEN COALESCE(excluded.full_hash, disk_file_hashes.full_hash) ELSE excluded.full_hash END, "
+                "  size = excluded.size, mtime_ns = excluded.mtime_ns, updated_at = excluded.updated_at",
+                rows,
+            )
+        return len(rows)
+
+    def _queue_persist(self, nk: str, size: int, mtime_ns: int, ph: Optional[str], fh: Optional[str]) -> None:
+        if not self._persist or size < 0 or mtime_ns <= 0:
+            return
+        prev = self._pending.get(nk)
+        if prev is not None and prev[0] == size and prev[1] == mtime_ns:
+            ph = ph or prev[2]
+            fh = fh or prev[3]
+        self._pending[nk] = (size, mtime_ns, ph, fh)
+        old_db = self._db_hashes.get(nk)
+        if old_db is not None and old_db[0] == size and old_db[1] == mtime_ns:
+            ph = ph or old_db[2]
+            fh = fh or old_db[3]
+        self._db_hashes[nk] = (size, mtime_ns, ph, fh)
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._pending)
 
     def forget(self, path: Path) -> None:
-        self._partial.pop(str(path), None)
-        self._full.pop(str(path), None)
+        nk = _norm_key(path)
+        with self._lock:
+            self._partial.pop(nk, None)
+            self._full.pop(nk, None)
+            self._sampled.pop(nk, None)
 
-    def same_content(self, a: Path, b: Path, stop: Optional[threading.Event] = None) -> bool:
+    def remember(
+        self,
+        path: Path,
+        partial: Optional[str] = None,
+        full: Optional[str] = None,
+        size: Optional[int] = None,
+        mtime_ns: Optional[int] = None,
+        persist: bool = False,
+    ) -> None:
+        nk = _norm_key(path)
+        with self._lock:
+            if partial:
+                self._partial[nk] = partial
+            if full:
+                self._full[nk] = full
+            if persist and size is not None and mtime_ns is not None:
+                self._queue_persist(nk, int(size), int(mtime_ns), partial, full)
+
+    def move(
+        self,
+        src: Path,
+        dst: Path,
+        size: Optional[int] = None,
+        mtime_ns: Optional[int] = None,
+        persist: bool = True,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        src_k = _norm_key(src)
+        dst_k = _norm_key(dst)
+        with self._lock:
+            ph = self._partial.pop(src_k, None)
+            fh = self._full.pop(src_k, None)
+            sh = self._sampled.pop(src_k, None)
+            if ph:
+                self._partial[dst_k] = ph
+            if fh:
+                self._full[dst_k] = fh
+            if sh:
+                self._sampled[dst_k] = sh
+            if persist and (ph or fh) and size is not None and mtime_ns is not None:
+                self._queue_persist(dst_k, int(size), int(mtime_ns), ph, fh)
+            return ph, fh
+
+    def _resolve_stat(self, p: Path, size_hint: Optional[int], mtime_ns_hint: Optional[int]) -> Tuple[int, int]:
+        if size_hint is not None and mtime_ns_hint is not None and size_hint >= 0 and mtime_ns_hint > 0:
+            return int(size_hint), int(mtime_ns_hint)
+        st = p.stat()
+        return int(st.st_size), int(st.st_mtime_ns)
+
+    def has_cached_partial(self, p: Path, size_hint: Optional[int] = None, mtime_ns_hint: Optional[int] = None) -> bool:
+        nk = _norm_key(p)
+        with self._lock:
+            if nk in self._partial:
+                return True
+            if size_hint is not None and mtime_ns_hint is not None:
+                row = self._db_hashes.get(nk)
+                if row is not None and row[0] == size_hint and row[1] == mtime_ns_hint and row[2]:
+                    return True
+                idx = self._indexed.get(nk)
+                if idx is not None and idx[0] == size_hint and idx[2] and abs(mtime_ns_hint / 1e9 - idx[1]) <= 0.01:
+                    return True
+            return False
+
+    def has_cached_full(self, p: Path, size_hint: Optional[int] = None, mtime_ns_hint: Optional[int] = None) -> bool:
+        nk = _norm_key(p)
+        with self._lock:
+            if nk in self._full:
+                return True
+            if size_hint is not None and mtime_ns_hint is not None:
+                row = self._db_hashes.get(nk)
+                if row is not None and row[0] == size_hint and row[1] == mtime_ns_hint and row[3]:
+                    return True
+            return False
+
+    def peek_disk_hashes(
+        self, p: Path | str, size_hint: int, mtime_ns_hint: int
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Vrátí ``(partial_hash, full_hash)`` z paměťové/DB keše bez jakéhokoli čtení z disku."""
+        nk = _norm_key(p)
+        with self._lock:
+            ph = self._partial.get(nk)
+            fh = self._full.get(nk)
+            row = self._db_hashes.get(nk)
+            if row is not None and row[0] == size_hint and row[1] == mtime_ns_hint:
+                ph = ph or row[2]
+                fh = fh or row[3]
+            if ph is None:
+                idx = self._indexed.get(nk)
+                if idx is not None and idx[0] == size_hint and idx[2] and abs(mtime_ns_hint / 1e9 - idx[1]) <= 0.01:
+                    ph = idx[2]
+            return ph, fh
+
+    def partial(
+        self,
+        p: Path,
+        size_hint: Optional[int] = None,
+        mtime_ns_hint: Optional[int] = None,
+        is_disk: bool = False,
+    ) -> str:
+        nk = _norm_key(p)
+        with self._lock:
+            hit = self._partial.get(nk)
+            if hit is not None:
+                return hit
+        if is_disk and self._persist:
+            sz, mt = self._resolve_stat(p, size_hint, mtime_ns_hint)
+            with self._lock:
+                row = self._db_hashes.get(nk)
+                if row is not None and row[0] == sz and row[1] == mt and row[2]:
+                    self._partial[nk] = row[2]
+                    return row[2]
+                idx = self._indexed.get(nk)
+                if idx is not None and idx[0] == sz and idx[2] and abs(mt / 1e9 - idx[1]) <= 0.01:
+                    self._partial[nk] = idx[2]
+                    self._queue_persist(nk, sz, mt, idx[2], None)
+                    return idx[2]
+            with self._hdd_lock:
+                # Re-check po získání zámku
+                with self._lock:
+                    hit = self._partial.get(nk)
+                    if hit is not None:
+                        return hit
+                st = p.stat()
+                val = partial_hash(p)
+                sz, mt = int(st.st_size), int(st.st_mtime_ns)
+            with self._lock:
+                self._partial[nk] = val
+                self._queue_persist(nk, sz, mt, val, None)
+            return val
+        val = partial_hash(p)
+        with self._lock:
+            self._partial[nk] = val
+        return val
+
+    def sampled(self, p: Path, stop: Optional[threading.Event] = None, is_disk: bool = False) -> str:
+        nk = _norm_key(p)
+        with self._lock:
+            hit = self._sampled.get(nk)
+            if hit is not None:
+                return hit
+        if is_disk:
+            with self._hdd_lock:
+                with self._lock:
+                    hit = self._sampled.get(nk)
+                    if hit is not None:
+                        return hit
+                val = sampled_hash(p, stop=stop)
+        else:
+            val = sampled_hash(p, stop=stop)
+        with self._lock:
+            self._sampled[nk] = val
+        return val
+
+    def full(
+        self,
+        p: Path,
+        stop: Optional[threading.Event] = None,
+        size_hint: Optional[int] = None,
+        mtime_ns_hint: Optional[int] = None,
+        is_disk: bool = False,
+    ) -> str:
+        nk = _norm_key(p)
+        with self._lock:
+            hit = self._full.get(nk)
+            if hit is not None:
+                return hit
+        if is_disk and self._persist:
+            sz, mt = self._resolve_stat(p, size_hint, mtime_ns_hint)
+            with self._lock:
+                row = self._db_hashes.get(nk)
+                if row is not None and row[0] == sz and row[1] == mt and row[3]:
+                    self._full[nk] = row[3]
+                    if row[2]:
+                        self._partial.setdefault(nk, row[2])
+                    return row[3]
+            with self._hdd_lock:
+                with self._lock:
+                    hit = self._full.get(nk)
+                    if hit is not None:
+                        return hit
+                st = p.stat()
+                ph, fh = full_and_partial_hash(p, stop=stop)
+                sz, mt = int(st.st_size), int(st.st_mtime_ns)
+            with self._lock:
+                self._partial[nk] = ph
+                self._full[nk] = fh
+                self._queue_persist(nk, sz, mt, ph, fh)
+            return fh
+        ph, fh = full_and_partial_hash(p, stop=stop)
+        with self._lock:
+            self._partial.setdefault(nk, ph)
+            self._full[nk] = fh
+        return fh
+
+    def same_content(
+        self,
+        a: Path,
+        b: Path,
+        stop: Optional[threading.Event] = None,
+        b_size: Optional[int] = None,
+        b_mtime_ns: Optional[int] = None,
+        b_is_disk: bool = False,
+    ) -> bool:
         try:
-            if a.stat().st_size != b.stat().st_size:
+            a_size = a.stat().st_size
+            cand_size = b_size if (b_size is not None and b_size >= 0) else b.stat().st_size
+            if a_size != cand_size:
                 return False
-            if self.partial(a) != self.partial(b):
+            if self.partial(a) != self.partial(b, size_hint=b_size, mtime_ns_hint=b_mtime_ns, is_disk=b_is_disk):
                 return False
-            return self.full(a, stop) == self.full(b, stop)
+            if a_size <= _PARTIAL_CHUNK * 2:
+                return True  # částečný hash už pokryl celý soubor
+            return self.full(a, stop) == self.full(
+                b, stop, size_hint=b_size, mtime_ns_hint=b_mtime_ns, is_disk=b_is_disk
+            )
         except OSError:
             return False
 
-    def partial(self, p: Path) -> str:
-        k = str(p)
-        if k not in self._partial:
-            self._partial[k] = partial_hash(p)
-        return self._partial[k]
 
-    def full(self, p: Path, stop: Optional[threading.Event] = None) -> str:
-        k = str(p)
-        if k not in self._full:
-            self._full[k] = full_hash(p, stop)
-        return self._full[k]
+def _verify_disk_files(paths: Iterable[str]) -> Dict[str, int]:
+    """
+    Dávkově ověří existenci a velikost souborů na disku: místo tisíců samostatných ``os.stat()``
+    načte každou složku jedním ``os.scandir()``. Vrací ``{cesta: st_size}`` pro existující běžné soubory.
+    """
+    by_dir: Dict[str, List[Tuple[str, str]]] = {}
+    for p in set(paths):
+        if not p:
+            continue
+        parent, name = os.path.split(p)
+        by_dir.setdefault(parent or ".", []).append((p, os.path.normcase(name)))
+    out: Dict[str, int] = {}
+    for parent, items in by_dir.items():
+        if len(items) == 1:
+            p = items[0][0]
+            try:
+                st = os.stat(p)
+                if stat.S_ISREG(st.st_mode):
+                    out[p] = int(st.st_size)
+            except OSError:
+                pass
+            continue
+        wanted = {low for _, low in items}
+        found: Dict[str, int] = {}
+        try:
+            with os.scandir(parent) as it:
+                for e in it:
+                    low = os.path.normcase(e.name)
+                    if low not in wanted:
+                        continue
+                    try:
+                        if e.is_symlink():
+                            st = os.stat(e.path)
+                            if stat.S_ISREG(st.st_mode):
+                                found[low] = int(st.st_size)
+                        elif e.is_file(follow_symlinks=False):
+                            found[low] = int(e.stat(follow_symlinks=False).st_size)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+        for p, low in items:
+            sz = found.get(low)
+            if sz is not None:
+                out[p] = sz
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -404,27 +834,53 @@ def disk_scan_root(dest: Path) -> Path:
 
 
 class DiskIndex:
-    """Velikost → soubory na cílovém disku (jen foto/video přípony)."""
+    """Velikost → soubory na cílovém disku (jen foto/video přípony), včetně mtime a názvu z ``scandir``."""
 
     def __init__(self) -> None:
-        self.by_size: Dict[int, List[Path]] = {}
+        # size -> [(path_str, mtime_ns, name_lower)]
+        self._entries: Dict[int, List[Tuple[str, int, str]]] = {}
         self.files = 0
         self.root: Optional[Path] = None
         self._lock = threading.Lock()
 
-    def add(self, path: Path, size: int) -> None:
+    @property
+    def by_size(self) -> Dict[int, List[Path]]:
         with self._lock:
-            self.by_size.setdefault(int(size), []).append(path)
+            return {sz: [Path(p) for p, _, _ in lst] for sz, lst in self._entries.items()}
+
+    def add(self, path: Path, size: int, mtime_ns: int = 0) -> None:
+        p_str = str(path)
+        name_low = path.name.lower()
+        if mtime_ns <= 0:
+            try:
+                mtime_ns = int(path.stat().st_mtime_ns)
+            except OSError:
+                mtime_ns = 0
+        with self._lock:
+            self._entries.setdefault(int(size), []).append((p_str, int(mtime_ns), name_low))
             self.files += 1
 
     def remove(self, path: Path, size: int) -> None:
+        p_str = str(path)
         with self._lock:
-            lst = self.by_size.get(int(size)) or []
-            self.by_size[int(size)] = [p for p in lst if p != path]
+            lst = self._entries.get(int(size))
+            if lst:
+                self._entries[int(size)] = [e for e in lst if e[0] != p_str]
+
+    def has_size(self, size: int) -> bool:
+        with self._lock:
+            return bool(self._entries.get(int(size)))
 
     def candidates(self, size: int) -> List[Path]:
         with self._lock:
-            return list(self.by_size.get(int(size)) or [])
+            lst = self._entries.get(int(size))
+            return [Path(p) for p, _, _ in lst] if lst else []
+
+    def entry_candidates(self, size: int) -> List[Tuple[str, int, str]]:
+        """Vrátí ``[(path_str, mtime_ns, name_lower), ...]`` bez zbytečné alokace ``Path``."""
+        with self._lock:
+            lst = self._entries.get(int(size))
+            return list(lst) if lst else []
 
     def scan(
         self,
@@ -435,8 +891,12 @@ class DiskIndex:
     ) -> None:
         self.root = root
         skip_set = {os.path.normcase(os.path.abspath(p)) for p in skip}
+        entries: Dict[int, List[Tuple[str, int, str]]] = {}
+        files = 0
         stack = [str(root)]
         dirs = 0
+        exts = _DISK_EXTENSIONS
+        skip_dirs = _DISK_SKIP_DIRS
         while stack:
             if stop is not None and stop.is_set():
                 raise ImportStopped()
@@ -449,23 +909,35 @@ class DiskIndex:
                         try:
                             if e.is_dir(follow_symlinks=False):
                                 low = name.lower()
-                                if name.startswith((".", "$")) or low in _DISK_SKIP_DIRS:
+                                if name.startswith((".", "$")) or low in skip_dirs:
                                     continue
                                 full = os.path.normcase(os.path.abspath(e.path))
                                 if full in skip_set:
                                     continue
                                 stack.append(e.path)
                             elif e.is_file(follow_symlinks=False):
-                                if os.path.splitext(name)[1].lower() in _DISK_EXTENSIONS:
-                                    self.add(Path(e.path), e.stat(follow_symlinks=False).st_size)
+                                dot = name.rfind(".")
+                                if dot > 0 and name[dot:].lower() in exts:
+                                    st = e.stat(follow_symlinks=False)
+                                    sz = int(st.st_size)
+                                    lst = entries.get(sz)
+                                    item = (e.path, int(st.st_mtime_ns), name.lower())
+                                    if lst is None:
+                                        entries[sz] = [item]
+                                    else:
+                                        lst.append(item)
+                                    files += 1
                         except OSError:
                             continue
             except OSError:
                 continue
             if progress is not None and dirs % 50 == 0:
-                progress(dirs, self.files)
+                progress(dirs, files)
+        with self._lock:
+            self._entries = entries
+            self.files = files
         if progress is not None:
-            progress(dirs, self.files)
+            progress(dirs, files)
 
 
 # ---------------------------------------------------------------------------
@@ -482,6 +954,7 @@ class FsBackend:
         self.camera = camera
         self.drone = drone
         self.sidecars: Dict[str, str] = {}  # lower(rel bez přípony) → relativní cesta k .SRT
+        self.last_hashes: Optional[Tuple[str, str]] = None  # (partial, full) z posledního fetch()
         if not self.root.is_dir():
             raise PhoneImportError(f"Složka „{root}“ není dostupná.")
 
@@ -529,6 +1002,8 @@ class FsBackend:
         staging.mkdir(parents=True, exist_ok=True)
         dst = staging / _safe_name(f.name)
         done = 0
+        hasher = StreamHasher()
+        self.last_hashes = None
         try:
             with open(src, "rb") as fi, open(dst, "wb") as fo:  # zdroj jen pro čtení
                 while True:
@@ -538,6 +1013,7 @@ class FsBackend:
                     if not buf:
                         break
                     fo.write(buf)
+                    hasher.update(buf)
                     done += len(buf)
                     on_bytes(done)
                 if self.camera or self.drone:  # kartu uživatel po importu nejspíš naformátuje → data opravdu na disk
@@ -552,6 +1028,7 @@ class FsBackend:
         if f.size >= 0 and done != f.size:
             _unlink_quiet(dst)
             raise PhoneImportError(f"Soubor {f.rel_path} se nezkopíroval celý ({done} z {f.size} B).")
+        self.last_hashes = hasher.finish()
         return dst
 
     def has_sidecar(self, f: PhoneFile) -> bool:
@@ -797,6 +1274,7 @@ class MtpBackend:
         self.helper.request({"cmd": "copy", "id": f.key, "dest": str(staging)}, timeout=60.0)
         last_size = -1
         last_change = time.monotonic()
+        polls = 0
         while True:
             if stop.is_set():
                 _wait_and_clear(staging)
@@ -828,7 +1306,8 @@ class MtpBackend:
             limit = max(self.stall_timeout, max(0, f.size) / (2 * 1024 * 1024) + 30)
             if time.monotonic() - last_change > limit:
                 raise PhoneImportError(f"Kopírování {f.rel_path} se zastavilo — telefon se možná odpojil nebo zamkl.")
-            time.sleep(0.1)
+            polls += 1
+            time.sleep(0.005 if polls <= 10 else (0.015 if polls <= 30 else 0.05))
 
     def has_sidecar(self, f: PhoneFile) -> bool:
         return self.drone and os.path.splitext(f.rel_path)[0].lower() in self.sidecars
@@ -1078,10 +1557,22 @@ CREATE TABLE IF NOT EXISTS phone_import_files (
     dest_path TEXT,
     status TEXT NOT NULL,
     dup_of TEXT,
-    error TEXT
+    error TEXT,
+    dest_size INTEGER,
+    partial_hash TEXT,
+    full_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pif_device_path ON phone_import_files(device_key, phone_path);
 CREATE INDEX IF NOT EXISTS idx_pif_import ON phone_import_files(import_id, status);
+CREATE TABLE IF NOT EXISTS disk_file_hashes (
+    path_key TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    partial_hash TEXT,
+    full_hash TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dfh_size_full ON disk_file_hashes(size, full_hash);
 """
 
 
@@ -1095,6 +1586,13 @@ def ensure_schema(db: FindexDB) -> None:
         if "folders_json" not in cols:
             # Vybrané složky z telefonu (NULL = všechny) — kvůli „Pokračovat v importu“
             conn.execute("ALTER TABLE phone_imports ADD COLUMN folders_json TEXT")
+        pif_cols = {r[1] for r in conn.execute("PRAGMA table_info(phone_import_files)").fetchall()}
+        if "dest_size" not in pif_cols:
+            conn.execute("ALTER TABLE phone_import_files ADD COLUMN dest_size INTEGER")
+        if "partial_hash" not in pif_cols:
+            conn.execute("ALTER TABLE phone_import_files ADD COLUMN partial_hash TEXT")
+        if "full_hash" not in pif_cols:
+            conn.execute("ALTER TABLE phone_import_files ADD COLUMN full_hash TEXT")
 
 
 def recover_interrupted(db: FindexDB) -> int:
@@ -1298,7 +1796,34 @@ def delete_import_duplicates(
 # Úloha importu
 # ---------------------------------------------------------------------------
 
-_LOOSE_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?=\D|\d{6})")
+_LOOSE_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?=\D|$|\d{6})")
+# Stabilní názvy na telefonech, které se pod stejným jménem nepřepisují (epoch ms, FB/Messenger, WhatsApp)
+_STABLE_PHONE_EXTRA = re.compile(r"(?:^|\D)(?:1[5-9]\d{11}|(?:fb_img_|received_)\d{10,}|wa\d{4,})(?:\D|$)", re.I)
+_NAME_STAMP_RE = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])[-_ T.]?"
+    r"([01]\d|2[0-3])[-_.]?([0-5]\d)[-_.]?([0-5]\d)(?:\d{3})?(?!\d)"
+)
+
+
+def _is_stable_mtp_name(name: str, camera: bool = False, drone: bool = False) -> bool:
+    """Název, u kterého má smysl přeskočit pomalé MTP čtení velikosti/data při opakovaném skenu."""
+    stem = Path(name).stem
+    if _LOOSE_DATE.search(stem):
+        return True
+    if not camera and not drone and _STABLE_PHONE_EXTRA.search(stem):
+        return True
+    return False
+
+
+def _name_stamp_dt(name: str) -> Optional[datetime.datetime]:
+    """Úplné datum a čas z názvu (``IMG_20240812_101010.jpg`` → ``datetime``)."""
+    m = _NAME_STAMP_RE.search(name)
+    if not m:
+        return None
+    try:
+        return datetime.datetime(*(int(x) for x in m.groups()))
+    except ValueError:
+        return None
 
 
 def target_rel_dir(f: PhoneFile, layout: str) -> str:
@@ -1351,9 +1876,14 @@ class PhoneImportJob:
         temp_dir: Optional[Path] = None,
         on_locations: Optional[Callable[[], None]] = None,
         visibility: Optional[Callable[[List[str]], Dict[str, Tuple[str, Optional[int]]]]] = None,
+        indexed_disk_info: Optional[
+            Callable[[Iterable[int]], Dict[str, Tuple[int, float, Optional[str], Optional[str]]]]
+        ] = None,
     ) -> None:
         # cesty na disku → ("ok" | "unindexed" | "outside", id zdroje): je soubor ve Findexu opravdu vidět?
         self.visibility = visibility
+        # velikosti → {normcase_abs_path: (file_size, mtime, content_hash_64kb, taken_at_exif)} z media_files
+        self.indexed_disk_info = indexed_disk_info
         self._spec: Dict[str, Any] = {}
         self._hits: Dict[str, str] = {}  # soubor v telefonu → kde na disku už je
         self.reconnect_wait = 15.0
@@ -1391,7 +1921,7 @@ class PhoneImportJob:
             "total": 0, "done": 0, "bytes_total": 0, "bytes_done": 0, "current": None,
             "copied": 0, "skipped_duplicates": 0, "skipped_known": 0, "errors": 0, "error_list": [],
             "duplicates_after": 0, "safe_to_disconnect": False, "import_id": None,
-            "index_started": False, "index_source_id": None, "speed_bps": 0, "eta_sec": None,
+            "index_started": False, "index_source_id": None, "speed_bps": 0, "items_per_sec": 0.0, "eta_sec": None,
             "free_bytes": None, "started_at": None, "finished_at": None, "resume": None,
             "loc_offer": None, "loc": None, "loc_result": None,
             "incomplete": [], "hidden": None, "reconnects": 0, "camera": False, "drone": False, "mode": "phone",
@@ -1415,6 +1945,14 @@ class PhoneImportJob:
     @property
     def busy(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    def _wait_finishing(self) -> None:
+        """Vlákno už nastavilo ``running=False``, ale ještě zavírá DB spojení — krátce počkáme na doběh."""
+        with self._lock:
+            t = self._thread
+            running = bool(self._state.get("running"))
+        if t is not None and t.is_alive() and not running:
+            t.join(timeout=2.0)
 
     # --- relace ---
 
@@ -1473,6 +2011,7 @@ class PhoneImportJob:
             is_sony = bool(camera_expected or _CAMERA_NAME.search(dev_name))
             is_dji = (not is_sony) and bool(drone_expected or _DRONE_NAME.search(dev_name))
             spec["camera"], spec["drone"] = is_sony, is_dji
+        self._wait_finishing()
         with self._lock:
             if self.busy:
                 raise PhoneImportError("Import už běží.")
@@ -1510,17 +2049,20 @@ class PhoneImportJob:
         try:
             self._backend = self._open_backend(spec)
             self._set(stage="scanning")
+            known = self._known_map()
+            verified = self._verify_known_paths(known)
             with keep_awake():
-                files = self._scan_backend(self._backend, lambda d, n: self._set(dirs=d, found=n))
+                files = self._scan_backend(
+                    self._backend, lambda d, n: self._set(dirs=d, found=n), known_map=known, verified_sizes=verified
+                )
             # Originály z fotoaparátu první: když je stejná fotka i ve WhatsAppu, zůstane ta z DCIM
             files.sort(key=lambda f: (copy_priority(f.rel_path), f.rel_path.lower()))
             self._files = files
-            known = self._known_map()
-            self._hits = {f.rel_path: w for f in files if (w := self._is_known(f, known))}
+            self._hits = {f.rel_path: w for f in files if (w := self._is_known(f, known, verified))}
             self._set(stage="ready", running=False, found=len(files), summary=self._summary(files),
                       incomplete=list(getattr(self._backend, "incomplete", [])), hidden=self._hidden_info(self._hits.values()),
                       folders=self._folder_summary(files), resume=self._resume_info(files),
-                      loc_offer=self._location_offer(files))
+                      loc_offer=self._location_offer(files, known_hits=self._hits))
         except ImportStopped:
             self._close_backend()
             self._set(stage="stopped", running=False)
@@ -1529,14 +2071,29 @@ class PhoneImportJob:
             self._close_backend()
             self._set(stage="error", running=False, error=str(exc))
 
-    def _scan_backend(self, backend: Any, progress: Callable[[int, int], None], only: Optional[List[str]] = None) -> List[PhoneFile]:
+    def _scan_backend(
+        self,
+        backend: Any,
+        progress: Callable[[int, int], None],
+        only: Optional[List[str]] = None,
+        known_map: Optional[Dict[str, Tuple[int, float, str, Optional[int], Optional[str], Optional[str], Tuple[str, ...]]]] = None,
+        verified_sizes: Optional[Dict[str, int]] = None,
+    ) -> List[PhoneFile]:
         if backend.kind != "mtp":
             return backend.scan(self._stop, progress)
-        # Fotky s datem v názvu, které už na disku jsou: v telefonu se pod stejným jménem nezmění
-        known = {}
-        for rel, hit in self._known_map().items():
+        # Fotky se stabilním názvem (datum / unikátní ID), které už na disku jsou: v telefonu se nepřepíšou
+        kmap = known_map if known_map is not None else self._known_map()
+        vsizes = verified_sizes if verified_sizes is not None else self._verify_known_paths(kmap)
+        is_cam = bool(getattr(backend, "camera", False))
+        is_drn = bool(getattr(backend, "drone", False))
+        known: Dict[str, Tuple[int, float]] = {}
+        for rel, hit in kmap.items():
             name = rel.rsplit("/", 1)[-1]
-            if hit[0] >= 0 and _LOOSE_DATE.search(Path(name).stem) and self._is_known(PhoneFile("", rel, hit[0], hit[1]), {rel: hit}):
+            if (
+                hit[0] >= 0
+                and _is_stable_mtp_name(name, camera=is_cam, drone=is_drn)
+                and self._is_known(PhoneFile("", rel, hit[0], hit[1]), kmap, vsizes)
+            ):
                 known[rel] = (hit[0], hit[1])
         return backend.scan(self._stop, progress, known=known, only=only)
 
@@ -1557,38 +2114,100 @@ class PhoneImportJob:
         return {"outside": len(outside), "folders": group_folders(outside)[:20], "unindexed": sum(waiting.values()),
                 "source_ids": sorted(int(s) for s in waiting if s is not None)}
 
-    def _known_map(self) -> Dict[str, Tuple[int, float, str]]:
-        """Soubory z tohoto telefonu, které už někdy dorazily (cesta v telefonu → velikost, čas, kde jsou)."""
+    def _known_map(
+        self,
+    ) -> Dict[str, Tuple[int, float, str, Optional[int], Optional[str], Optional[str], Tuple[str, ...]]]:
+        """
+        Soubory z tohoto zařízení, které už někdy dorazily:
+        ``phone_path → (size, mtime, where, dest_size, partial_hash, full_hash, alt_wheres)``.
+        """
         conn = self.db._get_conn()
-        out: Dict[str, Tuple[int, float, str]] = {}
+        out: Dict[str, Tuple[int, float, str, Optional[int], Optional[str], Optional[str], Tuple[str, ...]]] = {}
         for r in conn.execute(
-            "SELECT phone_path, size, mtime, CASE WHEN status='deleted' THEN dup_of ELSE COALESCE(dest_path, dup_of) END "
-            "AS where_ FROM phone_import_files "
+            "SELECT phone_path, size, mtime, dest_size, partial_hash, full_hash, "
+            "CASE WHEN status='deleted' THEN dup_of ELSE COALESCE(dest_path, dup_of) END AS where_ "
+            "FROM phone_import_files "
             "WHERE device_key=? AND status IN ('copied','duplicate','known','deleted') ORDER BY id",
             (self._device_key(),),
         ):
-            if r["where_"]:
-                out[str(r["phone_path"])] = (int(r["size"]), float(r["mtime"]), str(r["where_"]))
+            where = str(r["where_"] or "")
+            if not where:
+                continue
+            rel = str(r["phone_path"])
+            sz = int(r["size"])
+            mt = float(r["mtime"])
+            dsz = int(r["dest_size"]) if r["dest_size"] is not None else None
+            ph = str(r["partial_hash"]) if r["partial_hash"] else None
+            fh = str(r["full_hash"]) if r["full_hash"] else None
+            prev = out.get(rel)
+            alts: List[str] = []
+            if prev is not None:
+                same_ver = (
+                    (sz < 0 or prev[0] < 0 or sz == prev[0])
+                    and (not mt or not prev[1] or _same_mtime(mt, prev[1], allow_tz_shift=True))
+                )
+                if same_ver:
+                    if dsz is None:
+                        dsz = prev[3]
+                    if ph is None:
+                        ph = prev[4]
+                    if fh is None:
+                        fh = prev[5]
+                    if sz < 0:
+                        sz = prev[0]
+                    if not mt:
+                        mt = prev[1]
+                    for old_w in (prev[2], *prev[6]):
+                        if old_w and old_w != where and old_w not in alts:
+                            alts.append(old_w)
+            out[rel] = (sz, mt, where, dsz, ph, fh, tuple(alts[:4]))
         return out
 
-    def _is_known(self, f: PhoneFile, known: Dict[str, Tuple[int, float, str]]) -> Optional[str]:
+    @staticmethod
+    def _verify_known_paths(known: Dict[str, Any]) -> Dict[str, int]:
+        """Jedním dávkovým průchodem složek ověří existenci a velikost všech známých cest na disku."""
+        paths: List[str] = []
+        for hit in known.values():
+            if len(hit) >= 3 and hit[2]:
+                paths.append(str(hit[2]))
+            if len(hit) > 6 and hit[6]:
+                paths.extend(str(w) for w in hit[6] if w)
+        return _verify_disk_files(paths)
+
+    def _is_known(
+        self,
+        f: PhoneFile,
+        known: Dict[str, Any],
+        verified_sizes: Optional[Dict[str, int]] = None,
+    ) -> Optional[str]:
         hit = known.get(f.rel_path)
         if not hit:
             return None
-        size, mtime, where = hit
+        size, mtime, where = int(hit[0]), float(hit[1]), str(hit[2])
+        dest_size = hit[3] if len(hit) > 3 else None
+        alt_wheres = hit[6] if len(hit) > 6 else ()
         sizes = {s for s in (f.size, size) if s >= 0}  # telefon velikost někdy nehlásí
         if len(sizes) > 1:
             return None
-        if f.mtime and mtime:
-            # Windows hlásí čas z telefonu podle právě platného pásma: po změně času se posune o celé hodiny
-            diff = abs(f.mtime - mtime)
-            if diff > 14 * 3600 + 2 or min(diff % 3600, 3600 - diff % 3600) > 2:
-                return None
-        try:
-            st = os.stat(where)
-        except OSError:
+        if f.mtime and mtime and not _same_mtime(f.mtime, mtime, allow_tz_shift=True):
             return None
-        return where if stat.S_ISREG(st.st_mode) and (not sizes or st.st_size in sizes) else None
+        # U iPhonu (HEIC → JPG) se velikost na disku liší od velikosti v telefonu — ověříme dest_size
+        disk_sizes = {int(dest_size)} if (dest_size is not None and int(dest_size) >= 0) else sizes
+        for cand_where in (where, *alt_wheres):
+            if not cand_where:
+                continue
+            if verified_sizes is not None:
+                st_size = verified_sizes.get(cand_where)
+                if st_size is not None and (not disk_sizes or st_size in disk_sizes):
+                    return cand_where
+            else:
+                try:
+                    st = os.stat(cand_where)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and (not disk_sizes or st.st_size in disk_sizes):
+                    return cand_where
+        return None
 
     def _resume_info(self, files: List[PhoneFile]) -> Optional[Dict[str, Any]]:
         """Nedokončený poslední import z tohoto telefonu → co zbývá a s jakým nastavením pokračovat."""
@@ -1666,6 +2285,7 @@ class PhoneImportJob:
         index_after: bool = True,
         scan_root: Optional[str] = None,
     ) -> Dict[str, Any]:
+        self._wait_finishing()
         with self._lock:
             if self.busy:
                 raise PhoneImportError("Import už běží.")
@@ -1691,6 +2311,7 @@ class PhoneImportJob:
             self._stop.clear()
             self._set(stage="disk_scan", running=True, error=None, dest_root=str(dest), total=len(chosen),
                       done=0, bytes_total=sum(max(0, f.size) for f in chosen), bytes_done=0,
+                      speed_bps=0, items_per_sec=0.0, eta_sec=None,
                       free_bytes=shutil.disk_usage(dest).free)
             folders_json = json.dumps(sorted(set(folders))) if folders is not None else None
             args = (dest, layout, bool(skip_duplicates), chosen, bool(index_after), scan_root, folders_json)
@@ -1700,22 +2321,32 @@ class PhoneImportJob:
 
     # --- jen polohy ---
 
-    def _location_matches(self, files: List[PhoneFile], videos: bool = True) -> List[Any]:
+    def _location_matches(
+        self, files: List[PhoneFile], videos: bool = True, known_hits: Optional[Dict[str, str]] = None
+    ) -> List[Any]:
         from findex import phone_geo
 
-        known = self._known_map()
+        if known_hits is not None:
+            is_known_rel = known_hits.__contains__
+        else:
+            known = self._known_map()
+            verified = self._verify_known_paths(known)
+            hits = {f.rel_path for f in files if self._is_known(f, known, verified)}
+            is_known_rel = hits.__contains__
         # Soubor, který z tohoto telefonu zkopíroval sám Findex, je na disku tentýž — polohu navíc nemá
         empty = phone_geo.without_gps(self.db, self._device_key())
-        todo = [f for f in files if (videos or media_kind(f.name) == "photo") and not self._is_known(f, known)
+        todo = [f for f in files if (videos or media_kind(f.name) == "photo") and not is_known_rel(f.rel_path)
                 and empty.get(f.rel_path) != (int(f.size), float(f.mtime))]
         return phone_geo.plan_matches(phone_geo.load_targets(self.db), todo, media_kind)
 
-    def _location_offer(self, files: List[PhoneFile]) -> Optional[Dict[str, Any]]:
+    def _location_offer(
+        self, files: List[PhoneFile], known_hits: Optional[Dict[str, str]] = None
+    ) -> Optional[Dict[str, Any]]:
         """Kolika souborům archivu bez polohy odpovídá něco v telefonu (podle názvu a času, bez čtení telefonu)."""
         if self._state["camera"] or self._state["drone"]:
             return None  # platí jen pro originály v telefonu (u dronu se GPS zkopíruje přímo s EXIF / .SRT)
         try:
-            matches = self._location_matches(files)
+            matches = self._location_matches(files, known_hits=known_hits)
         except Exception as exc:  # noqa: BLE001 — nabídka navíc nesmí shodit import
             logger.warning("Hledání fotek bez polohy selhalo: %s", exc)
             return None
@@ -1729,6 +2360,7 @@ class PhoneImportJob:
 
     def start_locations(self, videos: bool = False) -> Dict[str, Any]:
         """Z telefonu přečte jen polohu fotek, které už v archivu jsou a polohu nemají. Nic neimportuje."""
+        self._wait_finishing()
         with self._lock:
             if self.busy:
                 raise PhoneImportError("S telefonem se už pracuje.")
@@ -1795,15 +2427,32 @@ class PhoneImportJob:
 
     # --- vlastní import ---
 
-    def _record(self, import_id: int, f: PhoneFile, status: str, dest: Optional[Path] = None,
-                dup_of: Optional[Path] = None, error: Optional[str] = None, size: Optional[int] = None) -> int:
+    def _record(
+        self,
+        import_id: int,
+        f: PhoneFile,
+        status: str,
+        dest: Optional[Path] = None,
+        dup_of: Optional[Path] = None,
+        error: Optional[str] = None,
+        size: Optional[int] = None,
+        partial_hash_val: Optional[str] = None,
+        full_hash_val: Optional[str] = None,
+    ) -> int:
         with self.db.transaction() as conn:
-            # Velikost, kterou telefon nehlásil, je po přenosu známá — příště se soubor pozná
+            # Velikost, kterou telefon nehlásil, je po přenosu známá — příště se soubor pozná;
+            # dest_size si pamatuje skutečnou velikost na disku (důležité u iPhonu HEIC → JPG)
+            dev_size = int(f.size if f.size >= 0 or size is None else size)
+            disk_size = int(size) if size is not None else (dev_size if dev_size >= 0 else None)
             cur = conn.execute(
-                "INSERT INTO phone_import_files(import_id, device_key, phone_path, size, mtime, dest_path, status, dup_of, error) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                (import_id, self._device_key(), f.rel_path, int(f.size if f.size >= 0 or size is None else size), float(f.mtime),
-                 str(dest) if dest else None, status, str(dup_of) if dup_of else None, error),
+                "INSERT INTO phone_import_files"
+                "(import_id, device_key, phone_path, size, mtime, dest_path, status, dup_of, error, dest_size, partial_hash, full_hash) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    import_id, self._device_key(), f.rel_path, dev_size, float(f.mtime),
+                    str(dest) if dest else None, status, str(dup_of) if dup_of else None, error,
+                    disk_size, partial_hash_val, full_hash_val,
+                ),
             )
             return int(cur.lastrowid)
 
@@ -1811,6 +2460,170 @@ class PhoneImportJob:
         with self._lock:
             self._state["errors"] += 1
             self._state["error_list"].append(msg)
+
+    @staticmethod
+    def _order_candidates(
+        f: PhoneFile, entries: List[Tuple[str, int, str]], size: int, hc: HashCache
+    ) -> List[Tuple[str, int, str]]:
+        """Seřadí kandidáty stejné velikosti: nejdřív shodný název + čas, pak už kešované hashe."""
+        if len(entries) <= 1:
+            return entries
+        f_name = f.name.lower()
+        date_name = bool(_LOOSE_DATE.search(Path(f.name).stem))
+
+        def rank(e: Tuple[str, int, str]) -> Tuple[int, int, int]:
+            p_str, mt_ns, n_low = e
+            same_name = 0 if n_low == f_name else 1
+            same_mt = (
+                0 if (f.mtime > 0 and mt_ns > 0 and _same_mtime(f.mtime, mt_ns / 1e9, allow_tz_shift=date_name)) else 1
+            )
+            cached = 0 if hc.has_cached_partial(Path(p_str), size, mt_ns) else 1
+            return (same_name, same_mt, cached)
+
+        return sorted(entries, key=rank)
+
+    def _check_fs_duplicate(
+        self,
+        src: Path,
+        f: PhoneFile,
+        entries: List[Tuple[str, int, str]],
+        hc: HashCache,
+        cand_pool: Optional[ThreadPoolExecutor] = None,
+    ) -> Tuple[Optional[Path], Optional[str], Optional[str], int]:
+        """
+        Přímo nad zdrojovým souborem na FS (SD karta / disk) bez kopírování do dočasné složky ověří,
+        jestli už totožný obsah na cílovém disku existuje.
+        Chyby čtení zdroje (``src``) propouští ven kvůli detekci odpojené karty; chyby čtení kandidátů přeskočí.
+        """
+        if self._stop.is_set():
+            raise ImportStopped()
+        st = src.stat()
+        size = int(st.st_size)
+        if not entries or (f.size >= 0 and size != f.size):
+            return None, None, None, size
+        src_p = hc.partial(src, is_disk=False)
+        ordered = self._order_candidates(f, entries, size, hc)
+        f_name_low = f.name.lower()
+        date_name = bool(_LOOSE_DATE.search(Path(f.name).stem))
+        src_full: Optional[str] = None
+        src_sampled: Optional[str] = None
+        can_sample = size > _SAMPLED_VERIFY_MIN_BYTES and not is_raw(f.name)
+        for p_str, cand_mtime_ns, cand_name_low in ordered:
+            if self._stop.is_set():
+                raise ImportStopped()
+            cand = Path(p_str)
+            try:
+                cand_p = hc.partial(cand, size_hint=size, mtime_ns_hint=cand_mtime_ns, is_disk=True)
+            except OSError:
+                continue
+            if cand_p != src_p:
+                continue
+            if size <= _PARTIAL_CHUNK * 2:
+                # Částečný hash už pokryl 100 % obsahu souboru
+                return cand, src_p, None, size
+            # Velké video (> 16 MB) se shodným názvem, velikostí i časem: 9 kontrolních 64KB bloků napříč souborem
+            if (
+                can_sample
+                and cand_name_low == f_name_low
+                and f.mtime > 0
+                and cand_mtime_ns > 0
+                and _same_mtime(f.mtime, cand_mtime_ns / 1e9, allow_tz_shift=date_name)
+            ):
+                if src_sampled is None:
+                    src_sampled = hc.sampled(src, stop=self._stop, is_disk=False)
+                try:
+                    cand_s = hc.sampled(cand, stop=self._stop, is_disk=True)
+                except OSError:
+                    continue
+                if cand_s == src_sampled:
+                    return cand, src_p, None, size
+                continue
+            # Plné 100% ověření BLAKE2b (u souborů >= 1 MB bez keše čteme kartu a cílový disk současně)
+            if (
+                cand_pool is not None
+                and src_full is None
+                and size >= 1024 * 1024
+                and not hc.has_cached_full(cand, size, cand_mtime_ns)
+            ):
+                cand_fut = cand_pool.submit(hc.full, cand, self._stop, size, cand_mtime_ns, True)
+                src_full = hc.full(src, stop=self._stop, is_disk=False)
+                try:
+                    cand_f = cand_fut.result()
+                except OSError:
+                    continue
+            else:
+                if src_full is None:
+                    src_full = hc.full(src, stop=self._stop, is_disk=False)
+                try:
+                    cand_f = hc.full(cand, stop=self._stop, size_hint=size, mtime_ns_hint=cand_mtime_ns, is_disk=True)
+                except OSError:
+                    continue
+            if src_full == cand_f:
+                return cand, src_p, src_full, size
+        return None, src_p, src_full, size
+
+    def _mtp_fast_disk_match(
+        self,
+        f: PhoneFile,
+        entries: List[Tuple[str, int, str]],
+        hc: HashCache,
+    ) -> Optional[Tuple[Path, int]]:
+        """
+        Rychlá kontrola pro MTP bez stahování celého souboru z telefonu:
+        vyžaduje přesnou shodu názvu souboru, přesnou velikost v bajtech (>= 4 KB, ne RAW, ne iPhone)
+        a nezávislé potvrzení času (shodný mtime, nebo EXIF/video čas pořízení z databáze Findexu).
+        """
+        if (
+            self._backend is None
+            or self._backend.kind != "mtp"
+            or not getattr(self._backend, "exact_size", False)
+            or f.size < _MTP_FAST_MATCH_MIN_BYTES
+            or is_raw(f.name)
+            or not entries
+        ):
+            return None
+        f_name_low = f.name.lower()
+        date_name = bool(_LOOSE_DATE.search(Path(f.name).stem))
+        f_stamp = _name_stamp_dt(f.name)
+        for p_str, cand_mtime_ns, cand_name_low in entries:
+            if cand_name_low != f_name_low:
+                continue
+            # 1) Shodný mtime (u názvů bez data striktně ±2 s; u datových názvů i posun o celé hodiny pásma)
+            if f.mtime > 0 and cand_mtime_ns > 0:
+                if _same_mtime(f.mtime, cand_mtime_ns / 1e9, allow_tz_shift=date_name):
+                    return Path(p_str), cand_mtime_ns
+            # 2) Pokud Windows Průzkumník dřív změnil mtime při kopírování: ověřit proti EXIF/video času z Findexu
+            if f_stamp is not None:
+                taken_str = hc.indexed_taken_at(p_str)
+                if taken_str:
+                    try:
+                        taken_dt = datetime.datetime.fromisoformat(taken_str[:19])
+                        if abs((f_stamp - taken_dt).total_seconds()) <= 2.0:
+                            return Path(p_str), cand_mtime_ns
+                    except ValueError:
+                        pass
+        return None
+
+    def _copy_to_dest_staging(self, src: Path, staging: Path) -> Tuple[Path, Optional[str], Optional[str]]:
+        """Zkopíruje soubor z rychlé SSD dočasné složky do staging složky na cílovém disku (pro atomický rename)."""
+        staging.mkdir(parents=True, exist_ok=True)
+        dst = staging / src.name
+        hasher = StreamHasher()
+        try:
+            with open(src, "rb") as fi, open(dst, "wb") as fo:
+                while True:
+                    if self._stop.is_set():
+                        raise ImportStopped()
+                    buf = fi.read(4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    fo.write(buf)
+                    hasher.update(buf)
+        except Exception:
+            _unlink_quiet(dst)
+            raise
+        ph, fh = hasher.finish()
+        return dst, ph, fh
 
     def _run_import(
         self, dest: Path, layout: str, skip_dup: bool, files: List[PhoneFile], index_after: bool,
@@ -1826,36 +2639,87 @@ class PhoneImportJob:
             import_id = int(cur.lastrowid)
         self._set(import_id=import_id)
         staging = dest / STAGING_DIR_NAME / str(import_id)
+        ssd_staging: Optional[Path] = None
+        if self.temp_dir is not None:
+            try:
+                cand_tmp = Path(self.temp_dir) / f"findex-mtp-dup-{import_id}"
+                if not _path_inside(cand_tmp, disk_scan_root(dest)):
+                    ssd_staging = cand_tmp
+            except Exception:
+                ssd_staging = None
         status, message = "done", ""
         new_files: List[Tuple[int, Path, PhoneFile]] = []
-        hc = HashCache()
+        hc = HashCache(persist=True)
         index: Optional[DiskIndex] = None
         wheres: List[str] = []  # všechny soubory z telefonu, které na disku jsou
+        pending_dup_rows: List[Tuple[Any, ...]] = []
+        last_db_flush = time.monotonic()
+        fs_pool: Optional[ThreadPoolExecutor] = None
+        cand_pool: Optional[ThreadPoolExecutor] = None
+        device_key = self._device_key()
+
+        def flush_pending(force: bool = False) -> None:
+            nonlocal last_db_flush
+            now = time.monotonic()
+            if not force and len(pending_dup_rows) < 50 and hc.pending_count() < 50 and (now - last_db_flush) < 0.5:
+                return
+            if pending_dup_rows:
+                batch = list(pending_dup_rows)
+                pending_dup_rows.clear()
+                with self.db.transaction() as conn:
+                    conn.executemany(
+                        "INSERT INTO phone_import_files"
+                        "(import_id, device_key, phone_path, size, mtime, status, dup_of, dest_size, partial_hash, full_hash) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        batch,
+                    )
+            hc.flush(self.db)
+            last_db_flush = now
+
         awake = keep_awake()
         awake.__enter__()
         try:
-            # 1) Co už dřív dorazilo, se jen zapíše (najednou) a nic se kvůli tomu nečte
+            # 1) Co už dřív dorazilo, se ověří jedním dávkovým scandir a zapíše najednou
             known = self._known_map()
+            verified = self._verify_known_paths(known)
             todo: Any = deque()
             rows = []
+            # Soubory z historie, které zmizely ze staré cesty, ale známe jejich plný hash (mohly se jen přesunout)
+            moved_hist: Dict[str, Tuple[int, Optional[str], str]] = {}
             for f in files:
-                where = self._is_known(f, known)
+                where = self._is_known(f, known, verified)
                 if where and not skip_dup and not _path_inside(Path(where), dest):
                     where = None  # bez přeskakování duplicit se nepřeskočí kopie v jiné složce — jen v této
                 if where:
+                    hit = known.get(f.rel_path)
+                    dsz = hit[3] if (hit and len(hit) > 3) else (f.size if f.size >= 0 else None)
+                    ph = hit[4] if (hit and len(hit) > 4) else None
+                    fh = hit[5] if (hit and len(hit) > 5) else None
                     wheres.append(where)
-                    rows.append((import_id, self._device_key(), f.rel_path, int(f.size), float(f.mtime), "known", where))
+                    rows.append((import_id, device_key, f.rel_path, int(f.size), float(f.mtime), "known", where, dsz, ph, fh))
                 else:
+                    if skip_dup:
+                        hit = known.get(f.rel_path)
+                        if hit and len(hit) > 5 and hit[5]:
+                            h_sz, h_mt = int(hit[0]), float(hit[1])
+                            sz_ok = f.size < 0 or h_sz < 0 or f.size == h_sz
+                            mt_ok = not f.mtime or not h_mt or _same_mtime(f.mtime, h_mt, allow_tz_shift=True)
+                            dsz = int(hit[3]) if (hit[3] is not None and int(hit[3]) >= 0) else (f.size if f.size >= 0 else h_sz)
+                            if sz_ok and mt_ok and dsz >= 0:
+                                moved_hist[f.rel_path] = (dsz, hit[4], str(hit[5]))
                     todo.append((f, 0))
             if rows:
                 with self.db.transaction() as conn:
                     conn.executemany(
-                        "INSERT INTO phone_import_files(import_id, device_key, phone_path, size, mtime, status, dup_of) "
-                        "VALUES (?,?,?,?,?,?,?)", rows)
+                        "INSERT INTO phone_import_files"
+                        "(import_id, device_key, phone_path, size, mtime, status, dup_of, dest_size, partial_hash, full_hash) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        rows,
+                    )
             finished = len(rows)
             self._set(skipped_known=len(rows), done=finished, bytes_total=sum(max(0, f.size) for f, _ in todo))
 
-            # 2) Rejstřík celého cílového disku (kvůli duplicitám) — jen když je co kopírovat
+            # 2) Rejstřík celého cílového disku + přednačtení keše hashů z SQLite — jen když je co kontrolovat
             root = Path(scan_root) if scan_root else disk_scan_root(dest)
             self._set(disk_root=str(root))
             if todo and skip_dup:
@@ -1863,28 +2727,220 @@ class PhoneImportJob:
                 skip = [dest / STAGING_DIR_NAME] + (self.skip_paths() if self.skip_paths else [])
                 index.scan(root, skip=skip, stop=self._stop, progress=lambda d, n: self._set(disk_files=n))
                 self._set(disk_files=index.files)
+                wanted_sizes = {f.size for f, _ in todo if f.size >= 0}
+                wanted_sizes.update(dsz for dsz, _, _ in moved_hist.values() if dsz >= 0)
+                needed_sizes = [s for s in wanted_sizes if index.has_size(s)]
+                indexed_info = None
+                if needed_sizes and self.indexed_disk_info is not None:
+                    try:
+                        indexed_info = self.indexed_disk_info(needed_sizes)
+                    except Exception as exc:  # noqa: BLE001 — jen zrychlení
+                        logger.debug("Načtení indexovaných hashů selhalo: %s", exc)
+                if needed_sizes:
+                    hc.preload(self.db, needed_sizes, indexed_info=indexed_info)
 
-            # 3) Kopírování
+                # 2b) Přesunuté soubory z historie: najít na novém místě na disku podle plného hashe bez čtení zařízení
+                if moved_hist:
+                    still_todo: Any = deque()
+                    moved_rows = []
+                    for f, tries in todo:
+                        mh = moved_hist.get(f.rel_path)
+                        found_where: Optional[Path] = None
+                        if mh is not None:
+                            dsz, h_ph, h_fh = mh
+                            for p_str, mt_ns, _n_low in index.entry_candidates(dsz):
+                                if self._stop.is_set():
+                                    raise ImportStopped()
+                                cand = Path(p_str)
+                                try:
+                                    if h_ph and hc.partial(cand, size_hint=dsz, mtime_ns_hint=mt_ns, is_disk=True) != h_ph:
+                                        continue
+                                    if hc.full(cand, stop=self._stop, size_hint=dsz, mtime_ns_hint=mt_ns, is_disk=True) == h_fh:
+                                        found_where = cand
+                                        break
+                                except OSError:
+                                    continue
+                        if found_where is not None:
+                            wheres.append(str(found_where))
+                            moved_rows.append((
+                                import_id, device_key, f.rel_path, int(f.size), float(f.mtime),
+                                "known", str(found_where), mh[0], mh[1], mh[2],
+                            ))
+                        else:
+                            still_todo.append((f, tries))
+                    if moved_rows:
+                        with self.db.transaction() as conn:
+                            conn.executemany(
+                                "INSERT INTO phone_import_files"
+                                "(import_id, device_key, phone_path, size, mtime, status, dup_of, dest_size, partial_hash, full_hash) "
+                                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                moved_rows,
+                            )
+                        finished += len(moved_rows)
+                        todo = still_todo
+                        self._set(
+                            skipped_known=len(rows) + len(moved_rows),
+                            done=finished,
+                            bytes_total=sum(max(0, f.size) for f, _ in todo),
+                        )
+
+            # 3) Kopírování a blesková kontrola duplicit
             self._set(stage="copying")
             taken: set = set()
+            newly_added_by_size: Dict[int, List[Tuple[str, int, str]]] = {}
             t0 = time.monotonic()
             bytes_base = 0
+            processed_todo = 0
             consecutive_errors = 0
             progressed = True  # přenesl se od posledního připojení aspoň jeden soubor?
+            last_ui_ts = 0.0
+            cached_free = self._state.get("free_bytes")
+            last_free_ts = t0
+            copied_since_free = 0
+
+            # U souborového zdroje (SD karta / disk) předpočítáváme kontroly kandidátů na 4 vláknech bez kopírování
+            is_fs = self._backend is not None and self._backend.kind == "fs"
+            prefetch_win = 16
+            prefetch: Dict[int, Future] = {}
+            if is_fs and index is not None:
+                cand_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="findex-cand-hash")
+                if len(todo) > 1:
+                    fs_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="findex-fs-dup")
+
+            def fill_prefetch() -> None:
+                if fs_pool is None or index is None or self._backend is None:
+                    return
+                if len(prefetch) >= prefetch_win:
+                    return
+                for item_f, item_tries in todo:
+                    if len(prefetch) >= prefetch_win:
+                        break
+                    fid = id(item_f)
+                    if fid in prefetch or item_tries != 0 or item_f.size < 0:
+                        continue
+                    cands = index.entry_candidates(item_f.size)
+                    if not cands:
+                        continue
+                    src_p = self._backend.root / item_f.rel_path
+                    prefetch[fid] = fs_pool.submit(self._check_fs_duplicate, src_p, item_f, cands, hc, cand_pool)
+
+            def update_progress(cur_rel: Optional[str], force: bool = False) -> None:
+                nonlocal last_ui_ts
+                now = time.monotonic()
+                if not force and (now - last_ui_ts) < 0.05:
+                    return
+                last_ui_ts = now
+                elapsed = max(0.001, now - t0)
+                speed = bytes_base / elapsed
+                ips = round(processed_todo / elapsed, 1) if processed_todo else 0.0
+                left_b = max(0, self._state["bytes_total"] - bytes_base)
+                eta = int(left_b / speed) if (speed > 0 and left_b > 0) else None
+                self._set(
+                    current=cur_rel, done=finished, bytes_done=bytes_base,
+                    speed_bps=int(speed), items_per_sec=ips, eta_sec=eta,
+                )
+
             while todo:
                 if self._stop.is_set():
                     raise ImportStopped()
+                fill_prefetch()
                 f, tries = todo.popleft()
-                self._set(current=f.rel_path, done=finished)
+                update_progress(f.rel_path)
+
+                # 3a) Rychlá kontrola bez kopírování do staging
+                fs_prechecked_size: Optional[int] = None
+                if index is not None:
+                    if is_fs and self._backend is not None:
+                        src = self._backend.root / f.rel_path
+                        fut = prefetch.pop(id(f), None)
+                        dup_fs: Optional[Path] = None
+                        src_p_h: Optional[str] = None
+                        src_f_h: Optional[str] = None
+                        actual_sz: Optional[int] = None
+                        precheck_failed = False
+                        try:
+                            if fut is not None:
+                                dup_fs, src_p_h, src_f_h, actual_sz = fut.result()
+                            elif f.size >= 0 and index.has_size(f.size):
+                                dup_fs, src_p_h, src_f_h, actual_sz = self._check_fs_duplicate(
+                                    src, f, index.entry_candidates(f.size), hc, cand_pool
+                                )
+                            elif f.size >= 0:
+                                actual_sz = f.size
+                            # Mohla vzniknout nová duplicita uvnitř téže karty (DCIM → WhatsApp) po odeslání prefetch
+                            if dup_fs is None and actual_sz is not None:
+                                extra = newly_added_by_size.get(actual_sz)
+                                if extra:
+                                    dup_fs, src_p_h, src_f_h, actual_sz = self._check_fs_duplicate(
+                                        src, f, extra, hc, cand_pool
+                                    )
+                        except ImportStopped:
+                            raise
+                        except OSError:
+                            precheck_failed = True
+                            if not self._backend.root.is_dir():
+                                raise PhoneImportError(
+                                    "Karta nebo disk se odpojily. Připojte je a spusťte import znovu — "
+                                    "co už je zkopírované, se přeskočí."
+                                )
+                        if not precheck_failed:
+                            fs_prechecked_size = actual_sz
+                            if dup_fs is not None:
+                                hc.forget(src)
+                                finished += 1
+                                processed_todo += 1
+                                sz_val = actual_sz if actual_sz is not None else max(0, f.size)
+                                bytes_base += max(0, sz_val)
+                                pending_dup_rows.append((
+                                    import_id, device_key, f.rel_path, int(f.size if f.size >= 0 else sz_val),
+                                    float(f.mtime), "duplicate", str(dup_fs), int(sz_val), src_p_h, src_f_h,
+                                ))
+                                wheres.append(str(dup_fs))
+                                with self._lock:
+                                    self._state["skipped_duplicates"] += 1
+                                flush_pending(force=False)
+                                update_progress(f.rel_path)
+                                continue
+                            hc.forget(src)
+                    elif self._backend is not None and self._backend.kind == "mtp":
+                        if f.size >= _MTP_FAST_MATCH_MIN_BYTES and index.has_size(f.size):
+                            fast_hit = self._mtp_fast_disk_match(f, index.entry_candidates(f.size), hc)
+                            if fast_hit is not None:
+                                fast_dup, fast_mt_ns = fast_hit
+                                f_ph, f_fh = hc.peek_disk_hashes(fast_dup, f.size, fast_mt_ns)
+                                finished += 1
+                                processed_todo += 1
+                                bytes_base += max(0, f.size)
+                                pending_dup_rows.append((
+                                    import_id, device_key, f.rel_path, int(f.size),
+                                    float(f.mtime), "duplicate", str(fast_dup), int(f.size), f_ph, f_fh,
+                                ))
+                                wheres.append(str(fast_dup))
+                                with self._lock:
+                                    self._state["skipped_duplicates"] += 1
+                                flush_pending(force=False)
+                                update_progress(f.rel_path)
+                                continue
+
+                # 3b) Kontrola volného místa jen když soubor opravdu přenášíme
                 need = max(0, f.size) + MIN_FREE_BYTES
-                try:
-                    free = shutil.disk_usage(dest).free
-                except OSError:
-                    free = need
-                self._set(free_bytes=free)
-                if free < need:
+                now_f = time.monotonic()
+                if (
+                    cached_free is None
+                    or cached_free < max(need * 2, 5 * 1024 * 1024 * 1024)
+                    or copied_since_free >= 512 * 1024 * 1024
+                    or (now_f - last_free_ts) >= 2.0
+                ):
+                    try:
+                        cached_free = shutil.disk_usage(dest).free
+                    except OSError:
+                        cached_free = need
+                    last_free_ts = now_f
+                    copied_since_free = 0
+                    self._set(free_bytes=cached_free)
+                if cached_free < need:
                     raise PhoneImportError(
-                        f"Na cílovém disku došlo místo (volno {format_bytes_human(free)}). "
+                        f"Na cílovém disku došlo místo (volno {format_bytes_human(cached_free)}). "
                         "Uvolněte místo a spusťte import znovu — co už je zkopírované, se přeskočí."
                     )
 
@@ -1893,15 +2949,39 @@ class PhoneImportJob:
                     done_b = _base + n
                     speed = done_b / elapsed
                     left = max(0, self._state["bytes_total"] - done_b)
-                    self._set(bytes_done=done_b, speed_bps=int(speed), eta_sec=int(left / speed) if speed > 0 else None)
+                    ips = round(processed_todo / elapsed, 1) if processed_todo else 0.0
+                    self._set(
+                        bytes_done=done_b, speed_bps=int(speed), items_per_sec=ips,
+                        eta_sec=int(left / speed) if speed > 0 else None,
+                    )
 
+                # U MTP kandidáta na duplicitu přenášíme na rychlé interní SSD (nezapisuje zbytečně na USB HDD)
+                fetch_dir = staging
+                if (
+                    ssd_staging is not None
+                    and self._backend is not None
+                    and self._backend.kind == "mtp"
+                    and index is not None
+                    and f.size >= 0
+                    and index.has_size(f.size)
+                ):
+                    try:
+                        ssd_staging.mkdir(parents=True, exist_ok=True)
+                        if shutil.disk_usage(ssd_staging).free >= need:
+                            fetch_dir = ssd_staging
+                    except OSError:
+                        fetch_dir = staging
+
+                if hasattr(self._backend, "last_hashes"):
+                    self._backend.last_hashes = None
                 try:
-                    staged = self._backend.fetch(f, staging, self._stop, on_bytes)
+                    staged = self._backend.fetch(f, fetch_dir, self._stop, on_bytes)
                     consecutive_errors = 0
                     progressed = True
                 except ImportStopped:
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    flush_pending(force=True)
                     consecutive_errors += 1
                     if tries == 0:
                         todo.append((f, 1))  # zkusí se ještě jednou, až budou hotové ostatní
@@ -1909,6 +2989,7 @@ class PhoneImportJob:
                         self._record(import_id, f, "error", error=str(exc)[:300])
                         self._add_error(f"{f.rel_path}: {exc}")
                         finished += 1
+                        processed_todo += 1
                         bytes_base += max(0, f.size)
                     if self._backend is not None and self._backend.kind == "fs" and not self._backend.root.is_dir():
                         raise PhoneImportError("Karta nebo disk se odpojily. Připojte je a spusťte import znovu — "
@@ -1929,6 +3010,7 @@ class PhoneImportJob:
                                     self._record(import_id, x, "error", error=msg)
                                     self._add_error(f"{x.rel_path}: {msg}")
                                     finished += 1
+                                    processed_todo += 1
                                     bytes_base += max(0, x.size)
                             todo = kept
                             consecutive_errors, progressed = 0, False
@@ -1938,25 +3020,47 @@ class PhoneImportJob:
                                 "odemkněte telefon a spusťte import znovu — co už je zkopírované, se přeskočí."
                             ) from exc
                     continue
+
                 finished += 1
+                processed_todo += 1
                 size = staged.stat().st_size
                 bytes_base += max(0, f.size if f.size >= 0 else size)
-                self._set(bytes_done=bytes_base)
+                copied_since_free += size
+                if cached_free is not None:
+                    cached_free = max(0, cached_free - size)
 
-                # Shoduje se obsahem s něčím, co už na disku je?
+                lh = getattr(self._backend, "last_hashes", None)
+                if lh is not None:
+                    hc.remember(staged, partial=lh[0], full=lh[1])
+
+                # Shoduje se obsahem s něčím, co už na disku je? (přeskočí se, pokud už FS pre-check velikost ověřil)
                 dup: Optional[Path] = None
-                if index is not None:
-                    for cand in index.candidates(size):
-                        if hc.same_content(staged, cand, self._stop):
-                            dup = cand
-                            break
+                if index is not None and not (fs_prechecked_size is not None and fs_prechecked_size == size):
+                    cands = index.entry_candidates(size)
+                    if cands:
+                        for p_str, cand_mt_ns, _n_low in self._order_candidates(f, cands, size, hc):
+                            cand = Path(p_str)
+                            if hc.same_content(
+                                staged, cand, self._stop, b_size=size, b_mtime_ns=cand_mt_ns, b_is_disk=True
+                            ):
+                                dup = cand
+                                break
                 if dup is not None:
+                    nk_st = _norm_key(staged)
+                    with hc._lock:
+                        st_ph = hc._partial.get(nk_st)
+                        st_fh = hc._full.get(nk_st)
                     hc.forget(staged)
                     _unlink_quiet(staged)
-                    self._record(import_id, f, "duplicate", dup_of=dup, size=size)
+                    pending_dup_rows.append((
+                        import_id, device_key, f.rel_path, int(f.size if f.size >= 0 else size),
+                        float(f.mtime), "duplicate", str(dup), int(size), st_ph, st_fh,
+                    ))
                     wheres.append(str(dup))
                     with self._lock:
                         self._state["skipped_duplicates"] += 1
+                    flush_pending(force=False)
+                    update_progress(f.rel_path)
                     continue
 
                 rel_dir = target_rel_dir(f, layout)
@@ -1966,13 +3070,33 @@ class PhoneImportJob:
                 if staged.suffix.lower() != Path(name).suffix.lower() and media_kind(staged.name):
                     name = Path(name).stem + staged.suffix  # např. iPhone převedl HEIC na JPG
                 target = _unique_target(target_dir, name, taken)
-                os.replace(staged, target)
-                hc.forget(staged)
+                if fetch_dir != staging:
+                    # Bylo staženo na SSD temp kvůli kontrole duplicity, ale je to nový soubor → přesun přes staging na dest
+                    dest_staged, cp_ph, cp_fh = self._copy_to_dest_staging(staged, staging)
+                    hc.forget(staged)
+                    _unlink_quiet(staged)
+                    os.replace(dest_staged, target)
+                    hc.remember(target, partial=cp_ph, full=cp_fh)
+                    staged_src_for_move: Optional[Path] = None
+                else:
+                    os.replace(staged, target)
+                    staged_src_for_move = staged
                 if f.mtime > 0:
                     try:
                         os.utime(target, (f.mtime, f.mtime))
                     except OSError:
                         pass
+                try:
+                    target_mtime_ns = int(target.stat().st_mtime_ns)
+                except OSError:
+                    target_mtime_ns = 0
+                if staged_src_for_move is not None:
+                    ph_t, fh_t = hc.move(staged_src_for_move, target, size=size, mtime_ns=target_mtime_ns, persist=True)
+                else:
+                    nk_t = _norm_key(target)
+                    with hc._lock:
+                        ph_t, fh_t = hc._partial.get(nk_t), hc._full.get(nk_t)
+                    hc.remember(target, partial=ph_t, full=fh_t, size=size, mtime_ns=target_mtime_ns, persist=True)
                 if media_kind(f.name) == "video" and hasattr(self._backend, "copy_sidecar"):
                     try:
                         self._backend.copy_sidecar(f, target, staging, self._stop)
@@ -1981,12 +3105,20 @@ class PhoneImportJob:
                     except Exception as exc:  # noqa: BLE001 — doprovodný .SRT nesmí shodit import videa
                         logger.debug("Kopírování doprovodného .SRT pro %s selhalo: %s", f.rel_path, exc)
                 taken.add(os.path.normcase(str(target)))
-                row_id = self._record(import_id, f, "copied", dest=target, size=size)
+                flush_pending(force=False)
+                row_id = self._record(
+                    import_id, f, "copied", dest=target, size=size, partial_hash_val=ph_t, full_hash_val=fh_t
+                )
                 new_files.append((row_id, target, f))
+                entry_tuple = (str(target), target_mtime_ns, target.name.lower())
                 if index is not None:
-                    index.add(target, size)
+                    index.add(target, size, mtime_ns=target_mtime_ns)
+                newly_added_by_size.setdefault(size, []).append(entry_tuple)
                 with self._lock:
                     self._state["copied"] += 1
+                update_progress(f.rel_path, force=True)
+            flush_pending(force=True)
+            update_progress(None, force=True)
             self._set(done=len(files), current=None)
         except ImportStopped:
             status, message = "stopped", "Import byl zastaven. Co se stihlo zkopírovat, zůstává; příště se to přeskočí."
@@ -1994,15 +3126,29 @@ class PhoneImportJob:
             logger.warning("Import z telefonu selhal: %s", exc)
             status, message = "error", str(exc)
         finally:
+            if fs_pool is not None:
+                fs_pool.shutdown(wait=True, cancel_futures=True)
+            if cand_pool is not None:
+                cand_pool.shutdown(wait=True, cancel_futures=True)
+            try:
+                flush_pending(force=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Uložení dávky importu selhalo: %s", exc)
             awake.__exit__(None, None, None)
             # Telefon už není potřeba — spojení zavřít a oznámit, že jde odpojit
             self._close_backend()
-            _wait_and_clear(staging, seconds=3.0)
-            for d in (staging, staging.parent):
+            for stg in (ssd_staging, staging):
+                if stg is None:
+                    continue
+                _wait_and_clear(stg, seconds=3.0)
                 try:
-                    d.rmdir()
+                    stg.rmdir()
                 except OSError:
                     pass
+            try:
+                staging.parent.rmdir()
+            except OSError:
+                pass
             self._set(safe_to_disconnect=True, current=None)
 
         # 3) Kontrola duplicit po kopírování (celý disk) — jen nabídka, nic se nemaže
@@ -2146,36 +3292,53 @@ class PhoneImportJob:
         root = Path(self._state.get("disk_root") or "")
         new_set = {os.path.normcase(str(p)) for _, p, _ in new_files}
         skip = self.skip_paths() if self.skip_paths else []
+        ordered = sorted(new_files, key=lambda t: t[0])
+        sized: List[Tuple[int, Path, PhoneFile, int]] = []
+        for row_id, path, f in ordered:
+            try:
+                sized.append((row_id, path, f, int(path.stat().st_size)))
+            except OSError:
+                continue
         if index is None:  # po importu s přeskakováním duplicit se použije rejstřík, který už je hotový
             index = DiskIndex()
             index.scan(root, skip=skip, stop=self._stop)
-        found = 0
-        ordered = sorted(new_files, key=lambda t: t[0])
+            needed = [s for s in {sz for _, _, _, sz in sized} if index.has_size(s)]
+            if needed:
+                indexed_info = None
+                if self.indexed_disk_info is not None:
+                    try:
+                        indexed_info = self.indexed_disk_info(needed)
+                    except Exception:
+                        pass
+                hc.preload(self.db, needed, indexed_info=indexed_info)
+        updates: List[Tuple[str, int]] = []
         earlier_new: set = set()
-        for row_id, path, _f in ordered:
+        for row_id, path, f, size in sized:
             if self._stop.is_set():
                 raise ImportStopped()
-            try:
-                size = path.stat().st_size
-            except OSError:
-                continue
-            match = None
-            for cand in index.candidates(size):
-                key = os.path.normcase(str(cand))
-                if key == os.path.normcase(str(path)):
-                    continue
-                # Nový soubor se porovnává s tím, co na disku bylo, nebo s dřívější novou kopií
-                if key in new_set and key not in earlier_new:
-                    continue
-                if hc.same_content(path, cand, self._stop):
-                    match = cand
-                    break
-            earlier_new.add(os.path.normcase(str(path)))
+            path_key = os.path.normcase(str(path))
+            cands = index.entry_candidates(size)
+            match: Optional[Path] = None
+            if len(cands) > 1 or (cands and os.path.normcase(cands[0][0]) != path_key):
+                for p_str, cand_mt_ns, _n_low in self._order_candidates(f, cands, size, hc):
+                    key = os.path.normcase(p_str)
+                    if key == path_key:
+                        continue
+                    # Nový soubor se porovnává s tím, co na disku bylo, nebo s dřívější novou kopií
+                    if key in new_set and key not in earlier_new:
+                        continue
+                    cand = Path(p_str)
+                    if hc.same_content(path, cand, self._stop, b_size=size, b_mtime_ns=cand_mt_ns, b_is_disk=True):
+                        match = cand
+                        break
+            earlier_new.add(path_key)
             if match is not None:
-                found += 1
-                with self.db.transaction() as conn:
-                    conn.execute("UPDATE phone_import_files SET dup_of=? WHERE id=?", (str(match), row_id))
-        return found
+                updates.append((str(match), row_id))
+        if updates:
+            with self.db.transaction() as conn:
+                conn.executemany("UPDATE phone_import_files SET dup_of=? WHERE id=?", updates)
+        hc.flush(self.db)
+        return len(updates)
 
 
 def phone_import_available() -> Dict[str, Any]:

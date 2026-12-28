@@ -19,6 +19,13 @@ try { [Console]::InputEncoding = $utf8 } catch { }
 $shell = New-Object -ComObject Shell.Application
 $script:items = @{}
 $script:nextId = 0
+$script:hideExt = 1
+try {
+    $hk = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Name 'HideFileExt' -ErrorAction SilentlyContinue
+    if ($hk -ne $null -and $hk.HideFileExt -ne $null) { $script:hideExt = [int]$hk.HideFileExt }
+} catch { $script:hideExt = 1 }
+$script:lastDest = ''
+$script:lastNs = $null
 
 function Send($obj) {
     $json = ConvertTo-Json -InputObject $obj -Compress -Depth 8
@@ -113,6 +120,7 @@ function Invoke-Scan($cmd) {
         $raw = 0
         $expect = 0
         $bad = 0
+        $wantFilesHere = ($only -eq $null -or $only.Contains($rel))
         for ($try = 0; $try -lt 3; $try++) {
             if ($try -gt 0) { Start-Sleep -Milliseconds (700 * $try) }
             $raw = 0
@@ -122,22 +130,41 @@ function Invoke-Scan($cmd) {
                 foreach ($it in $folder.Items()) {
                     $raw++
                     try {
-                        $name = [string](Get-Prop $it 'System.FileName')
-                        if (-not $name) { $name = [string]$it.Name }
-                        if (-not $name) { $bad++; continue }
-                        if ($seen.Contains($name)) { continue }
-                        if ($name.StartsWith('.')) { [void]$seen.Add($name); continue }
-                        if ($rel) { $childRel = $rel + '/' + $name } else { $childRel = $name }
                         if ($it.IsFolder) {
+                            $name = [string]$it.Name
+                            if (-not $name) { $name = [string](Get-Prop $it 'System.FileName') }
+                            if (-not $name) { $bad++; continue }
+                            if ($seen.Contains($name)) { continue }
+                            [void]$seen.Add($name)
+                            if ($name.StartsWith('.')) { continue }
+                            if ($rel) { $childRel = $rel + '/' + $name } else { $childRel = $name }
                             $low = $childRel.ToLowerInvariant()
                             if ($low -ne 'android/data' -and $low -ne 'android/obb' -and ($only -eq $null -or $walk.Contains($childRel))) {
                                 $stack.Push(@($it.GetFolder, $childRel))
                             }
-                            [void]$seen.Add($name)
                             continue
                         }
+                        if (-not $wantFilesHere) { continue }
+                        $rawName = [string]$it.Name
+                        if ($rawName.StartsWith('.')) { [void]$seen.Add($rawName); continue }
+                        $name = ''
+                        if ($rawName) {
+                            if ($script:hideExt -eq 0) {
+                                $name = $rawName
+                            } else {
+                                if ($rel) { $candRel = $rel + '/' + $rawName } else { $candRel = $rawName }
+                                if ($known.Contains($candRel)) { $name = $rawName }
+                            }
+                        }
+                        if (-not $name) {
+                            $name = [string](Get-Prop $it 'System.FileName')
+                            if (-not $name) { $name = $rawName }
+                        }
+                        if (-not $name) { $bad++; continue }
+                        if ($seen.Contains($name)) { continue }
                         [void]$seen.Add($name)
-                        if ($only -ne $null -and -not $only.Contains($rel)) { continue }
+                        if ($name.StartsWith('.')) { continue }
+                        if ($rel) { $childRel = $rel + '/' + $name } else { $childRel = $name }
                         $dot = $name.LastIndexOf('.')
                         if ($dot -lt 0) { continue }
                         if (-not $exts.Contains($name.Substring($dot).ToLowerInvariant())) { continue }
@@ -185,11 +212,24 @@ function Invoke-Scan($cmd) {
 function Invoke-Copy($cmd) {
     $it = $script:items[[string]$cmd.id]
     if (-not $it) { throw 'UNKNOWN_ITEM' }
-    $ns = $shell.Namespace([string]$cmd.dest)
-    if (-not $ns) { throw 'BAD_DESTINATION' }
+    $dest = [string]$cmd.dest
+    if ($script:lastDest -ne $dest -or -not $script:lastNs) {
+        $script:lastNs = $shell.Namespace($dest)
+        $script:lastDest = $dest
+    }
+    if (-not $script:lastNs) {
+        $script:lastDest = ''
+        throw 'BAD_DESTINATION'
+    }
     # 4 = no progress UI, 16 = yes to all, 512 = no mkdir confirm, 1024 = no error UI.
     # CopyHere copies (never moves); the caller waits until the file is complete.
-    $ns.CopyHere($it, 1556)
+    try {
+        $script:lastNs.CopyHere($it, 1556)
+    } catch {
+        $script:lastNs = $null
+        $script:lastDest = ''
+        throw
+    }
     Send @{ done = $true }
 }
 

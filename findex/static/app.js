@@ -299,7 +299,10 @@
     state.tab = tabName;
     $$(".nav-tab").forEach((btn) => btn.classList.toggle("active", btn.dataset.tab === tabName));
     $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tabName}`));
-    if (tabName === "people") {
+    if (tabName === "gallery") {
+      syncEditCards();
+      loadActiveEditProject().catch(() => {});
+    } else if (tabName === "people") {
       loadPeople();
     } else if (tabName === "duplicates") {
       loadDuplicates();
@@ -1665,6 +1668,7 @@
     const grid = $("#media-grid");
     if (reset) grid.innerHTML = "";
     const startIdx = reset ? 0 : grid.children.length;
+    const editIdx = buildEditClipIndex(edit.project);
 
     for (let i = startIdx; i < state.search.items.length; i++) {
       const item = state.search.items[i];
@@ -1736,9 +1740,14 @@
           ${tagsHtml ? `<div class="card-tags">${tagsHtml}</div>` : ""}
         </div>
       `;
+      syncEditCard(card, item, editIdx);
       card.querySelector(".card-add").addEventListener("click", (e) => {
         e.stopPropagation();
-        addToEdit([clipFromItem(item)], e.currentTarget);
+        addToEdit([editClipPayloadFromItem(item)], e.currentTarget, {
+          skipExisting: true,
+          mediaTypes: [item.media_type],
+          label: item.filename,
+        });
       });
       card.querySelector(".card-album").addEventListener("click", (e) => {
         e.stopPropagation();
@@ -7309,6 +7318,9 @@
     stillTimer: null,
     cutDir: "",
     cutTimer: null,
+    pendingKeys: new Set(),
+    recentlyAdded: new Map(),
+    ensurePromise: null,
   };
   const editLive = {
     t: 0,
@@ -7380,6 +7392,167 @@
     return { media_id: item.id, in_sec: 0, out_sec: dur };
   }
 
+  /** Zda karta v Galerii představuje konkrétní časový výřez videa (ne celou fotku ani celé video). */
+  function isSpecificShotItem(item) {
+    return Boolean(item && item.media_type === "video" && ((item.shot && !item.shot.whole) || item.matched_segment));
+  }
+
+  /** Payload pro přidání karty z Galerie do střihu (celé video/fotka bez in/out, konkrétní záběr s in/out). */
+  function editClipPayloadFromItem(item) {
+    if (!isSpecificShotItem(item)) return { media_id: item.id };
+    const c = clipFromItem(item);
+    return { media_id: item.id, in_sec: c.in_sec, out_sec: c.out_sec };
+  }
+
+  /** Index médií a jejich časových úseků v aktuálním projektu střihu (včetně split-screen panelů). */
+  function buildEditClipIndex(project) {
+    const map = new Map();
+    if (!project || !Array.isArray(project.items)) return map;
+    const pushRef = (mid, inSec, outSec) => {
+      const id = Number(mid);
+      if (!id) return;
+      let arr = map.get(id);
+      if (!arr) {
+        arr = [];
+        map.set(id, arr);
+      }
+      arr.push({
+        in_sec: Number(inSec || 0),
+        out_sec: outSec != null ? Number(outSec) : null,
+      });
+    };
+    for (const it of project.items) {
+      pushRef(it.media_id, it.in_sec, it.out_sec);
+      const panels = it.effects && Array.isArray(it.effects.panels) ? it.effects.panels : [];
+      for (const pan of panels) {
+        if (pan && pan.media_id != null) pushRef(pan.media_id, pan.in_sec, pan.out_sec);
+      }
+    }
+    return map;
+  }
+
+  /** Kolikrát už daný záběr / fotka / video existuje v aktivním projektu střihu. */
+  function editMatchCountForClip(clip, mediaType, idx = null) {
+    const map = idx || buildEditClipIndex(edit.project);
+    const list = map.get(Number(clip && clip.media_id));
+    if (!list || !list.length) return 0;
+    const isWhole = mediaType !== "video" || (clip.in_sec == null && clip.out_sec == null);
+    if (isWhole) return list.length;
+    const tol = 0.35;
+    const tIn = Number(clip.in_sec || 0);
+    const tOut = clip.out_sec != null ? Number(clip.out_sec) : null;
+    let count = 0;
+    for (const ref of list) {
+      if (tOut == null || ref.out_sec == null) {
+        if (Math.abs(ref.in_sec - tIn) <= tol) count++;
+      } else if (Math.abs(ref.in_sec - tIn) <= tol && Math.abs(ref.out_sec - tOut) <= tol) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  function clipPendingKey(clip, mediaType) {
+    const mid = Number(clip && clip.media_id);
+    if (mediaType !== "video" || (clip.in_sec == null && clip.out_sec == null)) return `m:${mid}`;
+    const a = Math.round(Number(clip.in_sec || 0) * 10);
+    const b = clip.out_sec != null ? Math.round(Number(clip.out_sec) * 10) : -1;
+    return `r:${mid}:${a}:${b}`;
+  }
+
+  function syncEditCard(card, item, idx = null) {
+    if (!card || !item) return;
+    const clip = editClipPayloadFromItem(item);
+    const count = editMatchCountForClip(clip, item.media_type, idx);
+    const inEdit = count > 0;
+    card.classList.toggle("in-edit", inEdit);
+    const btn = card.querySelector(".card-add");
+    if (!btn) return;
+    const projName = edit.project ? edit.project.name : "";
+    const isShot = isSpecificShotItem(item);
+    let title;
+    if (inEdit) {
+      const cnt = count > 1 ? ` (${count}×)` : "";
+      title = isShot
+        ? `Tento záběr už je ve střihu${projName ? ` „${projName}“` : ""}${cnt} — duplikovat lze na záložce Střih`
+        : `Ve střihu${projName ? ` „${projName}“` : ""}${cnt} — duplikovat lze na záložce Střih`;
+    } else {
+      title = `Přidat do střihu${isShot ? " (jen tenhle záběr)" : ""}${projName ? ` „${projName}“` : ""}`;
+    }
+    btn.title = title;
+    btn.setAttribute("aria-label", title);
+    btn.setAttribute("aria-pressed", inEdit ? "true" : "false");
+    const badge = count > 1 ? `<span class="card-add-count" aria-hidden="true">${count}</span>` : "";
+    btn.innerHTML = `${icon(inEdit ? "check" : "plus")}${badge}`;
+  }
+
+  function syncLightboxEditState(idx = null) {
+    const map = idx || buildEditClipIndex(edit.project);
+    const projName = edit.project ? edit.project.name : "";
+    const btn = $("#lb-add-clip-btn");
+    const d = lbClip.detail;
+    if (btn && d) {
+      let count = 0;
+      let label = "Do střihu";
+      let title = d.media_type === "video" ? "Přidat záběr do střihu (P)" : "Přidat fotku do střihu (P)";
+      if (d.media_type !== "video") {
+        count = editMatchCountForClip({ media_id: d.id }, "photo", map);
+        if (count > 0) {
+          label = count > 1 ? `Ve střihu (${count}×)` : "Ve střihu";
+          title = `Ve střihu${projName ? ` „${projName}“` : ""}${count > 1 ? ` (${count}×)` : ""} — duplikovat lze na záložce Střih`;
+        }
+      } else if (lbClip.in != null || lbClip.out != null) {
+        const dur = Number(d.duration_sec) || null;
+        let tIn = lbClip.in != null ? lbClip.in : Math.max(0, lbClip.out - 5);
+        let tOut = lbClip.out != null ? lbClip.out : tIn + 5;
+        if (dur) tOut = Math.min(dur, tOut);
+        if (tOut <= tIn) tOut = tIn + 1;
+        count = editMatchCountForClip({ media_id: d.id, in_sec: tIn, out_sec: tOut }, "video", map);
+        if (count > 0) {
+          label = count > 1 ? `Ve střihu (${count}×)` : "Ve střihu";
+          title = `Tento úsek už je ve střihu${projName ? ` „${projName}“` : ""} — duplikovat lze na záložce Střih`;
+        }
+      } else {
+        const anyCount = editMatchCountForClip({ media_id: d.id }, "video", map);
+        if (anyCount > 0) {
+          title = `Přidat jiný úsek do střihu (video už je ve střihu ${anyCount}×, klávesa P)`;
+        }
+      }
+      const inEdit = count > 0;
+      btn.classList.toggle("in-edit", inEdit);
+      btn.title = title;
+      btn.setAttribute("aria-pressed", inEdit ? "true" : "false");
+      btn.innerHTML = `${icon(inEdit ? "check" : "plus")}<span>${escHtml(label)}</span>`;
+    }
+    const hlList = $("#lb-highlights");
+    if (hlList) {
+      for (const hb of hlList.querySelectorAll("button[data-hl-mid]")) {
+        const mid = Number(hb.dataset.hlMid);
+        const hIn = Number(hb.dataset.hlIn);
+        const hOut = Number(hb.dataset.hlOut);
+        const inEdit = editMatchCountForClip({ media_id: mid, in_sec: hIn, out_sec: hOut }, "video", map) > 0;
+        hb.classList.toggle("in-edit", inEdit);
+        hb.innerHTML = icon(inEdit ? "check" : "plus");
+        hb.title = inEdit
+          ? `Tento moment už je ve střihu${projName ? ` „${projName}“` : ""} — duplikovat lze na záložce Střih`
+          : "Přidat tento moment do střihu";
+      }
+    }
+  }
+
+  function syncEditCards() {
+    const idx = buildEditClipIndex(edit.project);
+    const grid = $("#media-grid");
+    if (grid) {
+      for (const card of grid.children) {
+        const i = Number(card.dataset.idx);
+        const item = Number.isInteger(i) ? state.search.items[i] : null;
+        if (item) syncEditCard(card, item, idx);
+      }
+    }
+    syncLightboxEditState(idx);
+  }
+
   // --- Náhled záběru po najetí myší (přehrává jen nalezený úsek dokola) ---
 
   function attachHoverPreview(card, item) {
@@ -7441,11 +7614,13 @@
 
   function updateLbRange() {
     const el = $("#lb-io-range");
-    if (!el) return;
-    const a = lbClip.in != null ? fmtTc(lbClip.in, true) : "…";
-    const b = lbClip.out != null ? fmtTc(lbClip.out, true) : "…";
-    el.textContent = lbClip.in == null && lbClip.out == null ? "celé video" : `${a} – ${b}`;
-    el.classList.toggle("set", lbClip.in != null || lbClip.out != null);
+    if (el) {
+      const a = lbClip.in != null ? fmtTc(lbClip.in, true) : "…";
+      const b = lbClip.out != null ? fmtTc(lbClip.out, true) : "…";
+      el.textContent = lbClip.in == null && lbClip.out == null ? "celé video" : `${a} – ${b}`;
+      el.classList.toggle("set", lbClip.in != null || lbClip.out != null);
+    }
+    syncLightboxEditState();
   }
 
   function markLbPoint(which) {
@@ -7466,7 +7641,7 @@
     const d = lbClip.detail;
     if (!d) return;
     if (d.media_type !== "video") {
-      addToEdit([{ media_id: d.id }], btn);
+      addToEdit([{ media_id: d.id }], btn, { skipExisting: true, mediaTypes: ["photo"], label: d.filename });
       return;
     }
     const v = $("#lb-video-player");
@@ -7484,7 +7659,7 @@
     }
     if (dur) tOut = Math.min(dur, tOut);
     if (tOut <= tIn) tOut = tIn + 1;
-    addToEdit([{ media_id: d.id, in_sec: tIn, out_sec: tOut }], btn);
+    addToEdit([{ media_id: d.id, in_sec: tIn, out_sec: tOut }], btn, { skipExisting: true, mediaTypes: ["video"], label: d.filename });
     lbClip.in = null;
     lbClip.out = null;
     updateLbRange();
@@ -7515,7 +7690,10 @@
 
   function updateEditBadge() {
     const p = edit.projects.find((x) => x.id === edit.activeId);
-    setNavCount("#nav-edit-count", p ? p.item_count : 0);
+    const count = edit.project && edit.project.id === edit.activeId
+      ? (edit.project.items || []).length
+      : (p ? p.item_count : 0);
+    setNavCount("#nav-edit-count", count);
   }
 
   async function loadEditProjects() {
@@ -7527,33 +7705,139 @@
     updateEditBadge();
   }
 
-  async function ensureEditProject() {
-    if (!edit.projects.length) await loadEditProjects();
-    if (edit.activeId) return edit.activeId;
-    const res = await apiJson("/api/projects", { method: "POST", body: JSON.stringify({ name: "Můj střih" }) });
-    edit.projects = res.projects;
-    setActiveProject(res.project.id);
-    return res.project.id;
+  async function loadActiveEditProject() {
+    await loadEditProjects();
+    if (!edit.activeId) {
+      edit.project = null;
+      syncEditCards();
+      return null;
+    }
+    try {
+      const data = await apiJson(`/api/projects/${edit.activeId}`);
+      if (data.project && data.project.id === edit.activeId) {
+        edit.project = data.project;
+      }
+    } catch {
+      edit.project = null;
+    }
+    updateEditBadge();
+    syncEditCards();
+    return edit.project;
   }
 
-  async function addToEdit(clips, btn) {
+  async function ensureEditProject() {
+    if (edit.activeId) return edit.activeId;
+    if (edit.ensurePromise) return edit.ensurePromise;
+    edit.ensurePromise = (async () => {
+      if (!edit.projects.length) await loadEditProjects();
+      if (edit.activeId) return edit.activeId;
+      const res = await apiJson("/api/projects", { method: "POST", body: JSON.stringify({ name: "Můj střih" }) });
+      edit.projects = res.projects;
+      edit.project = res.project;
+      setActiveProject(res.project.id);
+      updateEditBadge();
+      return res.project.id;
+    })();
+    try {
+      return await edit.ensurePromise;
+    } finally {
+      edit.ensurePromise = null;
+    }
+  }
+
+  async function addToEdit(clips, btn, opts = {}) {
+    if (!Array.isArray(clips) || !clips.length) return;
+    const skipExisting = opts.skipExisting !== false;
+    const mediaTypes = Array.isArray(opts.mediaTypes) ? opts.mediaTypes : [];
+    const projLoaded = Boolean(edit.project && edit.project.id === edit.activeId);
+    const idx = projLoaded ? buildEditClipIndex(edit.project) : null;
+
+    const toSend = [];
+    const lockedKeys = [];
+    const alreadyKeys = [];
+    let inflightCount = 0;
+
+    clips.forEach((c, i) => {
+      const mt = mediaTypes[i] || (c.in_sec != null || c.out_sec != null ? "video" : "photo");
+      const key = clipPendingKey(c, mt);
+      if (skipExisting && edit.pendingKeys.has(key)) {
+        inflightCount++;
+        return;
+      }
+      if (skipExisting && idx && editMatchCountForClip(c, mt, idx) > 0) {
+        alreadyKeys.push(key);
+        return;
+      }
+      if (skipExisting && lockedKeys.includes(key)) {
+        alreadyKeys.push(key);
+        return;
+      }
+      toSend.push(c);
+      lockedKeys.push(key);
+    });
+
+    if (!toSend.length) {
+      if (inflightCount > 0) return;
+      const now = Date.now();
+      const justAdded = alreadyKeys.length > 0 && alreadyKeys.every((k) => now - (edit.recentlyAdded.get(k) || 0) < 650);
+      if (!justAdded) {
+        const name = edit.project ? `„${edit.project.name}“` : "střihu";
+        const msg = clips.length === 1
+          ? `Už je ve střihu ${name} — duplikovat lze na záložce Střih`
+          : `Všechny položky už jsou ve střihu ${name} — duplikovat lze na záložce Střih`;
+        showToast(msg);
+      }
+      return;
+    }
+
+    for (const k of lockedKeys) edit.pendingKeys.add(k);
     const run = async () => {
       try {
         const pid = await ensureEditProject();
-        const res = await apiJson(`/api/projects/${pid}/items`, { method: "POST", body: JSON.stringify({ items: clips }) });
+        const res = await apiJson(`/api/projects/${pid}/items`, {
+          method: "POST",
+          body: JSON.stringify({ items: toSend, skip_existing: skipExisting }),
+        });
         const p = res.project;
-        const last = p.items[p.items.length - 1];
-        const what = last && last.media_type === "video" ? `záběr ${fmtTc(last.in_sec)} – ${fmtTc(last.out_sec)}` : "fotka";
-        showToast(`Přidáno do „${p.name}“: ${what} · celkem ${p.items.length} (${fmtLen(p.total_sec)})`);
-        edit.project = p;
+        if (!edit.project || edit.project.id !== p.id || (p.items || []).length >= (edit.project.items || []).length) {
+          edit.project = p;
+        }
+        const now = Date.now();
+        if (edit.recentlyAdded.size > 64) {
+          for (const [k, ts] of edit.recentlyAdded) if (now - ts > 5000) edit.recentlyAdded.delete(k);
+        }
+        for (const k of lockedKeys) edit.recentlyAdded.set(k, now);
+
+        const addedIds = Array.isArray(res.added) ? res.added : [];
+        const skippedCount = Number(res.skipped || 0) + alreadyKeys.length;
+        if (!addedIds.length) {
+          showToast(`Už je ve střihu „${p.name}“ — duplikovat lze na záložce Střih`);
+        } else if (addedIds.length === 1) {
+          const addedItem = p.items.find((x) => x.id === addedIds[0]) || p.items[p.items.length - 1];
+          const what = addedItem && addedItem.media_type === "video"
+            ? `záběr ${fmtTc(addedItem.in_sec)} – ${fmtTc(addedItem.out_sec)}`
+            : "fotka";
+          const extra = skippedCount > 0 ? ` (${skippedCount} už ve střihu)` : "";
+          showToast(`Přidáno do „${p.name}“: ${what}${extra} · celkem ${p.items.length} (${fmtLen(p.total_sec)})`);
+        } else {
+          const extra = skippedCount > 0 ? ` (${skippedCount} už tam bylo)` : "";
+          showToast(`Přidáno ${addedIds.length} do „${p.name}“${extra} · celkem ${p.items.length} (${fmtLen(p.total_sec)})`);
+        }
+
+        updateEditBadge();
+        syncEditCards();
         await loadEditProjects();
         if (state.tab === "edit") renderEdit();
       } catch (e) {
         showToast(e.message, "err");
       }
     };
-    if (btn instanceof HTMLElement) await withBusy(btn, run);
-    else await run();
+    try {
+      if (btn instanceof HTMLElement) await withBusy(btn, run);
+      else await run();
+    } finally {
+      for (const k of lockedKeys) edit.pendingKeys.delete(k);
+    }
   }
 
   async function loadEdit() {
@@ -7684,6 +7968,7 @@
         </div>
         <div class="edit-actions">
           <button type="button" class="icon-btn btn-xs" data-act="fx" title="Efekty, přechod, rychlost a split-screen">${icon("sliders")}</button>
+          <button type="button" class="icon-btn btn-xs" data-act="dup" title="Duplikovat záběr" aria-label="Duplikovat záběr">${icon("copy")}</button>
           <button type="button" class="icon-btn btn-xs" data-act="up" title="Posunout výš" ${idx === 0 ? "disabled" : ""}>${icon("up")}</button>
           <button type="button" class="icon-btn btn-xs" data-act="down" title="Posunout níž" ${idx === items.length - 1 ? "disabled" : ""}>${icon("down")}</button>
           <button type="button" class="icon-btn btn-xs" data-act="open" title="Otevřít v přehrávači a doladit začátek/konec">${icon("in")}</button>
@@ -7712,6 +7997,7 @@
         renderEdit();
         if (edit.selectedItemId) $("#edit-inspector")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
       };
+      li.querySelector('[data-act="dup"]').onclick = () => duplicateClipItem(it.id);
       const save = async (changes) => {
         try {
           await apiJson(`/api/clip-items/${it.id}`, { method: "PATCH", body: JSON.stringify(changes) });
@@ -7773,6 +8059,7 @@
     });
     renderPhase3Edit(p);
     updateEditBadge();
+    syncEditCards();
     syncLiveAfterProjectUpdate(p);
   }
 
@@ -9899,16 +10186,21 @@
       li.className = "lb-ai-row";
       li.innerHTML = `<button type="button" class="lb-ai-time">${fmtTc(h.in_sec)}–${fmtTc(h.out_sec)}</button>
         <span>${escHtml(h.reason)}</span>
-        <button type="button" class="icon-btn btn-xs" title="Přidat tento moment do střihu">${icon("plus")}</button>`;
+        <button type="button" class="icon-btn btn-xs" data-hl-mid="${d.id}" data-hl-in="${h.in_sec}" data-hl-out="${h.out_sec}" title="Přidat tento moment do střihu">${icon("plus")}</button>`;
       li.querySelector(".lb-ai-time").onclick = () => {
         lbClip.in = h.in_sec;
         lbClip.out = h.out_sec;
         updateLbRange();
         seekLightbox(h.in_sec);
       };
-      li.querySelector(".icon-btn").onclick = (e) => addToEdit([{ media_id: d.id, in_sec: h.in_sec, out_sec: h.out_sec }], e.currentTarget);
+      li.querySelector(".icon-btn").onclick = (e) => addToEdit(
+        [{ media_id: d.id, in_sec: h.in_sec, out_sec: h.out_sec }],
+        e.currentTarget,
+        { skipExisting: true, mediaTypes: ["video"] }
+      );
       hlEl.appendChild(li);
     });
+    syncLightboxEditState();
     const snd = an.sounds || [];
     $("#lb-sounds-wrap").classList.toggle("hidden", !snd.length);
     $("#lb-sounds").innerHTML = "";
@@ -10011,8 +10303,13 @@
         renderCollectionsView();
       };
       card.querySelector('[data-act="edit"]').onclick = async (e) => {
+        const btn = e.currentTarget;
         const col = (await apiJson(`/api/collections/${c.id}`)).collection;
-        addToEdit(col.items.map((it) => ({ media_id: it.media_id, in_sec: it.in_sec, out_sec: it.out_sec, note: it.note || "" })), e.currentTarget);
+        addToEdit(
+          col.items.map((it) => ({ media_id: it.media_id, in_sec: it.in_sec, out_sec: it.out_sec, note: it.note || "" })),
+          btn,
+          { skipExisting: true, mediaTypes: col.items.map((it) => it.media_type) }
+        );
       };
       card.querySelector('[data-act="rename"]').onclick = async () => {
         const name = prompt("Nový název alba:", c.name);
@@ -11074,7 +11371,10 @@
       $("#ph-stat-dup").textContent = (st.skipped_duplicates + st.skipped_known).toLocaleString("cs-CZ");
       $("#ph-stat-errors").textContent = st.errors.toLocaleString("cs-CZ");
       $("#ph-stat-bytes").textContent = st.bytes_total ? `${fmtBytes(st.bytes_done)} / ${fmtBytes(st.bytes_total)}` : "–";
-      $("#ph-stat-speed").textContent = st.speed_bps ? `${fmtBytes(st.speed_bps)}/s` : "–";
+      const spdBits = [];
+      if (st.speed_bps) spdBits.push(`${fmtBytes(st.speed_bps)}/s`);
+      if (st.items_per_sec >= 1) spdBits.push(`${Math.round(st.items_per_sec).toLocaleString("cs-CZ")}/s`);
+      $("#ph-stat-speed").textContent = spdBits.length ? spdBits.join(" · ") : "–";
       $("#ph-stat-eta").textContent = st.eta_sec != null && stage === "copying" ? fmtDuration(st.eta_sec) : "–";
       return;
     }
@@ -11696,16 +11996,22 @@
     }
   }
 
-  async function duplicateSelectedClip() {
-    const it = targetClip();
-    if (!it) return;
+  async function duplicateClipItem(itemId) {
+    if (!itemId) return;
     try {
-      const res = await apiJson(`/api/clip-items/${it.id}/duplicate`, { method: "POST" });
+      const res = await apiJson(`/api/clip-items/${itemId}/duplicate`, { method: "POST" });
       edit.selectedItemId = res.item_id;
       await reloadEditProject();
+      showToast("Záběr byl zduplikován.");
     } catch (e) {
       showToast(e.message, "err");
     }
+  }
+
+  async function duplicateSelectedClip() {
+    const it = targetClip();
+    if (!it) return;
+    await duplicateClipItem(it.id);
   }
 
   async function removeSelectedClip() {
@@ -12639,7 +12945,7 @@
     bindAlbumEvents();
     loadScopes().then(loadAlbumMembers).catch(() => {});
     bindCustomObjectEvents();
-    loadEditProjects().catch(() => {});
+    loadActiveEditProject().catch(() => {});
     loadCustomObjects();
     await Promise.all([loadStatus(), loadFacets()]);
     pollIndexStatus();    // indexace mohla běžet už před otevřením stránky

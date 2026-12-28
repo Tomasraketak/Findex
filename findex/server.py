@@ -305,6 +305,7 @@ class ClipItemIn(BaseModel):
 
 class ClipItemsAdd(BaseModel):
     items: List[ClipItemIn] = Field(default_factory=list)
+    skip_existing: bool = False
 
 
 class ClipSplitRequest(BaseModel):
@@ -846,24 +847,69 @@ def create_app(
 
     def _import_visibility(paths: List[str]) -> Dict[str, tuple]:
         """Cesta na disku → ("ok" | "unindexed" | "outside", id zdroje)."""
-        roots = [(int(src["id"]), Path(os.path.abspath(st.resolved_path)))
-                 for src, st in source_statuses(cfg) if st.connected and st.resolved_path]
+        roots = []
+        for src, st in source_statuses(cfg):
+            if st.connected and st.resolved_path:
+                root_abs = os.path.normcase(os.path.abspath(st.resolved_path))
+                prefix = root_abs if root_abs.endswith(os.sep) else root_abs + os.sep
+                roots.append((int(src["id"]), root_abs, prefix))
         indexed: Dict[int, set] = {}
         out: Dict[str, tuple] = {}
         for p in paths:
             out[p] = ("outside", None)
-            for sid, root in roots:
-                try:
-                    rel = Path(os.path.abspath(p)).relative_to(root).as_posix()
-                except ValueError:
+            p_norm = os.path.normcase(os.path.abspath(p))
+            for sid, root_abs, prefix in roots:
+                if p_norm.startswith(prefix):
+                    rel = p_norm[len(prefix):]
+                elif p_norm == root_abs:
+                    rel = ""
+                else:
                     continue
+                if os.sep != "/":
+                    rel = rel.replace(os.sep, "/")
                 if sid not in indexed:
-                    indexed[sid] = {os.path.normcase(str(r[0])) for r in db._get_conn().execute(
-                        "SELECT rel_path FROM media_files WHERE source_id = ?", (sid,))}
-                if os.path.normcase(rel) in indexed[sid]:
+                    indexed[sid] = {
+                        os.path.normcase(str(r[0])).replace("\\", "/")
+                        for r in db._get_conn().execute(
+                            "SELECT rel_path FROM media_files WHERE source_id = ?", (sid,)
+                        )
+                    }
+                if rel in indexed[sid]:
                     out[p] = ("ok", sid)
                     break
                 out[p] = ("unindexed", sid)
+        return out
+
+    def _indexed_disk_info(sizes: Any) -> Dict[str, tuple]:
+        """Velikosti → {normcase_abs_path: (file_size, mtime, content_hash_64kb, taken_at_exif)} z media_files."""
+        size_list = sorted({int(s) for s in sizes if int(s) > 0})
+        if not size_list:
+            return {}
+        roots = {
+            int(src["id"]): os.path.abspath(st.resolved_path)
+            for src, st in source_statuses(cfg)
+            if st.connected and st.resolved_path
+        }
+        if not roots:
+            return {}
+        use_hash = int(cfg.duplicate_partial_hash_kb or 64) == 64
+        conn = db._get_conn()
+        out: Dict[str, tuple] = {}
+        for i in range(0, len(size_list), 900):
+            chunk = size_list[i : i + 900]
+            ph = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT source_id, rel_path, file_size, mtime, content_hash, taken_at, taken_at_source "
+                f"FROM media_files WHERE status='ok' AND file_size IN ({ph})",
+                chunk,
+            ):
+                root = roots.get(int(r["source_id"]))
+                if not root:
+                    continue
+                abs_p = os.path.normcase(os.path.abspath(os.path.join(root, str(r["rel_path"]).replace("/", os.sep))))
+                ch = str(r["content_hash"]) if (use_hash and r["content_hash"]) else None
+                ta = str(r["taken_at"]) if (r["taken_at"] and r["taken_at_source"] in ("exif", "video_meta")) else None
+                out[abs_p] = (int(r["file_size"]), float(r["mtime"] or 0.0), ch, ta)
         return out
 
     phone_job = phone_mod.PhoneImportJob(
@@ -874,6 +920,7 @@ def create_app(
         thumbs_dir=cfg.thumbs_dir,
         temp_dir=cfg.data_path / "tmp",
         visibility=_import_visibility,
+        indexed_disk_info=_indexed_disk_info,
         on_locations=lambda: geo_jobs.start(),  # nové pevné body: dopočítat okolní záběry a kopie
     )
     ai_jobs.paused_by_user = db.get_meta("ai_text_paused", "0") == "1"
@@ -1631,11 +1678,17 @@ def create_app(
 
     @app.post("/api/projects/{project_id}/items")
     def api_project_add(project_id: int, payload: ClipItemsAdd) -> Dict[str, Any]:
+        skipped_ids: List[int] = []
         try:
-            added = db.add_clip_items(project_id, [it.model_dump() for it in payload.items])
+            added = db.add_clip_items(
+                project_id,
+                [it.model_dump() for it in payload.items],
+                skip_existing=payload.skip_existing,
+                skipped_out=skipped_ids,
+            )
         except KeyError:
             raise HTTPException(status_code=404, detail="Projekt nebyl nalezen.")
-        return {"added": added, "project": _project_or_404(project_id)}
+        return {"added": added, "skipped": len(skipped_ids), "project": _project_or_404(project_id)}
 
     @app.patch("/api/clip-items/{item_id}")
     def api_clip_item_update(item_id: int, payload: ClipItemUpdate) -> Dict[str, Any]:

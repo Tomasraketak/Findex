@@ -2452,27 +2452,69 @@ class FindexDB:
             "history": self.clip_history_state(int(project_id)),
         }
 
-    def add_clip_items(self, project_id: int, items: Sequence[Dict[str, Any]]) -> List[int]:
-        """Přidá záběry na konec projektu. Fotka = statický záběr (out_sec = in_sec + 3 s, když chybí)."""
+    def add_clip_items(
+        self,
+        project_id: int,
+        items: Sequence[Dict[str, Any]],
+        *,
+        skip_existing: bool = False,
+        skipped_out: Optional[List[int]] = None,
+    ) -> List[int]:
+        """Přidá záběry na konec projektu. Fotka = statický záběr (out_sec = in_sec + 3 s, když chybí).
+
+        Při `skip_existing=True` přeskočí fotku nebo celé video, které už v projektu je (včetně
+        split-screen panelů), a u videa s konkrétním časovým úsekem přeskočí shodný úsek.
+        """
         from findex.video_render import normalize_clip_effects
 
         ids: List[int] = []
         now = utc_now_iso()
+        tol = 0.35
         with self.transaction() as conn:
             if not conn.execute("SELECT 1 FROM clip_projects WHERE id = ?", (int(project_id),)).fetchone():
                 raise KeyError(project_id)
-            self._push_history(conn, project_id, "Přidání záběrů" if len(items) != 1 else "Přidání záběru")
-            pos = int(conn.execute(
-                "SELECT COALESCE(MAX(position), -1) FROM clip_items WHERE project_id = ?", (int(project_id),)
-            ).fetchone()[0]) + 1
+
+            existing_media_ids: set[int] = set()
+            existing_ranges: Dict[int, List[Tuple[float, Optional[float]]]] = {}
+            if skip_existing:
+                for row in conn.execute(
+                    "SELECT media_id, in_sec, out_sec, effects_json FROM clip_items WHERE project_id = ?",
+                    (int(project_id),),
+                ).fetchall():
+                    ex_mid = int(row["media_id"])
+                    ex_in = float(row["in_sec"] or 0.0)
+                    ex_out = float(row["out_sec"]) if row["out_sec"] is not None else None
+                    existing_media_ids.add(ex_mid)
+                    existing_ranges.setdefault(ex_mid, []).append((ex_in, ex_out))
+                    if row["effects_json"]:
+                        try:
+                            eff_existing = json.loads(row["effects_json"])
+                        except Exception:
+                            eff_existing = None
+                        if isinstance(eff_existing, dict):
+                            for pan in eff_existing.get("panels") or []:
+                                if not isinstance(pan, dict) or pan.get("media_id") is None:
+                                    continue
+                                p_mid = int(pan["media_id"])
+                                p_in = float(pan.get("in_sec") or 0.0)
+                                p_out = float(pan["out_sec"]) if pan.get("out_sec") is not None else None
+                                existing_media_ids.add(p_mid)
+                                existing_ranges.setdefault(p_mid, []).append((p_in, p_out))
+
+            to_insert: List[Tuple[int, float, float, str, Optional[str]]] = []
             for it in items:
                 mid = int(it["media_id"])
                 m = conn.execute("SELECT media_type, duration_sec FROM media_files WHERE id = ?", (mid,)).fetchone()
                 if not m:
                     continue
                 dur = float(m["duration_sec"]) if m["duration_sec"] is not None else None
-                t_in = max(0.0, float(it.get("in_sec") or 0.0))
+                raw_in = it.get("in_sec")
                 raw_out = it.get("out_sec")
+                has_explicit_range = (
+                    m["media_type"] == "video"
+                    and (raw_in not in (None, "") or raw_out not in (None, ""))
+                )
+                t_in = max(0.0, float(raw_in or 0.0))
                 if m["media_type"] == "photo":
                     t_in = 0.0
                     t_out = float(raw_out) if raw_out not in (None, "") else 3.0
@@ -2483,16 +2525,50 @@ class FindexDB:
                         t_out = min(t_out, dur)
                 if t_out <= t_in:
                     t_out = t_in + (min(2.0, dur - t_in) if dur and dur - t_in > 0.1 else 2.0)
+
+                r_in = round(t_in, 3)
+                r_out = round(t_out, 3)
+
+                if skip_existing:
+                    is_dup = False
+                    if m["media_type"] == "photo" or not has_explicit_range:
+                        is_dup = mid in existing_media_ids
+                    else:
+                        for ex_in, ex_out in existing_ranges.get(mid, ()):
+                            if ex_out is None:
+                                if abs(ex_in - r_in) <= tol:
+                                    is_dup = True
+                                    break
+                            elif abs(ex_in - r_in) <= tol and abs(ex_out - r_out) <= tol:
+                                is_dup = True
+                                break
+                    if is_dup:
+                        if skipped_out is not None:
+                            skipped_out.append(mid)
+                        continue
+                    existing_media_ids.add(mid)
+                    existing_ranges.setdefault(mid, []).append((r_in, r_out))
+
                 raw_eff = dict(it.get("effects") or {}) if isinstance(it.get("effects"), dict) else {}
                 if it.get("panels") and not raw_eff.get("panels"):
                     raw_eff["panels"] = it["panels"]
                 eff_json = json.dumps(normalize_clip_effects(raw_eff), ensure_ascii=False) if raw_eff else None
+                to_insert.append((mid, r_in, r_out, str(it.get("note") or ""), eff_json))
+
+            if not to_insert:
+                return ids
+
+            self._push_history(conn, project_id, "Přidání záběrů" if len(to_insert) != 1 else "Přidání záběru")
+            pos = int(conn.execute(
+                "SELECT COALESCE(MAX(position), -1) FROM clip_items WHERE project_id = ?", (int(project_id),)
+            ).fetchone()[0]) + 1
+            for mid, r_in, r_out, note, eff_json in to_insert:
                 cur = conn.execute(
                     """
                     INSERT INTO clip_items (project_id, media_id, in_sec, out_sec, position, note, effects_json, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (int(project_id), mid, round(t_in, 3), round(t_out, 3), pos, str(it.get("note") or ""), eff_json, now),
+                    (int(project_id), mid, r_in, r_out, pos, note, eff_json, now),
                 )
                 ids.append(int(cur.lastrowid))
                 pos += 1
