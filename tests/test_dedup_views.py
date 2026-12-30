@@ -227,3 +227,75 @@ def test_api_search_export_and_map_dedup_end_to_end(tmp_path):
         assert exp["ids"] == [p1]
         mp = client.get("/api/map/points").json()
         assert mp["total"] == 1 and len(mp["points"]) == 1
+
+
+def test_persons_count_unique_media_matching_gallery(tmp_path):
+    cfg = FindexConfig(archive_root=str(tmp_path), data_dir=str(tmp_path / "data"))
+    cfg.ensure_ssd_dirs()
+    cfg.save(tmp_path / "config.json")
+    app = create_app(cfg, mock_ai=True)
+    db: FindexDB = app.state.db
+
+    # 1 unikátní fotka A ve 3 kopiích (stejný content_hash) + 1 unikátní fotka B
+    a1 = _add_photo(db, "A/IMG_1.jpg", content_hash="h_p_a")
+    a2 = _add_photo(db, "B/IMG_1.jpg", content_hash="h_p_a")
+    a3 = _add_photo(db, "C/IMG_1.jpg", content_hash="h_p_a")
+    b1 = _add_photo(db, "A/IMG_2.jpg", content_hash="h_p_b")
+    # 1 unikátní video ve 2 kopiích (stejný file_key) + 1 smazaná/chybějící fotka (status='missing')
+    v1 = _add_photo(db, "A/VID_1.mp4", content_hash=None, file_key="42:777", media_type="video")
+    v2 = _add_photo(db, "B/VID_1.mp4", content_hash=None, file_key="42:777", media_type="video")
+    missing_p = _add_photo(db, "A/MISSING.jpg", content_hash="h_p_missing")
+    with db.transaction() as tx:
+        tx.execute("UPDATE media_files SET status = 'missing' WHERE id = ?", (missing_p,))
+        now = utc_now_iso()
+        pid = int(
+            tx.execute(
+                "INSERT INTO persons(name, is_named, is_hidden, created_at, updated_at) VALUES ('Pepa', 1, 0, ?, ?)",
+                (now, now),
+            ).lastrowid
+        )
+        # Obličeje na všech kopiích (včetně více snímků ve videu) + 1 falešný obličej (not_face=1)
+        face_rows = [
+            (a1, pid, "c_a1.webp", 0.99, 0),
+            (a2, pid, "c_a2.webp", 0.98, 0),
+            (a3, pid, "c_a3.webp", 0.97, 0),
+            (b1, pid, "c_b1.webp", 0.95, 0),
+            (v1, pid, "c_v1a.webp", 0.92, 0),
+            (v1, pid, "c_v1b.webp", 0.91, 0),
+            (v2, pid, "c_v2.webp", 0.90, 0),
+            (missing_p, pid, "c_miss.webp", 0.89, 0),
+            (b1, pid, "c_nf.webp", 0.80, 1),
+        ]
+        for idx, (mid, p_id, crop, score, nf) in enumerate(face_rows):
+            tx.execute(
+                "INSERT INTO faces(media_id, person_id, det_score, bbox_json, crop_rel_path, embedding_idx, not_face) "
+                "VALUES (?, ?, ?, '[0.1,0.1,0.3,0.3]', ?, ?, ?)",
+                (mid, p_id, score, crop, idx, nf),
+            )
+
+    with TestClient(app) as client:
+        persons = client.get("/api/persons").json()["persons"]
+        assert len(persons) == 1
+        pepa = persons[0]
+        # 2 unikátní fotky (A, B) + 1 unikátní video (V) = 3 položky (ne 6 souborů!)
+        assert pepa["photo_count"] == 2
+        assert pepa["video_count"] == 1
+        assert pepa["media_count"] == 3
+
+        # Po rozkliknutí v Galerii sedí počet přesně s kartou osoby
+        gal = client.get(f"/api/search?person_ids={pid}").json()
+        assert gal["total"] == pepa["media_count"] == 3
+        gal_photos = client.get(f"/api/search?person_ids={pid}&media_type=photo").json()
+        assert gal_photos["total"] == pepa["photo_count"] == 2
+        gal_videos = client.get(f"/api/search?person_ids={pid}&media_type=video").json()
+        assert gal_videos["total"] == pepa["video_count"] == 1
+
+        # Stejný počet i v postranním panelu (facets)
+        facets_p = [x for x in client.get("/api/facets").json()["persons"] if x["id"] == pid][0]
+        assert facets_p["media_count"] == 3
+
+        # Náhled výřezů obličejů neopakuje duplicitní kopie stejné fotky dřív než jiné fotky
+        faces_preview = client.get(f"/api/persons/{pid}/faces?limit=3").json()["faces"]
+        assert len(faces_preview) == 3
+        assert {f["media_id"] for f in faces_preview} == {a1, b1, v1}
+

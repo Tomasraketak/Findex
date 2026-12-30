@@ -1401,6 +1401,21 @@ class FindexDB:
         where = "" if include_hidden else "WHERE p.is_hidden = 0"
         rows = self._get_conn().execute(
             f"""
+            WITH pf AS (
+                SELECT f.person_id, f.media_id, COUNT(*) AS fc
+                FROM faces f
+                WHERE f.person_id IS NOT NULL AND f.not_face = 0
+                GROUP BY f.person_id, f.media_id
+            ),
+            pm AS (
+                SELECT
+                    pf.person_id,
+                    pf.fc,
+                    m.media_type,
+                    {DEDUP_KEY_SQL} AS dkey
+                FROM pf
+                JOIN media_files m ON m.id = pf.media_id AND m.status = 'ok'
+            )
             SELECT
                 p.id,
                 p.name,
@@ -1408,13 +1423,12 @@ class FindexDB:
                 p.is_hidden,
                 p.cover_face_id,
                 cf.crop_rel_path AS cover_crop,
-                COUNT(f.id) AS face_count,
-                COUNT(DISTINCT CASE WHEN m.media_type = 'photo' THEN m.id END) AS photo_count,
-                COUNT(DISTINCT CASE WHEN m.media_type = 'video' THEN m.id END) AS video_count,
-                COUNT(DISTINCT m.id) AS media_count
+                COALESCE(SUM(pm.fc), 0) AS face_count,
+                COUNT(DISTINCT CASE WHEN pm.media_type = 'photo' THEN pm.dkey END) AS photo_count,
+                COUNT(DISTINCT CASE WHEN pm.media_type = 'video' THEN pm.dkey END) AS video_count,
+                COUNT(DISTINCT pm.dkey) AS media_count
             FROM persons p
-            LEFT JOIN faces f ON f.person_id = p.id
-            LEFT JOIN media_files m ON m.id = f.media_id AND m.status = 'ok'
+            LEFT JOIN pm ON pm.person_id = p.id
             LEFT JOIN faces cf ON cf.id = p.cover_face_id
             {where}
             GROUP BY p.id
@@ -1427,7 +1441,8 @@ class FindexDB:
             cover_crop = r["cover_crop"]
             if not cover_crop:
                 fallback = self._get_conn().execute(
-                    "SELECT crop_rel_path FROM faces WHERE person_id = ? AND crop_rel_path IS NOT NULL ORDER BY det_score DESC LIMIT 1",
+                    "SELECT f.crop_rel_path FROM faces f JOIN media_files m ON m.id = f.media_id AND m.status = 'ok' "
+                    "WHERE f.person_id = ? AND f.not_face = 0 AND f.crop_rel_path IS NOT NULL ORDER BY f.det_score DESC LIMIT 1",
                     (r["id"],),
                 ).fetchone()
                 cover_crop = fallback["crop_rel_path"] if fallback else None
@@ -2193,7 +2208,7 @@ class FindexDB:
         cover_id = int(p_row["cover_face_id"]) if p_row["cover_face_id"] is not None else -1
 
         rows = conn.execute(
-            """
+            f"""
             SELECT
                 f.id AS face_id,
                 f.media_id,
@@ -2202,10 +2217,11 @@ class FindexDB:
                 f.det_score,
                 m.filename,
                 m.media_type,
-                m.taken_at
+                m.taken_at,
+                {DEDUP_KEY_SQL} AS dkey
             FROM faces f
-            JOIN media_files m ON m.id = f.media_id
-            WHERE f.person_id = ? AND f.crop_rel_path IS NOT NULL AND f.crop_rel_path != ''
+            JOIN media_files m ON m.id = f.media_id AND m.status = 'ok'
+            WHERE f.person_id = ? AND f.not_face = 0 AND f.crop_rel_path IS NOT NULL AND f.crop_rel_path != ''
             ORDER BY CASE WHEN f.id = ? THEN 0 ELSE 1 END, f.det_score DESC
             LIMIT 80
             """,
@@ -2213,11 +2229,12 @@ class FindexDB:
         ).fetchall()
 
         out: List[Dict[str, Any]] = []
-        seen_media: set[int] = set()
+        seen_keys: set[str] = set()
         fallback: List[Any] = []
         max_n = max(1, int(limit))
         for r in rows:
             mid = int(r["media_id"])
+            dkey = str(r["dkey"])
             item = {
                 "face_id": int(r["face_id"]),
                 "media_id": mid,
@@ -2229,8 +2246,8 @@ class FindexDB:
                 "taken_at": r["taken_at"],
                 "is_cover": int(r["face_id"]) == cover_id,
             }
-            if mid not in seen_media:
-                seen_media.add(mid)
+            if dkey not in seen_keys:
+                seen_keys.add(dkey)
                 out.append(item)
                 if len(out) >= max_n:
                     break

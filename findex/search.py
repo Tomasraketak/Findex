@@ -506,7 +506,7 @@ class SearchEngine:
         clean_pids = sorted({int(pid) for pid in sq.person_ids})
         for pid in clean_pids:
             clauses.append(
-                "m.id IN (SELECT media_id FROM faces WHERE person_id = ?)"
+                "m.id IN (SELECT media_id FROM faces WHERE person_id = ? AND not_face = 0)"
             )
             params.append(pid)
 
